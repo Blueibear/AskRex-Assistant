@@ -119,3 +119,28 @@ def test_cli_defaults_to_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert "DRY RUN" in output
     assert "[planned]" in output
     assert not (tmp_path / "data" / "household" / "users.db").exists()
+
+
+def test_cli_merges_legacy_suggestion_stores_without_overwriting(tmp_path: Path) -> None:
+    import json
+    import time
+
+    legacy = tmp_path / "data"
+    legacy.mkdir()
+    key = "light.kitchen:turn_on"
+    (legacy / "dismissed_suggestions.json").write_text(
+        json.dumps({"users": {"alice": {key: time.time()}}}), encoding="utf-8"
+    )
+    household = legacy / "household"
+    household.mkdir()
+    (household / "dismissed_suggestions.json").write_text(
+        json.dumps({"users": {"bob": {"x:y": 1.0}}}), encoding="utf-8"
+    )
+
+    assert main(["--user", "alice", "--runtime-root", str(tmp_path)]) == 0
+    assert "alice" not in (household / "dismissed_suggestions.json").read_text(encoding="utf-8")
+
+    assert main(["--user", "alice", "--runtime-root", str(tmp_path), "--apply"]) == 0
+    merged = json.loads((household / "dismissed_suggestions.json").read_text(encoding="utf-8"))
+    assert set(merged["users"]) == {"alice", "bob"}
+    assert (legacy / "dismissed_suggestions.json").exists()

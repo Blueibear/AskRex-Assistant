@@ -1,17 +1,11 @@
-# CPU-only ML dependencies for Rex AI Assistant (no CUDA, no extra index URL)
-# Use this for CPU-only deployments or CI environments that need the ML stack.
-
-# PyTorch CPU versions (PyPI CPU wheels)
-# torch matches the packaged Windows Voice runtime pin in
-# requirements-electron-voice.txt; torchvision/torchaudio are the pip-resolved
-# companion releases for that torch version.
-torch==2.12.1
-torchvision==0.27.1
-torchaudio==2.11.0
-
-# transformers: pin to a semver-compatible range for Coqui TTS 0.22.0.
-# BeamSearchScorer was removed in 4.38+; the rex/compat/ shim restores it.
-transformers>=4.38.0,<5.0
-
-# Install Rex with ML + audio extras
+# CPU ML profile. Linux PyPI Torch pulls CUDA libraries, so select the
+# CPU builds explicitly there. Windows and macOS can use their PyPI builds.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu; platform_system == "Linux"
+torchvision==0.29.2+cpu; platform_system == "Linux"
+torchaudio==2.11.1+cpu; platform_system == "Linux"
+torch==2.15.0; platform_system != "Linux"
+torchvision==0.29.2; platform_system != "Linux"
+torchaudio==2.11.1; platform_system != "Linux"
+torchcodec==0.17.0+cpu; platform_system == "Linux"
 -e ".[ml,audio]"

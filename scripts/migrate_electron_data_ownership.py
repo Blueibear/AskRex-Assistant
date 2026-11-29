@@ -10,10 +10,13 @@ import argparse
 import json
 import shutil
 import sqlite3
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from rex.file_transactions import atomic_write_text, file_transaction
 from rex.identity import validate_user_id
+from rex.scheduler import scheduler_jobs_path
 
 
 def _backup(path: Path) -> Path:
@@ -25,29 +28,29 @@ def _backup(path: Path) -> Path:
 
 
 def migrate_tasks(path: Path, user_id: str, *, apply: bool) -> int:
-    if not path.exists():
-        return 0
-    raw: Any = json.loads(path.read_text(encoding="utf-8"))
-    jobs = raw.get("jobs") if isinstance(raw, dict) else raw
-    if not isinstance(jobs, list):
-        raise ValueError(f"Unsupported scheduler data in {path}")
+    with file_transaction(path) if apply else nullcontext():
+        try:
+            raw: Any = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return 0
+        jobs = raw.get("jobs") if isinstance(raw, dict) else raw
+        if not isinstance(jobs, list):
+            raise ValueError(f"Unsupported scheduler data in {path}")
 
-    unowned = [
-        job
-        for job in jobs
-        if isinstance(job, dict)
-        and not (isinstance(job.get("metadata"), dict) and job["metadata"].get("owner_user_id"))
-    ]
-    if apply and unowned:
-        _backup(path)
-        for job in unowned:
-            metadata = job.setdefault("metadata", {})
-            metadata["owner_user_id"] = user_id
-            metadata["data_scope"] = "private"
-        temporary = path.with_suffix(f"{path.suffix}.tmp")
-        temporary.write_text(json.dumps(raw, indent=2), encoding="utf-8")
-        temporary.replace(path)
-    return len(unowned)
+        unowned = [
+            job
+            for job in jobs
+            if isinstance(job, dict)
+            and not (isinstance(job.get("metadata"), dict) and job["metadata"].get("owner_user_id"))
+        ]
+        if apply and unowned:
+            _backup(path)
+            for job in unowned:
+                metadata = job.setdefault("metadata", {})
+                metadata["owner_user_id"] = user_id
+                metadata["data_scope"] = "private"
+            atomic_write_text(path, json.dumps(raw, indent=2))
+        return len(unowned)
 
 
 def migrate_history(path: Path, user_id: str, *, apply: bool) -> int:
@@ -81,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--user", required=True, help="Explicit owner for all quarantined rows")
     parser.add_argument("--apply", action="store_true", help="Write changes after creating backups")
-    parser.add_argument("--scheduler-file", type=Path, default=Path("data/scheduler/jobs.json"))
+    parser.add_argument("--scheduler-file", type=Path, default=scheduler_jobs_path())
     parser.add_argument("--history-db", type=Path, default=Path("data/command_history.db"))
     args = parser.parse_args(argv)
 

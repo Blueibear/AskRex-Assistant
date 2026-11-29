@@ -490,8 +490,19 @@ def speak() -> Response:
     language = payload.get("language") or "en"
     user_key = payload.get("user") or DEFAULT_USER
 
-    audio_bytes = generate_speech(text, language, user_key)
-    return Response(audio_bytes, mimetype="audio/wav")
+    from rex.runtime.foreground import track_runtime_foreground
+
+    try:
+        with track_runtime_foreground():
+            audio_bytes = generate_speech(text, language, user_key)
+            return Response(audio_bytes, mimetype="audio/wav")
+    except OSError as exc:
+        logger.warning("Speech service is unavailable: %s", type(exc).__name__)
+        resp, status = _typed_error_response(
+            "SERVICE_UNAVAILABLE", "Speech service is unavailable", 503
+        )
+        resp.status_code = status
+        return resp
 
 
 # ------------------------------------------------------------------------------

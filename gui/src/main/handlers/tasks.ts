@@ -1,8 +1,12 @@
-import { ipcMain } from 'electron'
+import { dialog, ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
 import { spawn } from 'child_process'
-import type { Task, TaskInput, TaskRun } from '../../types/ipc'
+import type {
+  Task, TaskInput, TaskRun, WorkflowLightRun, WorkflowLightSchedule, WorkflowReviewDecision,
+  WorkflowReviewPage, WorkflowStepPreview
+} from '../../types/ipc'
 import { bridgeSpawnOptions, resolveBridgePath, resolvePythonCommand } from '../bridgeResolver'
 import { privateSessionPayload, type ElectronSessionIdentity } from '../sessionIdentity'
+import { isTrustedRendererUrl } from '../window'
 
 /**
  * Call rex_tasks_bridge.py with a JSON payload via stdin and resolve the
@@ -17,33 +21,31 @@ function callTasksBridge(payload: Record<string, unknown>): Promise<Record<strin
       stdio: ['pipe', 'pipe', 'pipe']
     })
 
-    let stdout = ''
-    let stderr = ''
+    const stdout: Buffer[] = []
 
     py.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString()
+      stdout.push(chunk)
     })
 
-    py.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString()
-    })
+    py.stderr.resume()
 
     py.on('close', (code) => {
       if (code !== 0) {
-        reject(new Error(`Tasks bridge exited with code ${code}: ${stderr.slice(0, 300)}`))
+        reject(new Error(`Tasks bridge exited with code ${code}`))
         return
       }
       try {
-        const result = JSON.parse(stdout.trim()) as Record<string, unknown>
+        const result = JSON.parse(Buffer.concat(stdout).toString('utf8').trim()) as Record<string, unknown>
         resolve(result)
       } catch {
-        reject(new Error(`Failed to parse tasks bridge response: ${stdout.slice(0, 200)}`))
+        reject(new Error('Failed to parse tasks bridge response'))
       }
     })
 
     py.on('error', (err) => {
       reject(new Error(`Failed to spawn Python tasks bridge: ${err.message}`))
     })
+    py.stdin.on('error', reject)
 
     py.stdin.write(JSON.stringify(payload))
     py.stdin.end()
@@ -95,24 +97,433 @@ async function getTaskHistory(session: ElectronSessionIdentity, taskId: string):
   return (result.runs as TaskRun[]) ?? []
 }
 
-export function registerTaskHandlers(session: ElectronSessionIdentity): void {
-  ipcMain.handle('rex:getTasks', async (): Promise<Task[]> => {
-    return getTasks(session)
+function isReviewId(value: unknown): value is string {
+  return typeof value === 'string' && value.length === 36 && /^apr_[a-f0-9]{32}$/.test(value)
+}
+
+function isDigest(value: unknown): value is string {
+  return typeof value === 'string' && value.length === 64 && /^[a-f0-9]{64}$/.test(value)
+}
+
+async function listWorkflowReviews(session: ElectronSessionIdentity, after: string, approved: boolean): Promise<WorkflowReviewPage> {
+  try {
+    const command = approved ? 'list_approved_workflow_reviews' : 'list_workflow_reviews'
+    const result = await callTasksBridge(privateSessionPayload(session, { command, after }))
+    const { reviews, next } = result
+    if (result.ok === true && Array.isArray(reviews) && reviews.length <= 20) {
+      const page: WorkflowReviewPage['reviews'] = []
+      let previous = after
+      for (const item of reviews) {
+        const { approvalId, digest, title, description } = item ?? {}
+        if (!isReviewId(approvalId) || approvalId <= previous || !isDigest(digest) ||
+          typeof title !== 'string' || !title.trim() || typeof description !== 'string' || !description.trim()) {
+          throw new Error('Invalid workflow review page.')
+        }
+        page.push({ approvalId, digest, title, description })
+        previous = approvalId
+      }
+      if (next === null || (page.length === 20 && next === previous)) return { reviews: page, next }
+    }
+  } catch {
+    // Keep bridge details in the main process.
+  }
+  throw new Error('Could not load workflow reviews.')
+}
+
+function runApprovedLight(
+  payload: Record<string, unknown>, isCurrent: () => boolean
+): Promise<WorkflowLightRun> {
+  // Claim, dispatch and delivery each check the owner. Each of up to four observations checks twice.
+  const maxOwnerChecks = 11
+  return new Promise((resolve) => {
+    const child = spawn(resolvePythonCommand(), [resolveBridgePath('rex_ha_mutation_bridge.py'), '--run-approved-light'], {
+      ...bridgeSpawnOptions(), stdio: ['pipe', 'pipe', 'pipe']
+    })
+    let buffer = ''
+    let checks = 0
+    let result: WorkflowLightRun | undefined
+    let invalid = false
+    const cancel = (): void => {
+      invalid = true
+      child.stdin.end()
+    }
+    const timeout = setTimeout(() => {
+      cancel()
+      child.kill()
+      resolve('unknown')
+    }, 35_000)
+    child.stderr.resume()
+    child.stdin.on('error', () => { invalid = true })
+    child.on('error', () => {
+      clearTimeout(timeout)
+      resolve('unknown')
+    })
+    child.on('close', (code) => {
+      clearTimeout(timeout)
+      resolve(code === 0 && !invalid && !buffer && result ? result : 'unknown')
+    })
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (invalid) return
+      buffer += chunk.toString('utf8')
+      if (buffer.length > 1024) return cancel()
+      let newline = buffer.indexOf('\n')
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline).trimEnd()
+        buffer = buffer.slice(newline + 1)
+        if (result) return cancel()
+        if (line === 'check-owner') {
+          if (++checks > maxOwnerChecks || !isCurrent()) return cancel()
+          child.stdin.write('authorized\n')
+        } else {
+          try {
+            const { status } = JSON.parse(line) as { status: unknown }
+            const completeChecks = checks >= 3 && checks % 2 === 1
+            if (completeChecks && (status === 'attempted_unverified' || (status === 'verified' && checks >= 5))) {
+              result = status
+            } else if (status === 'denied') result = 'not_run'
+            else if (status === 'schedule_conflict' && checks === 1) result = 'schedule_conflict'
+            else if (status === 'unknown' || status === 'failed') result = 'unknown'
+            else return cancel()
+            child.stdin.end()
+          } catch {
+            return cancel()
+          }
+        }
+        newline = buffer.indexOf('\n')
+      }
+    })
+    child.stdin.write(`${JSON.stringify(payload)}\n`)
+  })
+}
+
+type LightSchedulePreview = {
+  description: string
+  connection: string
+  tlsVerified: boolean
+  firstRun: string
+  intervalSeconds: 3600
+}
+
+function isLightSchedulePreview(value: unknown): value is LightSchedulePreview {
+  if (!value || typeof value !== 'object') return false
+  const { description, connection, tlsVerified, firstRun, intervalSeconds } = value as Record<string, unknown>
+  return Object.keys(value).length === 5 &&
+    typeof description === 'string' && /^Turn (on|off) light\.[a-z0-9_]{1,122}$/.test(description) &&
+    typeof connection === 'string' && connection.length <= 512 &&
+    /^https?:\/\/[!-~]+$/.test(connection) &&
+    typeof tlsVerified === 'boolean' && intervalSeconds === 3600 &&
+    typeof firstRun === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00\+00:00$/.test(firstRun) &&
+    Number.isFinite(Date.parse(firstRun))
+}
+
+function scheduleApprovedLight(
+  payload: Record<string, unknown>,
+  confirmation: AbortController,
+  confirm: (preview: LightSchedulePreview) => Promise<boolean>
+): Promise<WorkflowLightSchedule> {
+  return new Promise((resolve) => {
+    const child = spawn(resolvePythonCommand(), [resolveBridgePath('rex_desktop_agent_bridge.py'), '--schedule-light'], {
+      ...bridgeSpawnOptions(), stdio: ['pipe', 'pipe', 'pipe']
+    })
+    let buffer = ''
+    let state: 'awaiting_preview' | 'reviewing' | 'confirmed' | 'saved' = 'awaiting_preview'
+    let finished = false
+    const finish = (result: WorkflowLightSchedule): void => {
+      if (finished) return
+      finished = true
+      clearTimeout(timeout)
+      confirmation.signal.removeEventListener('abort', abort)
+      confirmation.abort()
+      child.stdin.end()
+      resolve(result)
+    }
+    const abort = (): void => {
+      finish('schedule_unknown')
+      child.kill()
+    }
+    const timeout = setTimeout(abort, 80_000)
+    confirmation.signal.addEventListener('abort', abort, { once: true })
+    child.stderr.resume()
+    child.stdin.on('error', abort)
+    child.on('error', abort)
+    child.on('close', (code) => finish(code === 0 && !buffer && state === 'saved'
+      ? 'scheduled' : 'schedule_unknown'))
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (finished) return
+      buffer += chunk.toString('utf8')
+      if (buffer.length > 4096) return abort()
+      const newline = buffer.indexOf('\n')
+      if (newline < 0) return
+      const line = buffer.slice(0, newline)
+      buffer = buffer.slice(newline + 1)
+      if (buffer) return abort()
+      try {
+        const frame = JSON.parse(line)
+        if (state === 'awaiting_preview' && frame.status === 'preview' && isLightSchedulePreview(frame.preview)) {
+          state = 'reviewing'
+          void confirm(frame.preview).then((approved) => {
+            if (finished) return
+            if (!approved) {
+              finish('cancelled')
+              return
+            }
+            state = 'confirmed'
+            child.stdin.write('confirm\n')
+          }, abort)
+        } else if (state === 'confirmed' && frame.status === 'ready' && frame.reply === 'scheduled') {
+          state = 'saved'
+        } else abort()
+      } catch {
+        abort()
+      }
+    })
+    child.stdin.write(JSON.stringify(payload) + '\n')
+  })
+}
+
+export function registerTaskHandlers(session: ElectronSessionIdentity, window?: BrowserWindow | null): void {
+  let visit = 0
+  let reviewConfirmation: AbortController | null = null
+  const endVisit = (): void => {
+    visit += 1
+    reviewConfirmation?.abort()
+  }
+  window?.on('hide', endVisit)
+  window?.on('close', endVisit)
+  window?.webContents.on('render-process-gone', endVisit)
+  window?.webContents.on('did-start-navigation', (details) => {
+    if (details.isMainFrame) endVisit()
   })
 
-  ipcMain.handle('rex:saveTask', async (_event, task: TaskInput): Promise<Task> => {
-    return saveTask(session, task)
-  })
+  function requireVisit(event: IpcMainInvokeEvent, origin: number): void {
+    const frame = event.senderFrame
+    if (origin !== visit || !window || window.isDestroyed() || !window.isVisible() ||
+      window.webContents.isDestroyed() || event.sender !== window.webContents ||
+      !frame || frame !== window.webContents.mainFrame || !isTrustedRendererUrl(frame.url)) {
+      throw new Error('A current desktop Tasks window is required.')
+    }
+  }
 
-  ipcMain.handle('rex:deleteTask', async (_event, taskId: string): Promise<void> => {
-    return deleteTask(session, taskId)
-  })
+  function handle<Args extends unknown[], Result>(
+    channel: string,
+    run: (...args: Args) => Promise<Result>
+  ): void {
+    ipcMain.handle(channel, async (event, ...args: Args): Promise<Result> => {
+      const origin = visit
+      requireVisit(event, origin)
+      try {
+        return await run(...args)
+      } finally {
+        requireVisit(event, origin)
+      }
+    })
+  }
 
-  ipcMain.handle('rex:setTaskEnabled', async (_event, taskId: string, enabled: boolean): Promise<Task> => {
+  handle('rex:getTasks', () => getTasks(session))
+  handle('rex:saveTask', (task: TaskInput) => saveTask(session, task))
+  handle('rex:deleteTask', (taskId: string) => deleteTask(session, taskId))
+  handle('rex:setTaskEnabled', async (taskId: string, enabled: boolean) => {
+    if (typeof enabled !== 'boolean') throw new Error('Invalid task status.')
     return setTaskEnabled(session, taskId, enabled)
   })
+  handle('rex:getTaskHistory', (taskId: string) => getTaskHistory(session, taskId))
 
-  ipcMain.handle('rex:getTaskHistory', async (_event, taskId: string): Promise<TaskRun[]> => {
-    return getTaskHistory(session, taskId)
+  handle('rex:saveWorkflowDraft', async (title: unknown, plannedStep: unknown): Promise<void> => {
+    if (typeof title !== 'string' || !title.trim() || title.length > 256 ||
+      typeof plannedStep !== 'string' || !plannedStep.trim() || plannedStep.length > 2000) {
+      throw new Error('Enter a draft title and a planned step.')
+    }
+    try {
+      const result = await callTasksBridge(privateSessionPayload(session, {
+        command: 'save_workflow_draft',
+        title,
+        planned_step: plannedStep
+      }))
+      if (result.ok === true) return
+    } catch {
+      // Bridge details can contain local paths and private draft data.
+    }
+    throw new Error('Could not confirm that the draft was saved.')
+  })
+
+  handle('rex:saveLightPowerDraft', async (title: unknown, entityId: unknown, power: unknown): Promise<WorkflowStepPreview> => {
+    if (typeof title !== 'string' || !title.trim() || title.length > 256 ||
+      typeof entityId !== 'string' || entityId !== entityId.trim() ||
+      !/^light\.[a-z0-9_]{1,122}$/.test(entityId) ||
+      (power !== 'on' && power !== 'off')) {
+      throw new Error('Enter a draft title and an exact Home Assistant light entity ID.')
+    }
+    try {
+      const result = await callTasksBridge(privateSessionPayload(session, {
+        command: 'save_light_power_draft', title, entity_id: entityId, power
+      }))
+      const preview = result.preview as Partial<WorkflowStepPreview> | undefined
+      if (result.ok === true && preview &&
+        typeof preview.workflowId === 'string' && typeof preview.stepId === 'string' &&
+        typeof preview.digest === 'string' && /^[a-f0-9]{64}$/.test(preview.digest) &&
+        preview.title === title.trim() && preview.description === `Turn ${power} ${entityId}`) {
+        const { workflowId, stepId, digest, title: savedTitle, description } = preview
+        return { workflowId, stepId, digest, title: savedTitle, description }
+      }
+    } catch {
+      // Private bridge details stay in the main process.
+    }
+    throw new Error('Could not confirm that the draft was saved.')
+  })
+
+  handle('rex:requestWorkflowReview', async (workflowId: unknown, stepId: unknown, digest: unknown): Promise<void> => {
+    if (typeof workflowId !== 'string' || workflowId.length > 128 ||
+      typeof stepId !== 'string' || stepId.length > 128 ||
+      !isDigest(digest)) {
+      throw new Error('A current workflow preview is required.')
+    }
+    try {
+      const result = await callTasksBridge(privateSessionPayload(session, {
+        command: 'request_workflow_review', workflow_id: workflowId, step_id: stepId, digest
+      }))
+      if (result.ok === true) return
+    } catch {
+      // Private bridge details stay in the main process.
+    }
+    throw new Error('Could not confirm the review request.')
+  })
+
+  handle('rex:listWorkflowReviews', (after: unknown, approved: unknown = false) => {
+    if ((after !== '' && !isReviewId(after)) || typeof approved !== 'boolean') {
+      throw new Error('Invalid workflow review page.')
+    }
+    return listWorkflowReviews(session, after, approved)
+  })
+
+  ipcMain.handle('rex:confirmWorkflowReview', async (
+    event, approvalId: unknown, digest: unknown
+  ): Promise<WorkflowReviewDecision> => {
+    const origin = visit
+    requireVisit(event, origin)
+    if (!window || !isReviewId(approvalId) || !isDigest(digest) || reviewConfirmation) {
+      throw new Error('A current workflow review is required.')
+    }
+    const confirmation = new AbortController()
+    reviewConfirmation = confirmation
+    const review = { approval_id: approvalId, digest }
+    try {
+      const pending = await callTasksBridge(privateSessionPayload(session, {
+        command: 'get_workflow_review', ...review
+      }))
+      requireVisit(event, origin)
+      if (pending.ok !== true || typeof pending.description !== 'string' ||
+        !/^Turn (on|off) light\.[a-z0-9_]{1,122}$/.test(pending.description)) {
+        throw new Error('Workflow review unavailable.')
+      }
+      const { response } = await dialog.showMessageBox(window, {
+        title: 'AskRex workflow review',
+        type: 'question',
+        message: pending.description,
+        detail: 'Save a decision for this draft step. The draft stays unscheduled.',
+        buttons: ['Cancel', 'Deny step', 'Approve step'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+        signal: confirmation.signal
+      })
+      requireVisit(event, origin)
+      if (response !== 1 && response !== 2) return 'cancelled'
+      const decision = response === 2 ? 'approved' : 'denied'
+      const result = await callTasksBridge(privateSessionPayload(session, {
+        command: 'decide_workflow_review', ...review, decision
+      }))
+      if (result.ok === true && result.decision === decision) return decision
+    } catch {
+      // Keep bridge details and draft contents out of renderer errors.
+    } finally {
+      reviewConfirmation = null
+      requireVisit(event, origin)
+    }
+    throw new Error('Could not confirm the workflow decision.')
+  })
+
+  ipcMain.handle('rex:runApprovedWorkflow', async (
+    event, approvalId: unknown, digest: unknown
+  ): Promise<WorkflowLightRun> => {
+    const origin = visit
+    requireVisit(event, origin)
+    if (!window || !isReviewId(approvalId) || !isDigest(digest) || reviewConfirmation) {
+      throw new Error('A current approved workflow review is required.')
+    }
+    const confirmation = new AbortController()
+    reviewConfirmation = confirmation
+    const review = { approval_id: approvalId, digest }
+    try {
+      const preview = await callTasksBridge(privateSessionPayload(session, {
+        command: 'get_approved_light_review', ...review
+      }))
+      requireVisit(event, origin)
+      if (preview.ok !== true || typeof preview.description !== 'string' ||
+        !/^Turn (on|off) light\.[a-z0-9_]{1,122}$/.test(preview.description) ||
+        !isDigest(preview.connection_digest)) return 'not_run'
+      const connectionDigest = preview.connection_digest
+      const { response } = await dialog.showMessageBox(window, {
+        title: 'Run approved light step',
+        type: 'question',
+        message: preview.description,
+        detail: 'Run this step once now. The draft stays unscheduled.',
+        buttons: ['Cancel', 'Run once'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+        signal: confirmation.signal
+      })
+      requireVisit(event, origin)
+      if (response !== 1) return 'cancelled'
+      return await runApprovedLight(privateSessionPayload(session, {
+        ...review, connection_digest: connectionDigest
+      }), () => {
+        try { requireVisit(event, origin); return true } catch { return false }
+      })
+    } catch {
+      return 'unknown'
+    } finally {
+      reviewConfirmation = null
+      requireVisit(event, origin)
+    }
+  })
+
+  ipcMain.handle('rex:scheduleApprovedWorkflow', async (
+    event, approvalId: unknown, digest: unknown
+  ): Promise<WorkflowLightSchedule> => {
+    const origin = visit
+    requireVisit(event, origin)
+    if (!window || !isReviewId(approvalId) || !isDigest(digest) || reviewConfirmation) {
+      throw new Error('A current approved workflow review is required.')
+    }
+    const confirmation = new AbortController()
+    reviewConfirmation = confirmation
+    try {
+      return await scheduleApprovedLight(privateSessionPayload(session, { approval_id: approvalId, digest }),
+        confirmation, async (preview) => {
+          requireVisit(event, origin)
+          const firstRun = new Date(preview.firstRun)
+          const firstRunLabel = firstRun.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+          const { response } = await dialog.showMessageBox(window, {
+            title: 'Schedule approved light step',
+            type: preview.tlsVerified ? 'question' : 'warning',
+            message: preview.description,
+            detail: `Home Assistant: ${preview.connection}\n` +
+              (preview.tlsVerified ? '' : 'This connection does not verify TLS.\n') +
+              `First run: ${firstRunLabel} (local time). Repeats every hour.\n` +
+              'Permission expires 24 hours after confirmation. Quiet hours and current permissions still apply.',
+            buttons: ['Cancel', 'Schedule'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+            signal: confirmation.signal
+          })
+          requireVisit(event, origin)
+          return response === 1 && !confirmation.signal.aborted
+        })
+    } finally {
+      reviewConfirmation = null
+      requireVisit(event, origin)
+    }
   })
 }

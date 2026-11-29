@@ -5,9 +5,12 @@ All tests are offline and deterministic — no network calls are made.
 
 from __future__ import annotations
 
+import socket
+import ssl
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from threading import Event
+from unittest.mock import patch
 
 import pytest
 
@@ -16,6 +19,44 @@ from rex.calendar_service import CalendarEvent
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
 SAMPLE_ICS = FIXTURE_DIR / "sample_calendar.ics"
+PUBLIC_V4 = "93.184.216.34"
+
+
+def address_record(address):
+    if ":" in address:
+        return socket.AF_INET6, socket.SOCK_STREAM, 0, "", (address, 0, 0, 0)
+    return socket.AF_INET, socket.SOCK_STREAM, 0, "", (address, 0)
+
+
+@pytest.fixture
+def https_wire(monkeypatch):
+    """Drive the real HTTP parser while keeping DNS, TCP and TLS offline."""
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:8080")
+    with (
+        patch("socket.getaddrinfo", return_value=[address_record(PUBLIC_V4)]) as resolve,
+        patch("socket.socket") as create_socket,
+        patch("ssl.SSLContext") as context,
+        patch("requests.sessions.get_netrc_auth", return_value=("fixture", "private")) as netrc,
+        patch("requests.adapters.HTTPAdapter.send", side_effect=AssertionError("unpinned send")),
+    ):
+        raw = create_socket.return_value.__enter__.return_value
+        tls = context.return_value.wrap_socket.return_value.__enter__.return_value
+
+        def reply(*chunks):
+            pending = iter(chunks)
+            leftover = b""
+
+            def recv_into(buffer):
+                nonlocal leftover
+                chunk = leftover or next(pending, b"")
+                data, leftover = chunk[: len(buffer)], chunk[len(buffer) :]
+                buffer[: len(data)] = data
+                return len(data)
+
+            tls.recv_into.side_effect = recv_into
+
+        yield resolve, create_socket, raw, context, tls, reply
+        netrc.assert_not_called()
 
 
 # ---------------------------------------------------------------
@@ -190,6 +231,27 @@ class TestICSCalendarBackend:
         assert backend.connect() is False
         assert backend.is_connected is False
 
+    def test_failed_reconnect_discards_previous_events(self, tmp_path: Path):
+        from rex.calendar_backends.ics_backend import ICSCalendarBackend
+
+        path = tmp_path / "feed.ics"
+        path.write_bytes(SAMPLE_ICS.read_bytes())
+        backend = ICSCalendarBackend(source=str(path))
+        assert backend.connect()
+        path.unlink()
+
+        assert not backend.connect()
+        assert backend.fetch_events() == []
+
+    def test_local_feed_rejects_oversized_source(self, tmp_path: Path):
+        from rex.calendar_backends.ics_backend import ICSCalendarBackend
+
+        path = tmp_path / "oversized.ics"
+        path.write_bytes(SAMPLE_ICS.read_bytes() + b" " * (4 * 1024 * 1024))
+        backend = ICSCalendarBackend(source=str(path))
+        assert not backend.connect()
+        assert not backend.fetch_events()
+
     def test_test_connection_file(self, tmp_path: Path):
         """test_connection reports success for a valid file."""
         from rex.calendar_backends.ics_backend import ICSCalendarBackend
@@ -231,35 +293,177 @@ class TestICSCalendarBackend:
         backend = ICSCalendarBackend(source="/tmp/test.ics")
         assert backend.backend_name == "ics"
 
-    def test_url_fetch_mocked(self):
-        """URL-based source fetches via requests (mocked)."""
+    @pytest.mark.parametrize("address", [PUBLIC_V4, "2606:4700:4700::1111"])
+    def test_url_fetch_uses_validated_numeric_peer_and_original_tls_host(self, https_wire, address):
         from rex.calendar_backends.ics_backend import ICSCalendarBackend
 
-        ics_text = SAMPLE_ICS.read_text(encoding="utf-8")
-        mock_response = MagicMock()
-        mock_response.text = ics_text
-        mock_response.raise_for_status = MagicMock()
+        resolve, create_socket, raw, context, tls, reply = https_wire
+        record = address_record(address)
+        resolve.side_effect = [[record], [address_record("127.0.0.1")]]
+        data = SAMPLE_ICS.read_bytes()
+        # Exercise chunked HTTPS feeds and a percent-encoded configured query.
+        reply(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+            f"{len(data):x}\r\n".encode() + data + b"\r\n0\r\n\r\n",
+        )
+        backend = ICSCalendarBackend(
+            source="https://example.com:8443/work%20calendar.ics?a=%2F#fragment"
+        )
+        assert backend.connect() is True
+        assert len(backend.fetch_events()) == 4
+        resolve.assert_called_once_with("example.com", 8443, type=socket.SOCK_STREAM)
+        create_socket.assert_called_once_with(record[0], socket.SOCK_STREAM)
+        raw.connect.assert_called_once_with((address, 8443, *record[4][2:]))
+        context.assert_called_once_with(ssl.PROTOCOL_TLS_CLIENT)
+        context.return_value.load_verify_locations.assert_called_once()
+        context.return_value.wrap_socket.assert_called_once_with(raw, server_hostname="example.com")
+        request = tls.sendall.call_args.args[0]
+        assert request.startswith(b"GET /work%20calendar.ics?a=%2F HTTP/1.1\r\n")
+        assert b"Host: example.com:8443\r\n" in request
+        assert b"Accept-Encoding: identity\r\n" in request
+        assert b"Authorization:" not in request
+        context.return_value.wrap_socket.return_value.__exit__.assert_called_once()
+        create_socket.return_value.__exit__.assert_called_once()
 
-        # Mock both DNS resolution (SSRF check) and the HTTP request itself
-        # so the test stays fully offline.
-        fake_addrinfo = [(0, 0, 0, "", ("93.184.216.34", 0))]
-        with (
-            patch("socket.getaddrinfo", return_value=fake_addrinfo),
-            patch("requests.get", return_value=mock_response) as mock_get,
-        ):
-            backend = ICSCalendarBackend(
-                source="https://example.com/calendar.ics",
-                url_timeout=10,
-            )
-            assert backend.connect() is True
-            events = backend.fetch_events()
-            assert len(events) == 4
+    def test_redirect_is_refused_without_using_its_payload(self, https_wire):
+        from rex.calendar_backends.ics_backend import ICSCalendarBackend
 
-            mock_get.assert_called_once_with(
-                "https://example.com/calendar.ics",
-                timeout=10,
-                headers={"Accept": "text/calendar, text/plain"},
+        resolve, _, _, _, tls, reply = https_wire
+        reply(b"HTTP/1.1 302 Redirect\r\nLocation: https://other.example.com/calendar.ics\r\n\r\n")
+        backend = ICSCalendarBackend(source="https://example.com/calendar.ics")
+        assert backend.test_connection() == (False, "ICS feeds must use a direct HTTPS URL")
+        resolve.assert_called_once()
+        tls.recv_into.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "answer",
+        [None, "100.64.0.1", "224.0.0.1", "ff02::1", "2002:7f00:1::1", "::ffff:93.184.216.34"],
+    )
+    def test_https_requires_nonempty_public_unicast_resolution(self, https_wire, answer):
+        from rex.calendar_backends.ics_backend import ICSCalendarBackend
+
+        resolve, create_socket, *_ = https_wire
+        resolve.return_value = (
+            [] if answer is None else [address_record(PUBLIC_V4), address_record(answer)]
+        )
+        assert not ICSCalendarBackend(source="https://example.com/calendar.ics").connect()
+        create_socket.assert_not_called()
+
+    def test_https_rejects_embedded_credentials_before_dns(self):
+        from rex.calendar_backends.ics_backend import ICSCalendarBackend
+
+        with patch("socket.getaddrinfo") as resolve_host:
+            backend = ICSCalendarBackend(source="https://fixture:private@example.com/feed.ics")
+            assert backend.test_connection() == (
+                False,
+                "ICS URLs cannot include embedded credentials",
             )
+        resolve_host.assert_not_called()
+
+    @pytest.mark.parametrize("retire_at", ["before DNS", "DNS", "TCP", "TLS", "body"])
+    def test_scheduled_https_stops_at_the_next_dispatch_boundary(self, https_wire, retire_at):
+        from rex.calendar_backends.ics_backend import read_scheduled_ics_https
+
+        resolve, _, raw, context, tls, reply = https_wire
+        retired = retire_at == "before DNS"
+
+        def retire(value):
+            nonlocal retired
+            retired = True
+            return value
+
+        data = SAMPLE_ICS.read_bytes()
+        reply(f"HTTP/1.1 200 OK\r\nContent-Length: {len(data)}\r\n\r\n".encode(), data)
+        wrap = context.return_value.wrap_socket
+        if retire_at == "DNS":
+            resolve.side_effect = lambda *args, **kwargs: retire([address_record(PUBLIC_V4)])
+        elif retire_at == "TCP":
+            raw.connect.side_effect = lambda address: retire(None)
+        elif retire_at == "TLS":
+            wrap.side_effect = lambda *args, **kwargs: retire(wrap.return_value)
+        elif retire_at == "body":
+            read = tls.recv_into.side_effect
+            tls.recv_into.side_effect = lambda buffer: retire(read(buffer))
+
+        assert not read_scheduled_ics_https(
+            "https://example.invalid/feed.ics", may_read=lambda: not retired
+        )
+        assert resolve.call_count == (retire_at != "before DNS")
+        assert raw.connect.call_count == (retire_at in {"TCP", "TLS", "body"})
+        assert wrap.call_count == (retire_at in {"TLS", "body"})
+        assert tls.sendall.call_count == (retire_at == "body")
+
+    @pytest.mark.parametrize(
+        "headers,body",
+        [
+            (b"Content-Encoding: gzip\r\n", b""),
+            (b"Content-Length: 4194305\r\n", b""),
+            (b"Content-Length: 50\r\n", b"BEGIN:VCALENDAR\nEND:VCALENDAR\n"),
+            (b"Content-Length: 1\r\nContent-Length: 2\r\n", b""),
+            (b"Transfer-Encoding: chunked\r\nContent-Length: 10\r\n", b""),
+            (b"", b" " * 4096),
+        ],
+    )
+    def test_https_rejects_unsupported_or_oversized_body(self, https_wire, headers, body):
+        from rex.calendar_backends.ics_backend import ICSCalendarBackend
+
+        _, _, _, context, _, reply = https_wire
+        chunks = [body] * 1025 if not headers else [body]
+        reply(b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n", *chunks)
+        ok, message = ICSCalendarBackend(
+            source="https://example.com/calendar.ics"
+        ).test_connection()
+        assert not ok
+        assert message != "Could not read the ICS source"
+        context.return_value.wrap_socket.return_value.__exit__.assert_called_once()
+
+    def test_dns_deadline_returns_without_opening_a_socket(self, https_wire):
+        from rex.calendar_backends.ics_backend import ICSCalendarBackend
+
+        resolve, create_socket, *_ = https_wire
+        release = Event()
+        returned = Event()
+
+        def delayed_resolution(*args, **kwargs):
+            release.wait(5)
+            returned.set()
+            return [address_record(PUBLIC_V4)]
+
+        resolve.side_effect = delayed_resolution
+        try:
+            backend = ICSCalendarBackend(source="https://example.com/calendar.ics", url_timeout=0.1)
+            assert backend.test_connection() == (False, "ICS HTTPS fetch deadline expired")
+            assert not returned.is_set()
+            create_socket.assert_not_called()
+        finally:
+            release.set()
+            assert returned.wait(2)
+
+    def test_https_shares_one_deadline_between_dns_connect_tls_and_reads(self, https_wire):
+        from rex.calendar_backends.ics_backend import ICSCalendarBackend
+
+        resolve, _, raw, context, tls, _ = https_wire
+        now = 0.0
+
+        def advance(seconds, value=None):
+            nonlocal now
+            now += seconds
+            return value
+
+        def slow_header(buffer):
+            buffer[0] = ord("H")
+            return advance(1, 1)
+
+        resolve.side_effect = lambda *args, **kwargs: advance(2, [address_record(PUBLIC_V4)])
+        raw.connect.side_effect = lambda address: advance(2)
+        wrap = context.return_value.wrap_socket
+        wrap.side_effect = lambda *args, **kwargs: advance(2, wrap.return_value)
+        tls.recv_into.side_effect = slow_header
+        with patch("rex.calendar_backends.https_feed.monotonic", side_effect=lambda: now):
+            backend = ICSCalendarBackend(source="https://example.com/calendar.ics", url_timeout=8)
+            assert backend.test_connection() == (False, "ICS HTTPS fetch deadline expired")
+        assert [call.args[0] for call in raw.settimeout.call_args_list] == [6, 4]
+        assert [call.args[0] for call in tls.settimeout.call_args_list] == [2, 2, 1]
 
     def test_http_url_rejected(self):
         """Non-HTTPS URLs are rejected."""

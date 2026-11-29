@@ -195,7 +195,7 @@ class TestBuild:
         rb = _make_builder(suggestion_engine=engine)
         result = rb.build(_make_action_result("ok"), _make_context(), user_id="alice")
         assert result.suggestions == ["Want me to automate that?"]
-        engine.pending_spoken_text.assert_called_once_with("alice")
+        engine.pending_spoken_text.assert_called_once_with("alice", include_contextual=False)
 
     def test_suggestions_empty_when_no_pending(self):
         engine = MagicMock()
@@ -402,7 +402,7 @@ def _contextual_engine(tmp_path):
         urgency=0.85,
         suggested_action="show_route",
     )
-    engine.get_contextual_suggestion([candidate], user_id="alice")
+    engine.get_contextual_suggestion([candidate], user_id="alice", still_authorized=lambda _: True)
     return engine, candidate
 
 
@@ -432,6 +432,27 @@ def test_contextual_suggestion_does_not_interrupt_question(tmp_path):
 
     assert result.text == "Which timer did you mean?"
     assert candidate.spoken_text not in result.text
+    assert result.suggestions == []
+
+    answer = builder.build(_make_action_result("Timer selected."), _make_context(), user_id="alice")
+    assert candidate.spoken_text in answer.text
+
+
+def test_contextual_suggestion_interrupts_its_owner_only_once(tmp_path):
+    engine, candidate = _contextual_engine(tmp_path)
+    builder = _make_builder(suggestion_engine=engine)
+    action = _make_action_result("Timer selected.")
+
+    other = builder.build(action, _make_context(), user_id="bob")
+    first = builder.build(action, _make_context(), user_id="alice")
+    next_reply = builder.build(action, _make_context(), user_id="alice")
+
+    assert other.text == "Timer selected."
+    assert candidate.spoken_text in first.text
+    assert next_reply.text == "Timer selected."
+    assert next_reply.suggestions == []
+    assert engine.has_pending("alice")
+    assert engine.handle_yes("alice") == "Okay, noted."
 
 
 def test_contextual_suggestion_is_not_persisted_in_response_cache(tmp_path):

@@ -8,11 +8,41 @@ Covers:
 """
 
 import base64
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from rex.github_policy import (
+    GitHubAuthority,
+    GitHubGrant,
+    GitHubOperation,
+    GrantKind,
+    RepositoryPolicy,
+)
 from rex.github_service import GitHubService, Issue
+
+
+def _authorized_service() -> GitHubService:
+    """A service with a synthetic GHX-01 authority (writes fail closed without one).
+
+    The owner policy for this synthetic repository leaves ``main`` unprotected
+    so the existing commit-path coverage still exercises the Contents API.
+    """
+    grant = GitHubGrant(
+        kind=GrantKind.APP_INSTALLATION,
+        owner="alice",
+        repositories=frozenset({"alice/my-repo"}),
+        permissions={"metadata": "read", "contents": "write"},
+        expires_at=datetime.now(UTC) + timedelta(minutes=30),
+        credential_ref="github",
+    )
+    policy = RepositoryPolicy(
+        repository="alice/my-repo",
+        allowed=frozenset({GitHubOperation.READ, GitHubOperation.CODE_WRITE}),
+        protected_branches=frozenset(),
+    )
+    return GitHubService(authority=GitHubAuthority((grant,), (policy,)))
 
 
 class TestIssuesRetrieved:
@@ -121,7 +151,7 @@ class TestIssuesRetrieved:
 
     def test_list_issues_state_filter(self):
         """list_issues() passes state parameter to the API."""
-        service = GitHubService()
+        service = _authorized_service()
 
         fake_response = MagicMock()
         fake_response.status_code = 200
@@ -147,13 +177,13 @@ class TestCommitsTriggered:
 
     def test_create_commit_calls_contents_api(self):
         """create_commit() sends PUT request to /repos/{repo}/contents/{path}."""
-        service = GitHubService()
+        service = _authorized_service()
 
         fake_response = MagicMock()
         fake_response.status_code = 200
         fake_response.json.return_value = {
             "commit": {
-                "sha": "abc123def456",
+                "sha": "abc123def456",  # pragma: allowlist secret -- commit identifier fixture
                 "html_url": "https://github.com/alice/my-repo/commit/abc123def456",
             }
         }
@@ -188,7 +218,7 @@ class TestCommitsTriggered:
 
     def test_create_commit_content_base64_encoded(self):
         """create_commit() base64-encodes the file content."""
-        service = GitHubService()
+        service = _authorized_service()
 
         fake_response = MagicMock()
         fake_response.status_code = 200
@@ -226,7 +256,7 @@ class TestCommitsTriggered:
 
     def test_create_commit_returns_sha_and_url(self):
         """create_commit() returns dict with sha, url, and message."""
-        service = GitHubService()
+        service = _authorized_service()
 
         fake_response = MagicMock()
         fake_response.status_code = 200
@@ -267,7 +297,7 @@ class TestCommitsTriggered:
 
     def test_create_commit_sends_sha_when_updating(self):
         """create_commit() includes blob sha when updating an existing file."""
-        service = GitHubService()
+        service = _authorized_service()
 
         fake_response = MagicMock()
         fake_response.status_code = 200
@@ -309,7 +339,7 @@ class TestErrorsHandled:
 
     def test_list_issues_api_error_raises_runtime_error(self):
         """list_issues() wraps API errors in RuntimeError."""
-        service = GitHubService()
+        service = _authorized_service()
 
         with (
             patch("rex.github_service.get_credential_manager") as mock_cm,
@@ -324,7 +354,7 @@ class TestErrorsHandled:
 
     def test_create_commit_api_error_raises_runtime_error(self):
         """create_commit() wraps API errors in RuntimeError."""
-        service = GitHubService()
+        service = _authorized_service()
 
         with (
             patch("rex.github_service.get_credential_manager") as mock_cm,
@@ -360,7 +390,7 @@ class TestErrorsHandled:
             mock_engine.decide.return_value = mock_decision
             mock_pe.return_value = mock_engine
 
-            service = GitHubService()
+            service = _authorized_service()
             with pytest.raises(PermissionError, match="Policy denied commit creation"):
                 service.create_commit(
                     repo="alice/my-repo",
@@ -372,7 +402,7 @@ class TestErrorsHandled:
 
     def test_list_issues_missing_token_raises_runtime_error(self):
         """list_issues() raises RuntimeError when GitHub token is missing."""
-        service = GitHubService()
+        service = _authorized_service()
 
         with patch("rex.github_service.get_credential_manager") as mock_cm:
             mock_manager = MagicMock()

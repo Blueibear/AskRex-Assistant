@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests.mobile_api.conftest import auth_header, create_user, paired_login_tokens
@@ -133,3 +134,30 @@ def test_home_entities_backend_failure_is_retryable_and_secret_free(client):
     assert error["code"] == "BACKEND_UNAVAILABLE"
     assert error["retryable"] is True
     assert "secret-token" not in error["message"]
+
+
+def test_home_entities_distinguishes_live_empty_inventory_and_provider_failure(client):
+    headers = _headers(client)
+    config = SimpleNamespace(
+        ha_base_url="https://home.test",
+        ha_token="synthetic-fixture",
+        ha_verify_ssl=True,
+        ha_timeout=2,
+    )
+    with (
+        patch("rex.config.load_config", return_value=config),
+        patch("rex.ha.discovery.load_ignored_devices", return_value=[]),
+        patch("rex.ha.discovery._fetch_states", side_effect=[[], TimeoutError]) as fetch,
+    ):
+        empty = client.get("/mobile/home/entities", headers=headers)
+        failed = client.get("/mobile/home/entities", headers=headers)
+
+    assert fetch.call_count == 2
+    assert empty.status_code == 200
+    assert empty.headers["Cache-Control"] == "no-store"
+    assert empty.headers["Vary"] == "Authorization"
+    assert empty.get_json()["configured"] is True
+    assert empty.get_json()["devices"] == []
+    assert failed.status_code == 503
+    assert failed.get_json()["error"]["code"] == "BACKEND_UNAVAILABLE"
+    assert failed.get_json()["error"]["retryable"] is True

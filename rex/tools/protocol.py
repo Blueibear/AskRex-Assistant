@@ -64,6 +64,9 @@ class ToolResult:
     risk: str = "safe"
     stages: tuple[str, ...] = ()
     lifecycle: ActionLifecycleSnapshot | None = None
+    # Private opaque receipt set by the canonical ToolDispatcher for successful
+    # retrieval tools. It is not an adapter- or model-supplied citation.
+    retrieval_receipt: Any = None
 
 
 # ---------------------------------------------------------------------------

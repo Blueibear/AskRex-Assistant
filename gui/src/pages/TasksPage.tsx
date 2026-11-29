@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import type { Task, TaskInput, TaskRun } from '../types/ipc'
 import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
@@ -9,6 +9,8 @@ import { Spinner } from '../components/ui/Spinner'
 import { PageLoadingFallback } from '../components/ui/PageLoadingFallback'
 import { Textarea } from '../components/ui/Textarea'
 import { useToast } from '../components/ui/Toast'
+import { WorkflowDraftForm } from './WorkflowDraftForm'
+import { WorkflowReviews } from './WorkflowReviews'
 
 // ---------------------------------------------------------------------------
 // Schedule helpers
@@ -427,8 +429,11 @@ function LogPanel({ history }: LogPanelProps): React.ReactElement {
 
 export function TasksPage(): React.ReactElement {
   const addToast = useToast()
+  const [reviewListVersion, setReviewListVersion] = useState(0)
   const [tasks, setTasks] = useState<Task[]>([])
   const [loading, setLoading] = useState(true)
+  const [listUnavailable, setListUnavailable] = useState(false)
+  const listRequest = useRef(0)
   const [modalOpen, setModalOpen] = useState(false)
   const [editTask, setEditTask] = useState<Task | null>(null)
   const [form, setForm] = useState<FormState>(emptyForm())
@@ -442,19 +447,27 @@ export function TasksPage(): React.ReactElement {
   const [historyMap, setHistoryMap] = useState<Record<string, TaskRun[] | 'loading'>>({})
 
   const fetchTasks = useCallback((): void => {
+    const request = ++listRequest.current
     window.rex
       .getTasks()
-      .then((result) => setTasks(result))
-      .catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : 'Failed to load tasks'
-        addToast(msg, 'error')
-        setTasks([])
+      .then((result) => {
+        if (request !== listRequest.current) return
+        setTasks(result)
+        setListUnavailable(false)
       })
-      .finally(() => setLoading(false))
-  }, [addToast])
+      .catch(() => {
+        if (request !== listRequest.current) return
+        setTasks([])
+        setListUnavailable(true)
+      })
+      .finally(() => {
+        if (request === listRequest.current) setLoading(false)
+      })
+  }, [])
 
   useEffect(() => {
     fetchTasks()
+    return () => { listRequest.current += 1 }
   }, [fetchTasks])
 
   function openNew(): void {
@@ -564,6 +577,23 @@ export function TasksPage(): React.ReactElement {
       })
   }
 
+  async function removeLightSchedule(task: Task): Promise<void> {
+    setTogglingIds((prev) => new Set(prev).add(task.id))
+    try {
+      await window.rex.deleteTask(task.id)
+      addToast('Schedule removed', 'success')
+    } catch {
+      addToast('Could not confirm that the schedule was removed', 'error')
+    } finally {
+      fetchTasks()
+      setTogglingIds((prev) => {
+        const next = new Set(prev)
+        next.delete(task.id)
+        return next
+      })
+    }
+  }
+
   function handleLastRunExpand(task: Task, e: React.MouseEvent): void {
     e.stopPropagation()
 
@@ -602,6 +632,10 @@ export function TasksPage(): React.ReactElement {
   return (
     <>
       <div className="p-6 max-w-2xl mx-auto">
+        <div className="mb-6 space-y-4">
+          <WorkflowDraftForm onReviewRequested={() => setReviewListVersion((value) => value + 1)} />
+          <WorkflowReviews key={reviewListVersion} onScheduleChange={fetchTasks} />
+        </div>
         {/* Header row */}
         <div className="flex items-center justify-between mb-4">
           <h2 className="text-text-primary text-lg font-semibold">Scheduled Tasks</h2>
@@ -613,8 +647,15 @@ export function TasksPage(): React.ReactElement {
           </Button>
         </div>
 
-        {/* Empty state */}
-        {tasks.length === 0 && (
+        {listUnavailable ? (
+          <div className="flex items-center justify-center mt-16" role="status">
+            <EmptyState
+              icon={<CalendarIcon />}
+              heading="Scheduled tasks are unavailable"
+              action={{ label: 'Try again', onClick: () => { setLoading(true); fetchTasks() } }}
+            />
+          </div>
+        ) : tasks.length === 0 ? (
           <div className="flex items-center justify-center mt-16">
             <EmptyState
               icon={<CalendarIcon />}
@@ -623,7 +664,7 @@ export function TasksPage(): React.ReactElement {
               action={{ label: 'New Task', onClick: openNew }}
             />
           </div>
-        )}
+        ) : null}
 
         {/* Task list */}
         <div className="space-y-3">
@@ -636,15 +677,16 @@ export function TasksPage(): React.ReactElement {
               <div key={task.id}>
                 {/* Card — using div+role to allow nested interactive elements */}
                 <div
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => openEdit(task)}
-                  onKeyDown={(e) => {
+                  role={task.reviewedLight ? undefined : 'button'}
+                  tabIndex={task.reviewedLight ? undefined : 0}
+                  onClick={task.reviewedLight ? undefined : () => openEdit(task)}
+                  onKeyDown={task.reviewedLight ? undefined : (e) => {
                     if (e.key === 'Enter' || e.key === ' ') openEdit(task)
                   }}
                   className={[
                     'w-full text-left bg-surface-raised border border-border px-4 py-4',
-                    'flex items-start justify-between gap-4 hover:border-accent/50 transition-colors cursor-pointer',
+                    'flex items-start justify-between gap-4',
+                    task.reviewedLight ? '' : 'hover:border-accent/50 transition-colors cursor-pointer',
                     isExpanded ? 'rounded-t-lg' : 'rounded-lg',
                     isFailed ? 'border-l-4 border-l-danger' : ''
                   ].join(' ')}
@@ -652,9 +694,16 @@ export function TasksPage(): React.ReactElement {
                   <div className="min-w-0 flex-1">
                     <p className="text-text-primary text-sm font-medium truncate">{task.name}</p>
                     <p className="text-text-secondary text-xs mt-0.5">{task.schedule}</p>
-                    <p className="text-text-secondary text-xs mt-0.5">
-                      <span>Next run:</span> {task.nextRun}
-                    </p>
+                    {task.status === 'active' ? (
+                      <p className="text-text-secondary text-xs mt-0.5">
+                        Scheduled time: {task.nextRun}
+                      </p>
+                    ) : null}
+                    {task.lastInterruptedAt ? (
+                      <p className="text-text-secondary text-xs mt-0.5">
+                        Run interrupted {new Date(task.lastInterruptedAt).toLocaleString()}. Outcome unknown.
+                      </p>
+                    ) : null}
 
                     {/* Last run row */}
                     <button
@@ -662,32 +711,43 @@ export function TasksPage(): React.ReactElement {
                       onClick={(e) => handleLastRunExpand(task, e)}
                       className="mt-1.5 flex items-center gap-1.5 text-xs text-text-secondary hover:text-text-primary transition-colors"
                     >
-                      <span>Last run:</span>
+                      <span>Last recorded outcome:</span>
                       <span>
                         {task.lastRun
                           ? relativeTime(new Date(task.lastRun.timestamp))
-                          : 'Never'}
+                          : 'None'}
                       </span>
                       {task.lastRun ? (
                         <Badge variant={task.lastRun.result === 'success' ? 'success' : 'danger'}>
                           {task.lastRun.result}
                         </Badge>
-                      ) : (
-                        <Badge variant="default">never</Badge>
-                      )}
+                      ) : null}
                       <span className="ml-0.5 text-[10px]">{isExpanded ? '▲' : '▼'}</span>
                     </button>
                   </div>
 
                   <div className="flex items-center gap-3 shrink-0 mt-0.5">
                     <Badge variant={statusVariant(task.status)} className="capitalize">
-                      {task.status}
+                      {task.reviewedLight && task.status === 'paused' ? 'Inactive' : task.status}
                     </Badge>
-                    <EnableToggle
-                      enabled={task.status === 'active'}
-                      busy={togglingIds.has(task.id)}
-                      onToggle={(e) => handleToggleEnabled(task, e)}
-                    />
+                    {task.reviewedLight ? (
+                      <Button type="button" size="sm" disabled={togglingIds.has(task.id)}
+                        onClick={() => void removeLightSchedule(task)}>
+                        Remove schedule
+                      </Button>
+                    ) : task.agentMonitor && task.status === 'paused' ? (
+                      <a className="text-xs text-accent hover:underline" href="#/settings?section=privacy"
+                        onClick={(event) => event.stopPropagation()}
+                        onKeyDown={(event) => event.stopPropagation()}>
+                        Resume in Settings
+                      </a>
+                    ) : (
+                      <EnableToggle
+                        enabled={task.status === 'active'}
+                        busy={togglingIds.has(task.id)}
+                        onToggle={(e) => handleToggleEnabled(task, e)}
+                      />
+                    )}
                   </div>
                 </div>
 

@@ -8,10 +8,9 @@ and never route through another user's account, provider, or credentials.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import Mock
 
 import pytest
 
@@ -291,145 +290,24 @@ class TestLocalToolExecutor:
 # ---------------------------------------------------------------------------
 
 
-class TestSchedulerIsolation:
-    def test_run_calendar_sync_runs_per_stored_owner(self, monkeypatch):
-        from rex import services
+def test_calendar_scheduler_does_not_use_foreground_reads_without_consent(monkeypatch):
+    from rex.calendar_service import CalendarService
+    from rex.integrations import _setup
 
-        resolver = CalendarAccountResolver.from_raw_config(
-            {
-                "calendar": {
-                    "accounts": [
-                        {"id": "alice-cal", "provider": "stub"},
-                        {"id": "bob-cal", "provider": "stub"},
-                    ]
-                },
-                "users": {
-                    ALICE: {"calendar_accounts": [{"account_id": "alice-cal"}]},
-                    BOB: {"calendar_accounts": [{"account_id": "bob-cal"}]},
-                },
-            }
-        )
-        monkeypatch.setattr(CalendarAccountResolver, "load", classmethod(lambda cls: resolver))
-
-        calendar = MagicMock()
-        services._run_calendar_sync(calendar)
-        users = [c.kwargs["user_id"] for c in calendar.refresh_upcoming.call_args_list]
-        assert users == [ALICE, BOB]
-
-    def test_one_owner_failure_does_not_fall_through(self, monkeypatch):
-        from rex import services
-
-        resolver = CalendarAccountResolver.from_raw_config(
-            {
-                "calendar": {
-                    "accounts": [
-                        {"id": "alice-cal", "provider": "stub"},
-                        {"id": "bob-cal", "provider": "stub"},
-                    ]
-                },
-                "users": {
-                    ALICE: {"calendar_accounts": [{"account_id": "alice-cal"}]},
-                    BOB: {"calendar_accounts": [{"account_id": "bob-cal"}]},
-                },
-            }
-        )
-        monkeypatch.setattr(CalendarAccountResolver, "load", classmethod(lambda cls: resolver))
-
-        calendar = MagicMock()
-
-        def refresh(*, user_id):
-            if user_id == ALICE:
-                raise RuntimeError("alice backend down")
-            return []
-
-        calendar.refresh_upcoming.side_effect = refresh
-        services._run_calendar_sync(calendar)  # must not raise
-        users = [c.kwargs["user_id"] for c in calendar.refresh_upcoming.call_args_list]
-        assert users == [ALICE, BOB]
-
-    def test_ownerless_setup_never_touches_named_users(self, monkeypatch):
-        """With nothing configured, the legacy sync runs only as the
-        explicit default profile — never as a named user."""
-        from rex import services
-
-        empty = CalendarAccountResolver.from_raw_config({})
-        monkeypatch.setattr(CalendarAccountResolver, "load", classmethod(lambda cls: empty))
-
-        calendar = MagicMock()
-        services._run_calendar_sync(calendar)
-        users = [c.kwargs["user_id"] for c in calendar.refresh_upcoming.call_args_list]
-        assert users == ["default"]
-
-    def test_scheduled_job_publishes_safe_envelope_per_owner(self, monkeypatch):
-        from rex.integrations import _setup
-
-        resolver = CalendarAccountResolver.from_raw_config(
-            {
-                "calendar": {"accounts": [{"id": "alice-cal", "provider": "stub"}]},
-                "users": {ALICE: {"calendar_accounts": [{"account_id": "alice-cal"}]}},
-            }
-        )
-        monkeypatch.setattr(CalendarAccountResolver, "load", classmethod(lambda cls: resolver))
-
-        callbacks: dict[str, Any] = {}
-        scheduler = MagicMock()
-        scheduler.register_callback.side_effect = lambda name, fn: callbacks.__setitem__(name, fn)
-        published: list[Any] = []
-        bus = MagicMock()
-        bus.publish.side_effect = published.append
-        monkeypatch.setattr(_setup, "get_scheduler", lambda: scheduler)
-        monkeypatch.setattr(_setup, "get_event_bus", lambda: bus)
-
-        from rex.calendar_service import CalendarEvent
-
-        start = datetime.now(UTC) + timedelta(hours=1)
-        event = CalendarEvent(
-            title="Alice secret sync event",
-            start_time=start,
-            end_time=start + timedelta(hours=1),
-            attendees=["private@example.com"],
-            location="Secret site",
-        )
-        calendar = MagicMock()
-        calendar.get_upcoming_events.return_value = [event]
-        monkeypatch.setattr(_setup, "get_calendar_service", lambda: calendar)
-
-        _setup.setup_calendar_job()
-        callbacks["sync_calendar"](MagicMock())
-
-        assert calendar.get_upcoming_events.call_args.kwargs["user_id"] == ALICE
-
-        by_topic = {e.event_type: e.payload for e in published}
-        assert f"calendar.update.user.{ALICE}" in by_topic
-        assert "calendar.update" in by_topic
-        shared = by_topic["calendar.update"]
-        assert set(shared) == {"count", "user_id"}
-        assert "secret" not in str(shared).lower()
-        private = by_topic[f"calendar.update.user.{ALICE}"]
-        assert private["events"][0]["title"] == "Alice secret sync event"
-
-    def test_scheduled_job_skips_when_no_owners(self, monkeypatch):
-        from rex.integrations import _setup
-
-        empty = CalendarAccountResolver.from_raw_config({})
-        monkeypatch.setattr(CalendarAccountResolver, "load", classmethod(lambda cls: empty))
-
-        callbacks: dict[str, Any] = {}
-        scheduler = MagicMock()
-        scheduler.register_callback.side_effect = lambda name, fn: callbacks.__setitem__(name, fn)
-        bus = MagicMock()
-        service_touched = {"value": False}
-
-        def get_service():
-            service_touched["value"] = True
-            return MagicMock()
-
-        monkeypatch.setattr(_setup, "get_scheduler", lambda: scheduler)
-        monkeypatch.setattr(_setup, "get_event_bus", lambda: bus)
-        monkeypatch.setattr(_setup, "get_calendar_service", get_service)
-
-        _setup.setup_calendar_job()
-        callbacks["sync_calendar"](MagicMock())
-
-        assert service_touched["value"] is False
-        bus.publish.assert_not_called()
+    resolver = CalendarAccountResolver.from_raw_config(
+        {
+            "calendar": {"accounts": [{"id": "alice-cal", "provider": "stub"}]},
+            "users": {ALICE: {"calendar_accounts": [{"account_id": "alice-cal"}]}},
+        }
+    )
+    monkeypatch.setattr(CalendarAccountResolver, "load", classmethod(lambda _: resolver))
+    scheduler = Mock()
+    monkeypatch.setattr(_setup, "get_scheduler", lambda: scheduler)
+    foreground = Mock(return_value=[])
+    monkeypatch.setattr(CalendarService, "get_upcoming_events", foreground)
+    bus = Mock()
+    monkeypatch.setattr(_setup, "get_event_bus", lambda: bus)
+    _setup.setup_calendar_job()
+    scheduler.register_callback.call_args.args[1](Mock())
+    foreground.assert_not_called()
+    bus.publish.assert_not_called()

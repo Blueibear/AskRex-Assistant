@@ -32,6 +32,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from rex.assistant_errors import IntegrationNotConfiguredError
@@ -48,6 +49,7 @@ from rex.openclaw.event_bus import EventBus
 logger = logging.getLogger(__name__)
 
 _REPO_SEED_PATH = Path("data/mock_calendar.json")
+_ICS_SNAPSHOT_TTL_SECONDS = 60
 
 _NOT_CONFIGURED_FOR_USER_MSG = "Calendar: not configured"
 
@@ -204,9 +206,10 @@ class CalendarService:
 
         # Per-user isolated stores, keyed by (user_id, account_id or "").
         self._stores: dict[tuple[str, str], _EventStore] = {}
-        # ICS backends cached per (user_id, account_id).  A backend created
-        # for one user is never served to another.
-        self._user_backends: dict[tuple[str, str], Any] = {}
+        # Read-only snapshots are bound to the owner's exact account definition.
+        self._ics_stores: dict[
+            tuple[str, str], tuple[CalendarAccountDefinition, _EventStore, float]
+        ] = {}
 
         # Injected authorization/routing resolver (tests/embedding only; the
         # production path loads lazily so config changes — including account
@@ -285,7 +288,7 @@ class CalendarService:
             return None
 
         if definition.provider == "ics":
-            return self._ics_store(validated, definition)
+            return self._ics_store(validated, definition, account_id)
         if definition.provider == "stub":
             return self._stub_disk_store(validated, definition.id)
 
@@ -351,29 +354,37 @@ class CalendarService:
             self._stores[key] = store
         return store
 
-    def _ics_store(self, user_id: str, definition: CalendarAccountDefinition) -> _EventStore | None:
-        """Return the user's store seeded from their authorized ICS source."""
+    def _ics_store(
+        self, user_id: str, definition: CalendarAccountDefinition, account_id: str | None
+    ) -> _EventStore | None:
+        """Return the snapshot for the currently authorized ICS source."""
+        from rex.calendar_backends.ics_backend import ICSCalendarBackend
+
         key = (user_id, definition.id)
-        store = self._stores.get(key)
-        if store is not None:
-            return store
+        observed_at = monotonic()
+        cached = self._ics_stores.get(key)
+        if cached is not None and cached[0] == definition and observed_at < cached[2]:
+            return cached[1]
+        self._ics_stores.pop(key, None)
 
-        backend = self._user_backends.get(key)
-        if backend is None:
-            from rex.calendar_backends.ics_backend import ICSCalendarBackend
+        backend = ICSCalendarBackend(
+            source=definition.ics_source,
+            url_timeout=definition.ics_url_timeout,
+        )
+        if not backend.connect():
+            logger.warning("ICS calendar backend failed to connect")
+            return None
+        events = backend.fetch_events()
+        try:
+            current = self._get_resolver().resolve_account(user_id, account_id)
+        except CalendarAccountAccessError:
+            return None
+        expires_at = observed_at + _ICS_SNAPSHOT_TTL_SECONDS
+        if current != definition or monotonic() >= expires_at:
+            return None
 
-            backend = ICSCalendarBackend(
-                source=definition.ics_source,
-                url_timeout=definition.ics_url_timeout,
-            )
-            if not backend.connect():
-                logger.warning("ICS calendar backend failed to connect for user %r", user_id)
-                return None
-            self._user_backends[key] = backend
-
-        events = list(backend.fetch_events())
         store = _EventStore(events, None, definition.id)
-        self._stores[key] = store
+        self._ics_stores[key] = (definition, store, expires_at)
         return store
 
     # ------------------------------------------------------------------
@@ -384,7 +395,7 @@ class CalendarService:
         try:
             self._event_bus.publish(topic, payload)
         except Exception as exc:
-            logger.debug("EventBus publish failed for %s: %s", topic, exc)
+            logger.debug("Calendar event publication failed (%s)", type(exc).__name__)
 
     def _publish_user_event(
         self,
@@ -468,7 +479,8 @@ class CalendarService:
         account_id: str | None = None,
     ) -> list[CalendarEvent]:
         validated = require_user_id(user_id)
-        events = self._events_for(validated, account_id)
+        store = self._get_store(validated, account_id)
+        events = list(store.events) if store is not None else []
         now = datetime.now(UTC)
         horizon = now + timedelta(hours=horizon_hours)
 
@@ -485,6 +497,7 @@ class CalendarService:
             {
                 "count": len(upcoming),
                 "user_id": validated,
+                "account_id": store.account_id if store is not None else None,
                 "events": [e.to_summary() for e in upcoming],
             },
         )

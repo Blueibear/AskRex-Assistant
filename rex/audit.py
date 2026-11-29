@@ -15,12 +15,13 @@ before being written to disk to prevent sensitive data exposure.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from rex.contracts.core import redact_sensitive_keys
 
@@ -130,6 +131,8 @@ class AuditLogger:
         log_dir: Path | str | None = None,
         log_file: str = DEFAULT_LOG_FILE,
         log_path: Path | str | None = None,
+        *,
+        create_dir: bool = True,
     ) -> None:
         """Initialize the audit logger.
 
@@ -137,6 +140,7 @@ class AuditLogger:
             log_dir: Directory to store log files. Defaults to data/logs.
             log_file: Name of the log file. Defaults to audit.log.
             log_path: Optional full path to the log file. Overrides log_dir/log_file.
+            create_dir: Whether to create the log directory at initialization.
         """
         if log_path is not None:
             self._log_path = Path(log_path)
@@ -149,14 +153,15 @@ class AuditLogger:
             self._log_file = log_file
             self._log_path = self._log_dir / self._log_file
         self._lock = Lock()
-        self._ensure_log_dir()
+        if create_dir:
+            self._ensure_log_dir()
 
     def _ensure_log_dir(self) -> None:
         """Create the log directory if it doesn't exist."""
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            logger.warning("Could not create log directory %s: %s", self._log_dir, e)
+        except OSError:
+            logger.warning("Could not create audit log directory")
 
     @property
     def log_path(self) -> Path:
@@ -208,8 +213,8 @@ class AuditLogger:
             try:
                 with open(self._log_path, "a", encoding="utf-8") as f:
                     f.write(json_line)
-            except OSError as e:
-                logger.error("Failed to write audit log: %s", e)
+            except OSError:
+                logger.error("Failed to write audit log")
 
     def read(
         self,
@@ -226,29 +231,16 @@ class AuditLogger:
             List of log entries matching the time range criteria.
         """
         entries: list[LogEntry] = []
-
-        if not self._log_path.exists():
-            return entries
-
-        try:
-            with open(self._log_path, encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        entry = LogEntry.model_validate_json(line)
-                        # Apply time range filter
-                        if start_time is not None and entry.timestamp < start_time:
-                            continue
-                        if end_time is not None and entry.timestamp > end_time:
-                            continue
-                        entries.append(entry)
-                    except Exception as e:
-                        logger.warning("Skipping malformed log entry: %s", e)
-        except OSError as e:
-            logger.error("Failed to read audit log: %s", e)
-
+        for entry in self.iter_entries():
+            try:
+                if start_time is not None and entry.timestamp < start_time:
+                    continue
+                if end_time is not None and entry.timestamp > end_time:
+                    continue
+            except TypeError:
+                logger.warning("Skipping audit record with incompatible timestamp")
+                continue
+            entries.append(entry)
         return entries
 
     def read_by_action_id(self, action_id: str) -> LogEntry | None:
@@ -260,25 +252,41 @@ class AuditLogger:
         Returns:
             The matching log entry or None if not found.
         """
-        if not self._log_path.exists():
-            return None
+        return next((entry for entry in self.iter_entries() if entry.action_id == action_id), None)
 
+    def iter_entries(
+        self, *, strict_io: bool = False, tail_bytes: int | None = None
+    ) -> Iterator[LogEntry]:
+        """Parse records individually so one damaged row cannot hide later ones."""
         try:
-            with open(self._log_path, encoding="utf-8") as f:
-                for line in f:
+            with self._log_path.open("rb") as stream:
+                lines: Iterable[bytes]
+                if tail_bytes is not None:
+                    end = stream.seek(0, 2)
+                    start = max(0, end - tail_bytes)
+                    if start:
+                        stream.seek(start - 1)
+                        if stream.read(1) != b"\n":
+                            stream.readline(tail_bytes)
+                    else:
+                        stream.seek(0)
+                    lines = stream.read(max(0, end - stream.tell())).split(b"\n")
+                else:
+                    lines = stream
+                for line in lines:
                     line = line.strip()
                     if not line:
                         continue
                     try:
-                        entry = LogEntry.model_validate_json(line)
-                        if entry.action_id == action_id:
-                            return entry
-                    except Exception:
-                        continue
-        except OSError as e:
-            logger.error("Failed to read audit log: %s", e)
-
-        return None
+                        yield LogEntry.model_validate_json(line)
+                    except ValidationError:
+                        logger.warning("Skipping malformed audit record")
+        except FileNotFoundError:
+            return
+        except OSError:
+            if strict_io:
+                raise
+            logger.error("Failed to read audit log")
 
     def export(self, path: str | Path) -> int:
         """Export all log entries to a specified path.

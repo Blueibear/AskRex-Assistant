@@ -13,8 +13,11 @@ from __future__ import annotations
 import email
 import email.policy
 import email.utils
+import hashlib
 import imaplib
+import json
 import logging
+import re
 import smtplib
 import ssl
 from datetime import UTC, datetime
@@ -25,6 +28,16 @@ from rex.email_backends.base import EmailBackend, EmailEnvelope, SendResult
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = 30
+_UID_PATTERN = re.compile(rb"(?:^|[ (])UID ([^ ()]+)(?=[ )]|$)", re.IGNORECASE)
+_FLAGS_PATTERN = re.compile(rb"\bFLAGS \([^)]*\)", re.IGNORECASE)
+
+
+def _imap_identifier(value: object) -> int | None:
+    if isinstance(value, bytes) and re.fullmatch(rb"[1-9][0-9]{0,9}", value):
+        number = int(value)
+        if number <= 0xFFFFFFFF:
+            return number
+    return None
 
 
 def _create_default_ssl_context() -> ssl.SSLContext:
@@ -83,6 +96,7 @@ class ImapSmtpEmailBackend(EmailBackend):
         self._smtp_factory = smtp_client_factory
 
         self._imap: imaplib.IMAP4_SSL | None = None
+        self._uid_validity: int | None = None
         self._connected = False
 
     # ------------------------------------------------------------------
@@ -90,6 +104,7 @@ class ImapSmtpEmailBackend(EmailBackend):
     # ------------------------------------------------------------------
 
     def connect(self) -> bool:
+        self._uid_validity = None
         try:
             if self._imap_factory is not None:
                 self._imap = self._imap_factory()  # type: ignore[operator]
@@ -101,27 +116,24 @@ class ImapSmtpEmailBackend(EmailBackend):
                     timeout=self._timeout,
                 )
             self._imap.login(self._username, self._password)
-            self._imap.select("INBOX")
+            status, _ = self._imap.select("INBOX")
+            if status != "OK":
+                raise imaplib.IMAP4.error("mailbox selection failed")
+            validity = self._imap.response("UIDVALIDITY")
+            if isinstance(validity, tuple) and len(validity) == 2:
+                code, values = validity
+                if code == "UIDVALIDITY" and isinstance(values, list) and len(values) == 1:
+                    self._uid_validity = _imap_identifier(values[0])
             self._connected = True
-            logger.info(
-                "IMAP connected to %s:%d as %s",
-                self._imap_host,
-                self._imap_port,
-                self._username,
-            )
+            logger.info("IMAP connected")
             return True
-        except imaplib.IMAP4.error as exc:
-            logger.error("IMAP authentication failed for %s: %s", self._username, exc)
-            self._connected = False
+        except imaplib.IMAP4.error:
+            logger.error("IMAP authentication or mailbox selection failed")
+            self.disconnect()
             return False
         except Exception as exc:
-            logger.error(
-                "IMAP connection failed (%s:%d): %s",
-                self._imap_host,
-                self._imap_port,
-                exc,
-            )
-            self._connected = False
+            logger.error("IMAP connection failed (%s)", type(exc).__name__)
+            self.disconnect()
             return False
 
     def fetch_unread(self, limit: int = 10) -> list[EmailEnvelope]:
@@ -144,23 +156,32 @@ class ImapSmtpEmailBackend(EmailBackend):
                     if env is not None:
                         envelopes.append(env)
                 except Exception as exc:
-                    logger.warning("Failed to fetch message %s: %s", num, exc)
+                    logger.warning("IMAP message fetch failed (%s)", type(exc).__name__)
 
             return envelopes
         except Exception as exc:
-            logger.error("IMAP fetch_unread failed: %s", exc)
+            logger.error("IMAP unread fetch failed (%s)", type(exc).__name__)
             return []
 
     def _fetch_envelope(self, msg_num: bytes) -> EmailEnvelope | None:
         assert self._imap is not None
-        status, parts = self._imap.fetch(msg_num, "(RFC822.HEADER)")  # type: ignore[arg-type]
-        if status != "OK" or not parts or not parts[0]:
+        status, parts = self._imap.fetch(msg_num, "(UID FLAGS BODY.PEEK[HEADER])")  # type: ignore[arg-type]
+        if status != "OK" or not parts:
             return None
 
-        header_data = parts[0]
-        if isinstance(header_data, tuple) and len(header_data) >= 2:
-            raw_headers = header_data[1]
+        for index, part in enumerate(parts):
+            if isinstance(part, tuple) and part[0].startswith(msg_num + b" ("):
+                metadata, raw_headers = part
+                # imaplib stores syntax after the literal as a separate fragment.
+                tail = parts[index + 1] if index + 1 < len(parts) else None
+                if isinstance(tail, bytes) and tail.startswith(b" "):
+                    metadata += tail
+                flags = imaplib.ParseFlags(metadata.upper())
+                break
         else:
+            return None
+
+        if rb"\SEEN" in flags or rb"\DELETED" in flags:
             return None
 
         msg = email.message_from_bytes(raw_headers, policy=email.policy.default)
@@ -182,7 +203,27 @@ class ImapSmtpEmailBackend(EmailBackend):
             received_at=received_at,
             to_addrs=to_addrs,
             labels=["unread"],
+            flagged=rb"\FLAGGED" in flags,
+            notice_key=self._notice_key(metadata),
         )
+
+    def _notice_key(self, metadata: bytes) -> str | None:
+        """Bind an Inbox notice to server metadata outside the message headers."""
+        if self._uid_validity is None:
+            return None
+        uids = _UID_PATTERN.findall(_FLAGS_PATTERN.sub(b"", metadata))
+        uid = _imap_identifier(uids[0]) if len(uids) == 1 else None
+        if uid is None:
+            return None
+        key = [
+            self._imap_host.lower(),
+            self._imap_port,
+            self._username,
+            "INBOX",
+            self._uid_validity,
+            uid,
+        ]
+        return hashlib.sha256(json.dumps(key).encode("ascii")).hexdigest()
 
     def list_mailboxes(self) -> list[str]:
         if not self._connected or self._imap is None:
@@ -295,12 +336,13 @@ class ImapSmtpEmailBackend(EmailBackend):
     def disconnect(self) -> None:
         if self._imap is not None:
             try:
-                self._imap.close()
+                # CLOSE can expunge messages in a read-write selected mailbox.
                 self._imap.logout()
             except Exception:
                 pass
             self._imap = None
         self._connected = False
+        self._uid_validity = None
 
     @property
     def is_connected(self) -> bool:

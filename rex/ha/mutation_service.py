@@ -10,6 +10,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -44,6 +45,19 @@ class HAMutation:
     parameters: dict[str, Any]
     request_id: str
     confirmation_token: str | None = None
+    review_binding: str | None = None
+    review_plan_id: str | None = None
+
+
+@dataclass(frozen=True)
+class HAReviewVerification:
+    """Content-minimal evidence read from the canonical mutation journal."""
+
+    owner_id: str
+    action_id: str
+    plan_id: str
+    intent_digest: str
+    verified_at: datetime
 
 
 @dataclass
@@ -210,7 +224,14 @@ class HAMutationService:
             return False, "Confirmation has already been used."
         return True, "confirmed"
 
-    def execute(self, mutation: HAMutation) -> HAMutationResult:
+    def execute(
+        self,
+        mutation: HAMutation,
+        *,
+        require_dispatch_authority: Callable[[], None] | None = None,
+        require_readback_authority: Callable[[], object] | None = None,
+    ) -> HAMutationResult:
+        """Check optional caller authority around the provider write and observation."""
         started = time.perf_counter()
         try:
             user_id = validate_user_id(mutation.user_id)
@@ -223,41 +244,72 @@ class HAMutationService:
                 raise ValueError("entity_id must match the requested domain")
             if mutation.parameters.get("entity_id", entity_id) != entity_id:
                 raise ValueError("parameters.entity_id must match entity_id")
+            data = deepcopy(mutation.parameters)
+            data["entity_id"] = entity_id
+            intent_digest = self._intent_digest(mutation, user_id, domain, service, data)
         except ValueError as exc:
             return self._result(mutation, HAOutcome.DENIED, HARisk.PROHIBITED, str(exc))
-
-        try:
-            prior = self._prior_result(mutation.request_id, user_id)
-        except PermissionError as exc:
-            return self._result(mutation, HAOutcome.DENIED, HARisk.PROHIBITED, str(exc))
-        if prior is not None:
-            return prior
+        except TypeError:
+            return self._result(
+                mutation, HAOutcome.DENIED, HARisk.PROHIBITED, "Invalid Home Assistant parameters."
+            )
 
         risk = classify_ha_risk(domain, service)
         if self._authorized_users is not None and user_id not in self._authorized_users:
             result = self._result(mutation, HAOutcome.DENIED, risk, "User is not permitted.")
-            return self._record(result, user_id)
+            return self._record(result, user_id, intent_digest)
         if risk == HARisk.PROHIBITED:
             result = self._result(
                 mutation, HAOutcome.DENIED, risk, "This Home Assistant action is prohibited."
             )
-            return self._record(result, user_id)
-        if risk == HARisk.SENSITIVE:
-            if not mutation.confirmation_token:
-                token = self.issue_confirmation(mutation)
-                return self._result(
-                    mutation,
-                    HAOutcome.CONFIRMATION_REQUIRED,
-                    risk,
-                    f"Confirm {domain}.{service} for {entity_id} within {self._ttl} seconds.",
-                    token,
-                )
+            return self._record(result, user_id, intent_digest)
+        prior = self._prior_result(mutation, user_id, intent_digest, require_readback_authority)
+        if prior is not None:
+            return prior
+
+        if risk == HARisk.SENSITIVE and not mutation.confirmation_token:
+            token = self.issue_confirmation(mutation)
+            return self._result(
+                mutation,
+                HAOutcome.CONFIRMATION_REQUIRED,
+                risk,
+                f"Confirm {domain}.{service} for {entity_id} within {self._ttl} seconds.",
+                token,
+            )
+
+        # Persist the claim before any provider write. An interrupted attempt must
+        # remain uncertain until independently reconciled, even across processes.
+        claim = json.dumps({"intent_digest": intent_digest, "pending": True})
+        with self._connect() as conn:
+            claimed = conn.execute(
+                "INSERT INTO ha_requests (request_id, user_id, result_json) VALUES (?, ?, ?) "
+                "ON CONFLICT(request_id) DO NOTHING",
+                (mutation.request_id, user_id, claim),
+            ).rowcount
+        if not claimed:
+            return self._prior_result(
+                mutation, user_id, intent_digest, require_readback_authority
+            ) or self._result(
+                mutation, HAOutcome.ATTEMPTED_UNVERIFIED, risk, "A competing request was recorded."
+            )
+
+        if risk == HARisk.SENSITIVE and mutation.confirmation_token:
             valid, reason = self._consume_confirmation(mutation, mutation.confirmation_token)
             if not valid:
                 result = self._result(mutation, HAOutcome.DENIED, risk, reason)
-                return self._record(result, user_id)
+                return self._record(result, user_id, intent_digest, claim=claim)
 
-        data = {**mutation.parameters, "entity_id": entity_id}
+        try:
+            if require_dispatch_authority is not None:
+                require_dispatch_authority()
+        except Exception:
+            # The provider was never called. Release only this exact claim.
+            with self._connect() as conn:
+                conn.execute(
+                    "DELETE FROM ha_requests WHERE request_id = ? AND user_id = ? AND result_json = ?",
+                    (mutation.request_id, user_id, claim),
+                )
+            raise
         try:
             self._client.call_service(domain, service, data)
         except Exception as exc:
@@ -268,7 +320,7 @@ class HAMutationService:
             prefix = "Dispatch timed out after a possible write" if uncertain else "Dispatch failed"
             result = self._result(mutation, status, risk, f"{prefix}: {exc}")
             result.latency_ms = (time.perf_counter() - started) * 1000
-            return self._record(result, user_id)
+            return self._record(result, user_id, intent_digest, claim=claim)
 
         expected = self._expected_state(domain, service, data)
         if expected is None:
@@ -279,14 +331,18 @@ class HAMutationService:
                 "Home Assistant accepted the request, but no independent state proof is defined.",
             )
             result.latency_ms = (time.perf_counter() - started) * 1000
-            return self._record(result, user_id)
+            return self._record(result, user_id, intent_digest, claim=claim)
 
         last_state: dict[str, Any] | None = None
         for attempt in range(self._verification_attempts):
+            if require_readback_authority is not None:
+                require_readback_authority()
             try:
                 state = self._client.get_state(entity_id)
             except Exception:
                 state = None
+            if require_readback_authority is not None:
+                require_readback_authority()
             last_state = state
             if self._state_matches(state, expected):
                 result = self._result(
@@ -295,7 +351,19 @@ class HAMutationService:
                 result.expected = {"state": expected[0], "attributes": expected[1]}
                 result.actual = state
                 result.latency_ms = (time.perf_counter() - started) * 1000
-                return self._record(result, user_id)
+                return self._record(
+                    result,
+                    user_id,
+                    intent_digest,
+                    claim=claim,
+                    review_plan_id=(
+                        mutation.review_plan_id
+                        if mutation.review_binding
+                        and require_dispatch_authority is not None
+                        and require_readback_authority is not None
+                        else None
+                    ),
+                )
             if attempt + 1 < self._verification_attempts:
                 self._sleep(self._verification_interval)
 
@@ -308,7 +376,79 @@ class HAMutationService:
         result.expected = {"state": expected[0], "attributes": expected[1]}
         result.actual = last_state
         result.latency_ms = (time.perf_counter() - started) * 1000
-        return self._record(result, user_id)
+        return self._record(result, user_id, intent_digest, claim=claim)
+
+    @staticmethod
+    def _intent_digest(
+        mutation: HAMutation, user_id: str, domain: str, service: str, data: dict[str, Any]
+    ) -> str:
+        intent: list[object] = [user_id, domain, service, data, mutation.review_binding]
+        if mutation.review_plan_id is not None:
+            intent.append(mutation.review_plan_id)
+        canonical = json.dumps(intent, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def read_review_verification(self, mutation: HAMutation) -> HAReviewVerification | None:
+        """Read independent verification for this exact reviewed intent without dispatch."""
+        plan_id = mutation.review_plan_id
+        if not plan_id or not mutation.review_binding:
+            return None
+        owner = validate_user_id(mutation.user_id)
+        if self._authorized_users is not None and owner not in self._authorized_users:
+            return None
+        entity_id = mutation.entity_id.strip()
+        data = deepcopy(mutation.parameters)
+        if data.get("entity_id", entity_id) != entity_id:
+            return None
+        data["entity_id"] = entity_id
+        digest = self._intent_digest(
+            mutation, owner, mutation.domain.strip().lower(), mutation.service.strip().lower(), data
+        )
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT result_json FROM ha_requests WHERE request_id = ? AND user_id = ?",
+                (mutation.request_id, owner),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            payload = json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        receipt = payload.get("review_verification")
+        if (
+            payload.get("status") != HAOutcome.VERIFIED
+            or payload.get("intent_digest") != digest
+            or not isinstance(receipt, dict)
+            or receipt.get("plan_id") != plan_id
+        ):
+            return None
+        timestamp = receipt.get("verified_at")
+        signature = receipt.get("signature")
+        if (
+            not isinstance(timestamp, str)
+            or not isinstance(signature, str)
+            or not signature.isascii()
+        ):
+            return None
+        if not hmac.compare_digest(
+            self._review_signature(owner, mutation.request_id, plan_id, digest, timestamp),
+            signature,
+        ):
+            return None
+        return HAReviewVerification(
+            owner, mutation.request_id, plan_id, digest, datetime.fromisoformat(timestamp)
+        )
+
+    def _review_signature(
+        self, owner: str, action_id: str, plan_id: str, digest: str, timestamp: str
+    ) -> str:
+        payload = json.dumps(
+            ["ha-reviewed-readback/1", owner, action_id, plan_id, digest, timestamp]
+        )
+        return hmac.new(self._secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()
 
     @staticmethod
     def _expected_state(
@@ -349,28 +489,89 @@ class HAMutationService:
                 return False
         return True
 
-    def _prior_result(self, request_id: str, user_id: str) -> HAMutationResult | None:
+    def _prior_result(
+        self,
+        mutation: HAMutation,
+        user_id: str,
+        intent_digest: str,
+        require_readback_authority: Callable[[], object] | None,
+    ) -> HAMutationResult | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT user_id, result_json FROM ha_requests WHERE request_id = ?", (request_id,)
+                "SELECT user_id, result_json FROM ha_requests WHERE request_id = ?",
+                (mutation.request_id,),
             ).fetchone()
         if row is None:
             return None
         if row[0] != user_id:
-            raise PermissionError("request_id belongs to another user")
+            return self._result(
+                mutation, HAOutcome.DENIED, HARisk.PROHIBITED, "request_id belongs to another user"
+            )
         payload = json.loads(row[1])
+        recorded_digest = payload.pop("intent_digest", None)
+        if recorded_digest is None:
+            return self._result(
+                mutation,
+                HAOutcome.ATTEMPTED_UNVERIFIED,
+                classify_ha_risk(mutation.domain, mutation.service),
+                "The saved request has no exact action binding. No new request was sent.",
+            )
+        if recorded_digest != intent_digest:
+            return self._result(
+                mutation,
+                HAOutcome.DENIED,
+                HARisk.PROHIBITED,
+                "request_id belongs to a different Home Assistant action",
+            )
+        if payload.get("pending") is True:
+            return self._result(
+                mutation,
+                HAOutcome.ATTEMPTED_UNVERIFIED,
+                classify_ha_risk(mutation.domain, mutation.service),
+                "The request was claimed, but no final outcome is available.",
+            )
         payload["status"] = HAOutcome(payload["status"])
         payload["risk"] = HARisk(payload["risk"])
         payload.pop("success", None)
         payload.pop("lifecycle", None)
+        payload.pop("review_verification", None)
+        if require_readback_authority is not None:
+            require_readback_authority()
         return HAMutationResult(**payload)
 
-    def _record(self, result: HAMutationResult, user_id: str) -> HAMutationResult:
+    def _record(
+        self,
+        result: HAMutationResult,
+        user_id: str,
+        intent_digest: str,
+        *,
+        claim: str | None = None,
+        review_plan_id: str | None = None,
+    ) -> HAMutationResult:
+        record = {**result.to_dict(), "intent_digest": intent_digest}
+        if review_plan_id is not None:
+            verified_at = datetime.now(UTC).isoformat()
+            record["review_verification"] = {
+                "plan_id": review_plan_id,
+                "verified_at": verified_at,
+                "signature": self._review_signature(
+                    user_id, result.request_id, review_plan_id, intent_digest, verified_at
+                ),
+            }
+        payload = json.dumps(record, sort_keys=True)
         with self._connect() as conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO ha_requests (request_id, user_id, result_json) VALUES (?, ?, ?)",
-                (result.request_id, user_id, json.dumps(result.to_dict(), sort_keys=True)),
-            )
+            if claim is None:
+                conn.execute(
+                    "INSERT INTO ha_requests (request_id, user_id, result_json) VALUES (?, ?, ?) "
+                    "ON CONFLICT(request_id) DO NOTHING",
+                    (result.request_id, user_id, payload),
+                )
+            elif not conn.execute(
+                "UPDATE ha_requests SET result_json = ? "
+                "WHERE request_id = ? AND user_id = ? AND result_json = ?",
+                (payload, result.request_id, user_id, claim),
+            ).rowcount:
+                raise RuntimeError("The Home Assistant request claim could not be finalized.")
         self._audit(result, user_id)
         return result
 

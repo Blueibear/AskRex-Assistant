@@ -90,7 +90,7 @@ def _unescape(text: str) -> str:
     )
 
 
-def parse_ics(text: str) -> list[CalendarEvent]:
+def parse_ics(text: str, *, for_notifications: bool = False) -> list[CalendarEvent]:
     """Parse ICS text and return a list of CalendarEvents.
 
     Only VEVENT components are extracted.  Recurring events (RRULE) are not
@@ -98,6 +98,7 @@ def parse_ics(text: str) -> list[CalendarEvent]:
 
     Args:
         text: Raw ``.ics`` file content.
+        for_notifications: Accept only identifiable, unambiguous UTC one-time events.
 
     Returns:
         List of parsed events, sorted by start_time.
@@ -120,8 +121,10 @@ def parse_ics(text: str) -> list[CalendarEvent]:
             continue
 
         if stripped == "END:VEVENT":
+            if not in_vevent:
+                continue
             in_vevent = False
-            event = _build_event(current)
+            event = _build_event(current, for_notifications=for_notifications)
             if event is not None:
                 events.append(event)
             continue
@@ -129,22 +132,28 @@ def parse_ics(text: str) -> list[CalendarEvent]:
         if not in_vevent:
             continue
 
-        upper = stripped.upper()
-        if upper.startswith("SUMMARY"):
+        field = stripped.split(":", 1)[0].split(";", 1)[0].upper()
+        if field == "SUMMARY":
             current["summary"] = _unescape(_extract_value(stripped))
-        elif upper.startswith("DTSTART"):
+        elif field == "DTSTART":
             current["dtstart"] = _extract_dt_value(stripped)
-        elif upper.startswith("DTEND"):
+            if "TZID=" in stripped.split(":", 1)[0].upper():
+                current["has_tzid"] = "yes"
+        elif field == "DTEND":
             current["dtend"] = _extract_dt_value(stripped)
-        elif upper.startswith("DURATION"):
+        elif field == "DURATION":
             current["duration"] = _extract_value(stripped)
-        elif upper.startswith("LOCATION"):
+        elif field == "LOCATION":
             current["location"] = _unescape(_extract_value(stripped))
-        elif upper.startswith("DESCRIPTION"):
+        elif field == "DESCRIPTION":
             current["description"] = _unescape(_extract_value(stripped))
-        elif upper.startswith("UID"):
+        elif field == "UID":
             current["uid"] = _extract_value(stripped)
-        elif upper.startswith("ATTENDEE"):
+        elif field == "STATUS":
+            current["status"] = _extract_value(stripped).upper()
+        elif field in {"RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"}:
+            current["has_recurrence"] = "yes"
+        elif field == "ATTENDEE":
             # ATTENDEE;CN=Alice:mailto:alice@example.com
             value = _extract_value(stripped)
             if value.lower().startswith("mailto:"):
@@ -175,7 +184,7 @@ def _parse_duration(dur: str) -> timedelta | None:
     return timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
 
 
-def _build_event(raw: dict) -> CalendarEvent | None:
+def _build_event(raw: dict, *, for_notifications: bool) -> CalendarEvent | None:
     """Convert parsed ICS property dict into a CalendarEvent."""
     summary = raw.get("summary")
     dtstart_str = raw.get("dtstart")
@@ -184,10 +193,19 @@ def _build_event(raw: dict) -> CalendarEvent | None:
         logger.debug("Skipping VEVENT with missing SUMMARY or DTSTART")
         return None
 
+    if for_notifications and (
+        not raw.get("uid")
+        or not str(dtstart_str).endswith("Z")
+        or raw.get("has_tzid")
+        or raw.get("has_recurrence")
+        or raw.get("status") == "CANCELLED"
+    ):
+        return None
+
     try:
         start_dt, is_all_day = _parse_dt(str(dtstart_str))
-    except ValueError as exc:
-        logger.warning("Skipping VEVENT: bad DTSTART: %s", exc)
+    except ValueError:
+        logger.warning("Skipping VEVENT with an invalid start time")
         return None
 
     # Determine end time

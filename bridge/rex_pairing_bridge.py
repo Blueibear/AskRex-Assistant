@@ -9,6 +9,7 @@ from typing import Any
 from rex.identity import validate_user_id
 from rex.mobile_api.db import default_users_db_path, migrate_users_db
 from rex.mobile_api.pairing import PairingAuthority, PairingError
+from rex.mobile_api.presence import PresenceError, PresenceKeyAuthority
 
 _SAFE_ERROR = "Pairing operation failed."
 
@@ -76,7 +77,31 @@ def dispatch(payload: dict[str, Any]) -> dict[str, Any]:
             "ok": True,
             "desktop_id": authority.desktop_id(),
             "devices": authority.list_devices(),
+            "enrollments": PresenceKeyAuthority(db_path).list_pending(user_id),
         }
+    if action in {
+        "list_presence_enrollments",
+        "approve_presence_enrollment",
+        "deny_presence_enrollment",
+    }:
+        presence = PresenceKeyAuthority(db_path)
+        if action == "list_presence_enrollments":
+            return {"ok": True, "enrollments": presence.list_pending(user_id)}
+        enrollment_id = str(payload.get("enrollment_id") or "")
+        if action == "approve_presence_enrollment":
+            return {
+                "ok": True,
+                "enrollment": presence.approve(
+                    enrollment_id, user_id=user_id, approved_by=approver
+                ),
+            }
+        presence.deny(
+            enrollment_id,
+            user_id=user_id,
+            denied_by=approver,
+            reason=str(payload.get("reason") or "denied_by_owner"),
+        )
+        return {"ok": True}
     if action == "revoke":
         revoked = authority.revoke_device(
             str(payload.get("device_id") or ""),
@@ -93,7 +118,7 @@ def main() -> None:
         if not isinstance(payload, dict):
             raise PairingError("Request must be an object.")
         result = dispatch(payload)
-    except (PairingError, PermissionError, ValueError):
+    except (PairingError, PresenceError, PermissionError, ValueError):
         result = {"ok": False, "error": _SAFE_ERROR}
     except Exception:
         result = {"ok": False, "error": _SAFE_ERROR}

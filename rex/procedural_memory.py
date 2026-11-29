@@ -2,7 +2,7 @@
 
 Procedures are declarative capability sequences, not executable Python/code blobs.  This
 module deliberately has no hook from normal conversation or long-term memory writes:
-creation requires an :class:`ActionLifecycleSnapshot` in the VERIFIED state.
+creation from a reviewed workflow requires independently observed verification.
 """
 
 from __future__ import annotations
@@ -18,12 +18,15 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from rex.actions.lifecycle import ActionLifecycleSnapshot, ActionState
+from rex.actions.lifecycle import ActionCorrelation, ActionLifecycleSnapshot, ActionState
+from rex.file_transactions import is_redirected_path
+from rex.ha.mutation_service import HAMutation, HAMutationService
 from rex.identity import validate_user_id
-from rex.runtime_paths import household_data_path, user_data_path
+from rex.runtime_paths import household_data_path, user_data_dir
 from rex.tools.execution import ToolOperation, ToolRisk
 
 _SCHEMA_VERSION = 1
+_MAX_CONTEXT_STORE_BYTES = 2 * 1024 * 1024
 _STORE_LOCK = threading.RLock()
 
 
@@ -115,6 +118,7 @@ class ProcedureProvenance(BaseModel):
     audit_id: str
     user_result_id: str
     verified_at: datetime
+    intent_digest: str | None = None
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -186,7 +190,7 @@ class ProceduralMemory:
         owner = validate_user_id(user_id)
         if self._base_dir is not None:
             return self._base_dir / "users" / owner / "procedures.json"
-        return user_data_path(owner, "procedures.json")
+        return user_data_dir(owner) / "procedures.json"
 
     def _household_path(self) -> Path:
         if self._base_dir is not None:
@@ -206,11 +210,24 @@ class ProceduralMemory:
         *,
         expected_scope: ProcedureScope,
         expected_owner: str | None = None,
+        max_bytes: int | None = None,
     ) -> list[ProcedureRecord]:
-        if not path.exists():
-            return []
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            # Only the bounded, read-only context path uses this byte limit.
+            if max_bytes is not None and path.resolve() != path:
+                raise ProcedureStoreError("invalid private procedural-memory path")
+            if not path.exists():
+                return []
+            with path.open("rb") as handle:
+                raw = handle.read(max_bytes + 1) if max_bytes is not None else handle.read()
+            if max_bytes is not None:
+                if path.resolve() != path:
+                    raise ProcedureStoreError("invalid private procedural-memory path")
+                if len(raw) > max_bytes:
+                    raise ProcedureStoreError(
+                        "procedural-memory snapshot exceeds the context limit"
+                    )
+            payload = json.loads(raw.decode("utf-8"))
             if payload.get("schema_version") != _SCHEMA_VERSION:
                 raise ProcedureStoreError("unsupported procedural-memory schema version")
             raw_records = payload.get("procedures")
@@ -293,14 +310,25 @@ class ProceduralMemory:
             evidence_ref=evidence_ref,
         )
 
-    def _insert(self, record: ProcedureRecord) -> ProcedureRecord:
+    def _insert(
+        self,
+        record: ProcedureRecord,
+        *,
+        require_current_authority: Callable[[], None] | None = None,
+    ) -> ProcedureRecord:
         path = self._path_for_record(record)
         expected_owner = record.owner_id if record.scope is ProcedureScope.USER else None
+        if any(is_redirected_path(part) for part in (path.parent, path)):
+            raise ProcedureStoreError("invalid procedural-memory store path")
         records = self._load(
             path,
             expected_scope=record.scope,
             expected_owner=expected_owner,
         )
+        if require_current_authority is not None:
+            require_current_authority()
+        if any(is_redirected_path(part) for part in (path.parent, path)):
+            raise ProcedureStoreError("invalid procedural-memory store path")
         for existing in records:
             if existing.procedure_id == record.procedure_id:
                 return existing
@@ -357,27 +385,54 @@ class ProceduralMemory:
             raise PermissionError("procedure changes require the procedure owner")
         return requester
 
-    def learn_from_verified_outcome(
+    def _learn_from_reviewed_mutation(
         self,
-        outcome: ActionLifecycleSnapshot,
+        service: HAMutationService,
+        mutation: HAMutation,
         definition: ProcedureDefinition,
         *,
-        owner_id: str,
-        scope: ProcedureScope | str,
+        require_current_authority: Callable[[], None],
     ) -> ProcedureRecord:
-        """Promote one independently verified action/workflow outcome.
-
-        This is intentionally the only creation API.  Normal conversation and memory writes
-        have no path to `_insert`, and an unverified/completed-only lifecycle is rejected.
-        """
-        owner = validate_user_id(owner_id)
-        procedure_scope = ProcedureScope(scope)
-        if outcome.state is not ActionState.VERIFIED:
+        """Admit a private mutation procedure using the canonical readback journal."""
+        if definition.operation is not ToolOperation.MUTATION:
+            raise ProcedurePromotionError("a mutation cannot verify a read-only procedure")
+        require_current_authority()
+        verification = service.read_review_verification(mutation)
+        if verification is None:
             raise ProcedurePromotionError(
-                "only verified action/workflow outcomes can become procedures"
+                "independent verification of the reviewed action is required"
             )
         now = self._now()
-        correlation = outcome.correlation
+        if not 0 <= (now - verification.verified_at).total_seconds() < (
+            definition.revalidation.revalidate_after_seconds
+        ) or (
+            (expiry := self._expires_at(verification.verified_at, definition.revalidation))
+            is not None
+            and now >= expiry
+        ):
+            raise ProcedurePromotionError("the reviewed action verification is stale")
+        return self._promote(
+            ActionCorrelation.create(verification.action_id, plan_id=verification.plan_id),
+            definition,
+            owner=verification.owner_id,
+            procedure_scope=ProcedureScope.USER,
+            verified_at=verification.verified_at,
+            intent_digest=verification.intent_digest,
+            require_current_authority=require_current_authority,
+        )
+
+    def _promote(
+        self,
+        correlation: ActionCorrelation,
+        definition: ProcedureDefinition,
+        *,
+        owner: str,
+        procedure_scope: ProcedureScope,
+        verified_at: datetime,
+        intent_digest: str | None = None,
+        require_current_authority: Callable[[], None] | None = None,
+    ) -> ProcedureRecord:
+        now = self._now()
         provenance = ProcedureProvenance(
             action_id=correlation.action_id,
             plan_id=correlation.plan_id,
@@ -385,7 +440,8 @@ class ProceduralMemory:
             verification_id=correlation.verification_id,
             audit_id=correlation.audit_id,
             user_result_id=correlation.user_result_id,
-            verified_at=now,
+            verified_at=verified_at,
+            intent_digest=intent_digest,
         )
         approval_required = (
             definition.operation is ToolOperation.MUTATION or definition.risk is not ToolRisk.SAFE
@@ -429,8 +485,8 @@ class ProceduralMemory:
             failure_count=0,
             consecutive_failures=0,
             created_at=now,
-            last_validated_at=now,
-            expires_at=self._expires_at(now, definition.revalidation),
+            last_validated_at=verified_at,
+            expires_at=self._expires_at(verified_at, definition.revalidation),
             disabled_reason=disabled_reason,
             audit_history=(
                 self._event(
@@ -443,7 +499,7 @@ class ProceduralMemory:
             ),
         )
         with _STORE_LOCK:
-            return self._insert(record)
+            return self._insert(record, require_current_authority=require_current_authority)
 
     def get(self, procedure_id: str, *, requester_user_id: str) -> ProcedureRecord:
         with _STORE_LOCK:
@@ -470,6 +526,38 @@ class ProceduralMemory:
                     )
                 )
             return sorted(records, key=lambda item: (item.created_at, item.procedure_id))
+
+    def read_context_entries(self, *, user_id: str) -> tuple[ProcedureRecord, ...]:
+        """Read fresh, safe private procedures without performing revalidation writes."""
+        owner = validate_user_id(user_id)
+        path = self._private_path(owner)
+        with _STORE_LOCK:
+            records = self._load(
+                path,
+                expected_scope=ProcedureScope.USER,
+                expected_owner=owner,
+                max_bytes=_MAX_CONTEXT_STORE_BYTES,
+            )
+        now = self._now()
+        return tuple(
+            record
+            for record in records
+            if record.status is ProcedureStatus.ACTIVE
+            and record.operation is ToolOperation.READ
+            and record.risk is ToolRisk.SAFE
+            and not record.approval_required
+            and record.success_count > 0
+            and 1 <= len(record.name) <= 160
+            and record.provenance.verified_at.utcoffset() is not None
+            and record.last_validated_at.utcoffset() is not None
+            and record.provenance.verified_at <= record.last_validated_at <= now
+            and (now - record.last_validated_at).total_seconds()
+            < record.revalidation.revalidate_after_seconds
+            and (
+                record.expires_at is None
+                or (record.expires_at.utcoffset() is not None and record.expires_at > now)
+            )
+        )
 
     def approve(
         self,

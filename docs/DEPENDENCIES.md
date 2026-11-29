@@ -2,23 +2,69 @@
 
 ## Canonical Runtime Matrix
 
-This table is the single authoritative version matrix. All requirements files,
-`pyproject.toml`, `Dockerfile`, and `scripts/validate_deployment.py` must agree
-with the ranges listed here.
+This table is the single authoritative release matrix. Torch companions and
+Coqui XTTS use exact package sets; Transformers uses the bounded range below.
+A version change must update this table, the
+profile regression, and the profile-specific install/import evidence together.
 
-| Component | Supported range | Notes |
-|-----------|----------------|-------|
-| **Python** | 3.11 | Full install, ML/audio extras, and Windows GPU + TTS path are currently validated only on Python 3.11 |
-| **torch (CPU)** | 2.6.x – 2.8.x | Install from PyPI without extra index URL |
-| **torch (CUDA 11.8)** | 2.6.x – 2.8.x | `--index-url https://download.pytorch.org/whl/cu118` |
-| **torch (CUDA 12.4)** | 2.6.x – 2.8.x | `--index-url https://download.pytorch.org/whl/cu124` |
-| **torchvision** | 0.17.x – 0.22.x | Must be compatible with selected torch version |
-| **torchaudio** | 2.6.x – 2.8.x | Must match torch major.minor |
+| Profile | torch | torchvision | torchaudio | Notes |
+| --- | --- | --- | --- | --- |
+| CPU / Docker | `2.15.0` | `0.29.2` | `2.11.1` | The CPU profile selects `+cpu` on Linux |
+| CUDA 13.2 | `2.15.0+cu132` | `0.29.2+cu132` | `2.11.1+cu132` | Use `requirements-gpu.txt` on Windows and Linux x64 with a compatible NVIDIA driver |
+| Managed Electron Voice | `2.15.0` | `0.29.2` | `2.11.1` | Windows CPU profile with Whisper and openWakeWord |
 
-**Lower bound rationale:** torch 2.6.0 is the first version that resolves
-CVEs GHSA-3749-ghw9-m3mg and GHSA-887c-mr87-cxwp (DoS vulnerabilities).
+**Transformers policy | `>=5.22.2,<6.0`**: Python 3.11 only, with
+`coqui-tts==0.28.0` for XTTS. The original TTS 0.22.0 requires the removed
+`BeamSearchScorer` API and is not the supported Transformers 5 package.
+The Python 3.11 resolver-regenerated tracked `Pipfile.lock` selects
+`transformers==5.22.2`. Regenerate the lock with Python 3.11 after any
+Pipfile change; do not hand-edit generated hashes or treat a manifest-only
+floor as proof that the installed profile is compatible. The release audit
+has no ignore for CVE-2026-1839 or PYSEC-2025-217.
 
-**Upper bound:** `<2.9.0` — tracked by `scripts/validate_deployment.py`.
+PyTorch 2.15.0 addresses the upstream restricted-loading advisory
+[GHSA-v32g-mr63-3j83](https://github.com/pytorch/pytorch/security/advisories/GHSA-v32g-mr63-3j83).
+Release audits still apply to all installed packages. The old CUDA 12.4
+manifest is retained for historical reproduction only.
+
+The managed-runtime builder runs the same executable version and voice check
+used for packaged candidates. The repository regression cross-checks these exact sets against the
+requirements profiles, extras, Dockerfile, builder, and this table. Those
+checks prevent policy drift, but are not compatibility evidence by themselves.
+
+For each release candidate, create an isolated Python 3.11 environment from
+the exact revision, install and resolve the selected profile, and retain the
+command output from the matching runtime verifier:
+
+```bash
+python scripts/verify_dependency_profile.py --profile cpu
+python scripts/verify_dependency_profile.py --profile cuda132
+python scripts/verify_dependency_profile.py --profile electron_voice
+```
+
+The CPU and CUDA verifiers decode an in-memory WAV through the same
+TorchAudio entry point used by XTTS. Install compatible FFmpeg shared
+libraries with TorchCodec 0.17. On Windows, put the shared build's
+`bin` directory containing both `ffmpeg.exe` and its DLLs on the launch
+environment's PATH. Whisper's bundled FFmpeg executable serves a different
+purpose. The default managed Voice build keeps XTTS optional. Its verifier
+checks Whisper's synthetic spectrogram and restricted Torch tensor loading.
+CUDA kernel execution, model inference and audio devices require separate
+acceptance.
+
+## Windows managed runtime constraints
+
+The Core and Voice builds use the reviewed Windows x64 Python 3.11
+dependency versions in `requirements-electron-runtime-windows.constraints.txt`.
+Voice resolves both direct manifests in one installation. The packaging check
+rejects multiple installed versions of any dependency.
+
+To update the Windows constraints, resolve both manifests together with
+Python 3.11 and save pip's `--dry-run --ignore-installed --report` output.
+Derive the exact versions from the result, rebuild both profiles, and audit
+their installed package directories. Preserve the report and artifact
+hashes as release evidence. The constraints apply to Core and Voice on
+Windows. Each other installer profile needs its own validated resolution.
 
 ## Overview
 
@@ -27,9 +73,9 @@ AskRex Assistant splits dependencies by install target so CPU-only installs and 
 ## Files
 
 - **`requirements.txt`**: Pointer file with guidance (not used for installs)
-- **`requirements-cpu.txt`**: CPU-only ML + audio stack (no CUDA index)
-- **`requirements-gpu-cu124.txt`**: CUDA 12.4 GPU stack (Windows RTX 3060)
-- **`requirements-gpu.txt`**: CUDA 11.8 GPU stack (Linux)
+- **`requirements-cpu.txt`**: CPU ML and audio stack
+- **`requirements-gpu-cu124.txt`**: Historical CUDA 12.4 environment
+- **`requirements-gpu.txt`**: CUDA 13.2 ML and audio stack (Windows and Linux x64)
 - **`requirements-dev.txt`**: Dev tooling via extras
 - **`requirements.in`**: Top-level dependencies with semver ranges (optional)
 - **`Pipfile`**: Pipenv dependency specification for Dependabot scanning (core/web/API packages only — see note below)
@@ -97,17 +143,17 @@ pip install -r requirements-cpu.txt
 
 ### Transformers + TTS Compatibility
 
-**Issue:** Hugging Face Transformers 4.38+ moved `BeamSearchScorer` from top-level exports to internal modules. Coqui TTS still expects it at top level.
+**Issue:** Transformers 5 removed `BeamSearchScorer`; the original TTS 0.22.0 imports and uses it in XTTS generation. A top-level shim cannot restore the removed implementation.
 
-**Solution:** Compatibility shim in `rex/compat/transformers_shims.py`
+**Solution:** Use the maintained `coqui-tts==0.28.0` fork for the supported XTTS profile. It supports the Transformers 5 generation API. The old shim remains only for legacy 4.x installations.
 
-- Call `ensure_transformers_compatibility()` before importing libraries that require it
-- Allows upgrading to transformers 4.48+ for security fixes
-- No changes needed to TTS library code
+- Install the CPU or CUDA profile in an isolated Python 3.11 environment.
+- Run the profile verifier and retain the exact resolved versions and import output.
+- The verifier checks XTTS imports without downloading a model or claiming inference acceptance.
 
-**Testing the shim:**
+**Testing the supported XTTS import:**
 ```bash
-python -c "from transformers import BeamSearchScorer; print('OK')"
+python -c "from TTS.api import TTS; from TTS.tts.layers.xtts.stream_generator import NewGenerationMixin; print('XTTS imports OK')"
 ```
 
 ## Testing After Updates
@@ -143,14 +189,14 @@ rex-gui                 # Test Flask API / experimental browser dashboard starts
 
 ### Resolved
 
-✅ **transformers BeamSearchScorer** - Shim in `rex/compat/transformers_shims.py`
+✅ **Transformers 5 XTTS imports** - Supported with `coqui-tts==0.28.0`; the legacy shim remains for older optional installs.
 
 ✅ **Dependabot lock failure** - Removed heavy ML packages (torch, openai-whisper, openwakeword, TTS) from Pipfile; they remain in requirements-cpu.txt and pyproject.toml [ml] extras.
 
 ### Active Constraints
 
 - **torch**: Must use CPU builds (no CUDA). Not in Pipfile due to CUDA transitive deps on Linux PyPI.
-- **TTS**: Requires transformers compatibility shim
+- **XTTS**: Use the maintained Coqui fork for Transformers 5.
 - **Python**: Repository install paths are intentionally constrained to Python 3.11 until broader compatibility is validated end-to-end.
 - **numpy**: Keep <2.0 in requirements-cpu.txt for compatibility with numba/TTS/other scientific packages
 - **speechbrain / resemblyzer**: Voice identity optional extras only (`pip install '.[voice-id]'`). Not in Pipfile or default dependencies.
@@ -162,7 +208,7 @@ Heavy ML and audio dependencies are split into optional extras in `pyproject.tom
 | Extra group | Packages | Use case |
 |-------------|----------|----------|
 | `audio` | numpy, sounddevice, soundfile, simpleaudio | Audio I/O for voice loop |
-| `ml` | torch, torchvision, torchaudio, transformers, TTS, whisper, openwakeword | Full ML stack |
+| `ml` | torch, torchvision, torchaudio, transformers, coqui-tts, whisper, openwakeword | Full ML stack |
 | `voice-id` | speechbrain, resemblyzer | Speaker recognition embeddings |
 | `sms` | twilio | Twilio SMS backend |
 | `dev` | pytest, pytest-cov, pytest-asyncio, build, black, ruff, mypy | Development tools |

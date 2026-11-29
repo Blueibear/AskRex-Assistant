@@ -72,15 +72,28 @@ function makeFirstRunApi(calls: string[], overrides: SmokeApi = {}): SmokeApi {
 
 async function runFirstRunSmoke(
   api: SmokeApi,
-  bodyText = 'Set up Account'
+  bodyText = 'Set up Account',
+  collapsedLayout = false
 ): Promise<Record<string, unknown>> {
   process.env.ASKREX_ARTIFACT_SMOKE_OUTPUT = 'first-run-smoke.json'
   let loaded: (() => void) | undefined
   const executeJavaScript = vi.fn((script: string) => {
     const windowStub = { rex: api, location: { hash: '' } }
-    const documentStub = { body: { innerText: bodyText } }
-    const runner = new Function('window', 'document', 'setTimeout', 'Date', `return ${script}`)
-    return runner(windowStub, documentStub, setTimeout, Date)
+    const control = {
+      textContent: 'Next',
+      // Windows display scaling can round a 36px control slightly below 36.
+      getBoundingClientRect: () => ({ height: collapsedLayout ? 20 : 35.98 })
+    }
+    const documentStub = {
+      body: { innerText: bodyText },
+      querySelector: () => control,
+      querySelectorAll: () => [control]
+    }
+    const computedStyle = () => ({ paddingTop: collapsedLayout ? '0px' : '32px' })
+    const runner = new Function(
+      'window', 'document', 'setTimeout', 'Date', 'getComputedStyle', `return ${script}`
+    )
+    return runner(windowStub, documentStub, setTimeout, Date, computedStyle)
   })
   const window = {
     webContents: {
@@ -176,6 +189,14 @@ describe('installed first-run smoke', () => {
     const window = { webContents: { once: vi.fn() } }
     expect(runInstalledFirstRunSmoke(window as never)).toBe(false)
     expect(window.webContents.once).not.toHaveBeenCalled()
+  })
+
+  it('rejects collapsed spacing before creating a setup account', async () => {
+    const calls: string[] = []
+    const result = await runFirstRunSmoke(makeFirstRunApi(calls), 'Set up Account', true)
+    expect(result).toMatchObject({ ok: false, setup_layout: false, setup_completed: false })
+    expect(result.error).toBe('First-run layout lost card or control spacing')
+    expect(calls.some((call) => call.startsWith('completeSetup:'))).toBe(false)
   })
 
   it('enumerates wake words, checks readiness by the enumerated id, and persists that same id', async () => {

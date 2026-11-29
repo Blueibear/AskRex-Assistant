@@ -3,17 +3,23 @@ import type { SetupAudioDevice, VoiceInfo, WakeWordInfo, WakeWordStatus } from '
 import {
   buildSetupSubmission,
   createVoiceVerificationState,
+  hasWakeWordSample,
   reduceVoiceVerification,
+  resolveSetupWakeWordId,
   type VoiceVerificationEvent,
   type VoiceVerificationStage,
   type VoiceVerificationState
 } from './setupWizardModel'
+import { ModelDiscoveryResults, type ModelDiscoveryStatus } from './settings/ModelDiscoveryResults'
+import { ModelDiscoveryRequestGate } from '../types/modelDiscoveryRequestGate'
 
 interface SetupData {
   username: string
   password: string
   llmProvider: string
   llmApiKey: string
+  openaiBaseUrl: string
+  openaiModel: string
   ttsProvider: string
   ttsVoiceId: string
   microphoneDeviceIndex: number | null
@@ -31,6 +37,13 @@ type SetupValue = string | boolean | number | null
 interface StepProps {
   data: SetupData
   onChange: (field: keyof SetupData, value: SetupValue) => void
+}
+
+interface LlmStepProps extends StepProps {
+  modelDiscoveryStatus: ModelDiscoveryStatus
+  discoveredModels: string[]
+  modelDiscoveryError: string
+  onDiscoverModels: () => void
 }
 
 interface AudioStepProps {
@@ -61,6 +74,7 @@ interface WakeWordStepProps extends StepProps {
   wakeWords: WakeWordInfo[]
   loading: boolean
   inventoryError: string
+  preferredWakeWordMissing: boolean
   previewing: boolean
   samplePlayed: boolean
   previewError: string
@@ -123,8 +137,16 @@ function StepAccount({ data, onChange }: StepProps): React.ReactElement {
   )
 }
 
-function StepLLM({ data, onChange }: StepProps): React.ReactElement {
+function StepLLM({
+  data,
+  onChange,
+  modelDiscoveryStatus,
+  discoveredModels,
+  modelDiscoveryError,
+  onDiscoverModels
+}: LlmStepProps): React.ReactElement {
   const needsKey = ['openai', 'openrouter', 'anthropic'].includes(data.llmProvider)
+  const isLmStudio = data.llmProvider === 'lmstudio'
   return (
     <div className="space-y-4">
       <p className="text-text-secondary text-sm">
@@ -141,9 +163,62 @@ function StepLLM({ data, onChange }: StepProps): React.ReactElement {
           <option value="openai">OpenAI</option>
           <option value="openrouter">OpenRouter</option>
           <option value="anthropic">Anthropic</option>
+          <option value="lmstudio">LM Studio (OpenAI-compatible)</option>
           <option value="ollama">Ollama (custom URL)</option>
         </select>
       </div>
+      {isLmStudio && (
+        <div>
+          <label className="block text-sm font-medium text-text-primary mb-1">
+            LM Studio Base URL
+          </label>
+          <input
+            type="text"
+            value={data.openaiBaseUrl}
+            onChange={(event) => onChange('openaiBaseUrl', event.target.value)}
+            className={inputClass}
+            placeholder="http://127.0.0.1:1234/v1"
+          />
+          <p className="text-text-muted text-xs mt-1">
+            Rex talks to LM Studio through its OpenAI-compatible local server. Start LM Studio's
+            local server and enter its address here, e.g. http://127.0.0.1:1234/v1.
+          </p>
+        </div>
+      )}
+      {isLmStudio && (
+        <div>
+          <label className="block text-sm font-medium text-text-primary mb-1">
+            LM Studio Model
+          </label>
+          <input
+            type="text"
+            value={data.openaiModel}
+            onChange={(event) => onChange('openaiModel', event.target.value)}
+            className={inputClass}
+            placeholder="e.g. openai/gpt-oss-20b"
+          />
+          <p className="text-text-muted text-xs mt-1">
+            Rex needs the exact model ID LM Studio is currently serving. Discover it from the
+            base URL above, or type it exactly as shown in LM Studio's server tab.
+          </p>
+          <button
+            type="button"
+            onClick={onDiscoverModels}
+            disabled={!data.openaiBaseUrl.trim() || modelDiscoveryStatus === 'loading'}
+            className="mt-2 rounded-lg border border-border bg-surface-raised px-3 py-2 text-sm font-medium text-text-primary transition-colors hover:border-accent/60 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Discover LM Studio Models
+          </button>
+          <ModelDiscoveryResults
+            providerLabel="LM Studio"
+            status={modelDiscoveryStatus}
+            models={discoveredModels}
+            selectedModel={data.openaiModel}
+            error={modelDiscoveryError}
+            onSelect={(model) => onChange('openaiModel', model)}
+          />
+        </div>
+      )}
       {needsKey && (
         <div>
           <label className="block text-sm font-medium text-text-primary mb-1">API Key</label>
@@ -258,6 +333,11 @@ function StepMicrophone({
           ))}
         </select>
       </div>
+      <p className="text-text-muted text-xs">
+        An MME input may show a possible full-name alias only when a long Windows name is
+        shortened. This is not proof of device identity: every entry remains a distinct,
+        individually selectable microphone. The selected choice keeps the tested voice-runtime device.
+      </p>
       {inventoryError && <p className="text-red-400 text-sm">{inventoryError}</p>}
       <button
         type="button"
@@ -310,6 +390,11 @@ function StepSpeaker({
           ))}
         </select>
       </div>
+      <p className="text-text-muted text-xs">
+        A shortened MME output may show a possible full-name alias. This is not proof of device
+        identity: every entry remains a distinct, individually selectable speaker. The selected
+        choice keeps the tested voice-runtime device.
+      </p>
       {inventoryError && <p className="text-red-400 text-sm">{inventoryError}</p>}
       <button
         type="button"
@@ -334,6 +419,7 @@ function StepWakeWord({
   wakeWords,
   loading,
   inventoryError,
+  preferredWakeWordMissing,
   previewing,
   samplePlayed,
   previewError,
@@ -344,6 +430,7 @@ function StepWakeWord({
   onWakeWordChange
 }: WakeWordStepProps): React.ReactElement {
   const selectedWakeWord = wakeWords.find((wakeWord) => wakeWord.id === data.wakeWordId)
+  const canPreviewSample = hasWakeWordSample(selectedWakeWord)
 
   return (
     <div className="space-y-4">
@@ -371,18 +458,25 @@ function StepWakeWord({
         </select>
       </div>
       {inventoryError && <p className="text-red-400 text-sm">{inventoryError}</p>}
-      {selectedWakeWord?.has_sample === true ? (
+      {preferredWakeWordMissing && (
+        <p className="text-amber-300 text-sm">
+          Hey Rex is not available on this installation. Install or train a Hey Rex-capable
+          wake-word model, or explicitly choose another supported wake word.
+        </p>
+      )}
+      {canPreviewSample && (
         <button
           type="button"
           onClick={onPreview}
-          disabled={previewing || loading || !data.wakeWordId}
+          disabled={previewing || loading}
           className="px-3 py-2 rounded-lg bg-surface-raised text-text-primary text-sm disabled:opacity-50"
         >
           {previewing ? 'Playing wake-word sample…' : 'Preview wake-word sample'}
         </button>
-      ) : data.wakeWordId ? (
+      )}
+      {!canPreviewSample && data.wakeWordId && (
         <p className="text-text-muted text-xs">No preview recording is available for this wake word.</p>
-      ) : null}
+      )}
       {samplePlayed && <p className="text-green-400 text-sm">Wake-word sample played</p>}
       {previewError && <p className="text-red-400 text-sm">{previewError}</p>}
       <p className="text-text-muted text-xs">
@@ -660,6 +754,7 @@ const STEPS = [
 ]
 const HOME_ASSISTANT_STEP = 8
 const VERIFY_STEP = 9
+const PREFERRED_WAKE_WORD_ID = 'hey_rex'
 const DONE_STEP = 10
 
 interface SetupWizardPageProps {
@@ -672,7 +767,8 @@ export function SetupWizardPage({ onComplete }: SetupWizardPageProps): React.Rea
   const [submitting, setSubmitting] = useState(false)
   const [setupPersisted, setSetupPersisted] = useState(false)
   const [setupRuntimeWarning, setSetupRuntimeWarning] = useState('')
-  const [audioDevices, setAudioDevices] = useState<SetupAudioDevice[]>([])
+  const [microphoneDevices, setMicrophoneDevices] = useState<SetupAudioDevice[]>([])
+  const [speakerDevices, setSpeakerDevices] = useState<SetupAudioDevice[]>([])
   const [audioDevicesLoading, setAudioDevicesLoading] = useState(true)
   const [audioDevicesError, setAudioDevicesError] = useState('')
   const [microphoneTesting, setMicrophoneTesting] = useState(false)
@@ -690,6 +786,7 @@ export function SetupWizardPage({ onComplete }: SetupWizardPageProps): React.Rea
   const [wakeWords, setWakeWords] = useState<WakeWordInfo[]>([])
   const [wakeWordsLoading, setWakeWordsLoading] = useState(true)
   const [wakeWordInventoryError, setWakeWordInventoryError] = useState('')
+  const [preferredWakeWordMissing, setPreferredWakeWordMissing] = useState(false)
   const [wakeWordPreviewing, setWakeWordPreviewing] = useState(false)
   const [wakeWordSamplePlayed, setWakeWordSamplePlayed] = useState(false)
   const [wakeWordPreviewError, setWakeWordPreviewError] = useState('')
@@ -699,11 +796,18 @@ export function SetupWizardPage({ onComplete }: SetupWizardPageProps): React.Rea
   const [voiceVerification, setVoiceVerification] = useState(createVoiceVerificationState())
   const verificationVoiceActiveRef = useRef(false)
   const turnStatusCleanupRef = useRef<(() => void) | null>(null)
+  const [lmStudioModelDiscoveryStatus, setLmStudioModelDiscoveryStatus] =
+    useState<ModelDiscoveryStatus>('idle')
+  const [lmStudioDiscoveredModels, setLmStudioDiscoveredModels] = useState<string[]>([])
+  const [lmStudioModelDiscoveryError, setLmStudioModelDiscoveryError] = useState('')
+  const lmStudioDiscoveryRequestGateRef = useRef(new ModelDiscoveryRequestGate())
   const [data, setData] = useState<SetupData>({
     username: '',
     password: '',
     llmProvider: 'local',
     llmApiKey: '',
+    openaiBaseUrl: 'http://127.0.0.1:1234/v1',
+    openaiModel: '',
     ttsProvider: 'edge',
     ttsVoiceId: 'en-US-AriaNeural',
     microphoneDeviceIndex: null,
@@ -751,15 +855,22 @@ export function SetupWizardPage({ onComplete }: SetupWizardPageProps): React.Rea
         if (cancelled) return
         if (!result.ok) {
           setAudioDevicesError(result.error ?? 'Unable to enumerate audio devices.')
-          setAudioDevices([])
+          setMicrophoneDevices([])
+          setSpeakerDevices([])
           return
         }
-        setAudioDevices(result.devices)
+        setMicrophoneDevices(
+          result.microphones ?? result.devices.filter((device) => device.max_input_channels > 0)
+        )
+        setSpeakerDevices(
+          result.speakers ?? result.devices.filter((device) => device.max_output_channels > 0)
+        )
         setAudioDevicesError('')
       } catch {
         if (!cancelled) {
           setAudioDevicesError('Unable to enumerate audio devices.')
-          setAudioDevices([])
+          setMicrophoneDevices([])
+          setSpeakerDevices([])
         }
       } finally {
         if (!cancelled) setAudioDevicesLoading(false)
@@ -815,6 +926,7 @@ export function SetupWizardPage({ onComplete }: SetupWizardPageProps): React.Rea
     let cancelled = false
     setWakeWordsLoading(true)
     setWakeWordInventoryError('')
+    setPreferredWakeWordMissing(false)
 
     window.rex.listWakeWords()
       .then((result) => {
@@ -826,20 +938,19 @@ export function SetupWizardPage({ onComplete }: SetupWizardPageProps): React.Rea
         }
         const available = result.wake_words ?? []
         setWakeWords(available)
-        const hasDefaultRexWakeWord = available.some((wakeWord) => wakeWord.id === 'hey_rex')
-        if (!hasDefaultRexWakeWord) {
-          setWakeWordInventoryError(
-            'The default Hey Rex wake-word asset is not installed. Choose another supported wake word explicitly, or continue without voice and add/train Hey Rex later.'
-          )
-        }
+        const preferredAvailable = available.some(
+          (wakeWord) => wakeWord.id === PREFERRED_WAKE_WORD_ID
+        )
+        setPreferredWakeWordMissing(!preferredAvailable)
         setData((previous) => {
-          if (available.some((wakeWord) => wakeWord.id === previous.wakeWordId)) return previous
-          return { ...previous, wakeWordId: '' }
+          const wakeWordId = resolveSetupWakeWordId(available, previous.wakeWordId)
+          return wakeWordId === previous.wakeWordId ? previous : { ...previous, wakeWordId }
         })
       })
       .catch(() => {
         if (!cancelled) {
           setWakeWords([])
+          setPreferredWakeWordMissing(false)
           setWakeWordInventoryError('Unable to load wake words.')
         }
       })
@@ -885,12 +996,43 @@ export function SetupWizardPage({ onComplete }: SetupWizardPageProps): React.Rea
     }
   }, [data.wakeWordId, wakeWordsLoading])
 
-  const microphoneDevices = audioDevices.filter((device) => device.max_input_channels > 0)
-  const speakerDevices = audioDevices.filter((device) => device.max_output_channels > 0)
+  const resetLmStudioModelDiscovery = (): void => {
+    lmStudioDiscoveryRequestGateRef.current.invalidate()
+    setLmStudioModelDiscoveryStatus('idle')
+    setLmStudioDiscoveredModels([])
+    setLmStudioModelDiscoveryError('')
+  }
 
   const handleChange = (field: keyof SetupData, value: SetupValue): void => {
+    if (field === 'openaiBaseUrl' || field === 'llmProvider') {
+      resetLmStudioModelDiscovery()
+    }
     setData((previous) => ({ ...previous, [field]: value }))
     setError('')
+  }
+
+  const handleDiscoverLmStudioModels = async (): Promise<void> => {
+    const endpoint = data.openaiBaseUrl.trim()
+    if (!endpoint) return
+    const requestId = lmStudioDiscoveryRequestGateRef.current.begin()
+    setLmStudioModelDiscoveryStatus('loading')
+    setLmStudioDiscoveredModels([])
+    setLmStudioModelDiscoveryError('')
+    try {
+      const result = await window.rex.discoverSetupAiModels('lmstudio', endpoint)
+      if (!lmStudioDiscoveryRequestGateRef.current.isCurrent(requestId)) return
+      if (result.ok) {
+        setLmStudioDiscoveredModels(result.models)
+        setLmStudioModelDiscoveryStatus('success')
+        return
+      }
+      setLmStudioModelDiscoveryError(result.error ?? 'Model discovery failed')
+      setLmStudioModelDiscoveryStatus('error')
+    } catch {
+      if (!lmStudioDiscoveryRequestGateRef.current.isCurrent(requestId)) return
+      setLmStudioModelDiscoveryError('Model discovery could not be completed')
+      setLmStudioModelDiscoveryStatus('error')
+    }
   }
 
   const handleMicrophoneDeviceChange = (deviceIndex: number | null): void => {
@@ -1041,10 +1183,6 @@ export function SetupWizardPage({ onComplete }: SetupWizardPageProps): React.Rea
     })
     verificationVoiceActiveRef.current = true
 
-    const microphoneLabel = microphoneDevices
-      .find((device) => device.index === data.microphoneDeviceIndex)
-      ?.name.trim()
-
     try {
       await window.rex.startVoice(
         (state) => applyVoiceVerificationEvent({ type: 'voice_state', state }),
@@ -1058,8 +1196,7 @@ export function SetupWizardPage({ onComplete }: SetupWizardPageProps): React.Rea
           if (status === 'voice_playback_complete') {
             void stopVerificationSession()
           }
-        },
-        microphoneLabel ? { microphoneLabel } : undefined
+        }
       )
     } catch (verificationError) {
       const message =
@@ -1109,6 +1246,12 @@ export function SetupWizardPage({ onComplete }: SetupWizardPageProps): React.Rea
     if (step === 0) {
       if (!data.username.trim()) return 'Username is required.'
       if (data.password.length < 8) return 'Password must be at least 8 characters.'
+    }
+    if (step === 1 && data.llmProvider === 'lmstudio') {
+      if (!data.openaiBaseUrl.trim()) return 'LM Studio base URL is required.'
+      if (!data.openaiModel.trim()) {
+        return 'Choose or enter the LM Studio model to use.'
+      }
     }
     if (step === 5 && !data.wakeWordId) return 'Choose a wake word.'
     if (step === 6 && !data.roomName.trim()) return 'Room is required.'
@@ -1165,7 +1308,16 @@ export function SetupWizardPage({ onComplete }: SetupWizardPageProps): React.Rea
       case 0:
         return <StepAccount data={data} onChange={handleChange} />
       case 1:
-        return <StepLLM data={data} onChange={handleChange} />
+        return (
+          <StepLLM
+            data={data}
+            onChange={handleChange}
+            modelDiscoveryStatus={lmStudioModelDiscoveryStatus}
+            discoveredModels={lmStudioDiscoveredModels}
+            modelDiscoveryError={lmStudioModelDiscoveryError}
+            onDiscoverModels={() => void handleDiscoverLmStudioModels()}
+          />
+        )
       case 2:
         return (
           <StepVoice
@@ -1218,6 +1370,7 @@ export function SetupWizardPage({ onComplete }: SetupWizardPageProps): React.Rea
             wakeWords={wakeWords}
             loading={wakeWordsLoading}
             inventoryError={wakeWordInventoryError}
+            preferredWakeWordMissing={preferredWakeWordMissing}
             previewing={wakeWordPreviewing}
             samplePlayed={wakeWordSamplePlayed}
             previewError={wakeWordPreviewError}

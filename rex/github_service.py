@@ -11,6 +11,7 @@ Provides GitHub API integration with:
 """
 
 import base64
+import hashlib
 import json
 import logging
 import subprocess
@@ -25,10 +26,26 @@ import requests
 from rex.audit import LogEntry, get_audit_logger
 from rex.contracts.core import ToolCall
 from rex.credentials import get_credential_manager
+from rex.github_approvals import canonical_action_digest
+from rex.github_policy import (
+    Decision,
+    GitHubAuthority,
+    GitHubDecision,
+    GitHubOperation,
+    GitHubRequest,
+)
 from rex.policy_engine import get_policy_engine
 from rex.retry import RetryPolicy, retry_call
 
 logger = logging.getLogger(__name__)
+
+
+class GitHubAuthorizationError(PermissionError):
+    """A GHX-01 denial or missing approval; carries the content-free decision."""
+
+    def __init__(self, decision: GitHubDecision) -> None:
+        super().__init__(f"GitHub operation not authorized: {decision.reason}")
+        self.decision = decision
 
 
 @dataclass
@@ -92,6 +109,7 @@ class GitHubService:
         api_base: str = "https://api.github.com",
         mock_mode: bool = False,
         mock_data_path: str | None = None,
+        authority: GitHubAuthority | None = None,
     ):
         """
         Initialize GitHub service.
@@ -101,6 +119,9 @@ class GitHubService:
             api_base: GitHub API base URL
             mock_mode: Use mock data instead of real API calls
             mock_data_path: Path to mock data JSON file
+            authority: GHX-01 least-privilege authority.  When configured,
+                every GitHub write is evaluated against the held grant and
+                the owner's repository policy before any network call.
         """
         self.credential_name = credential_name
         self.api_base = api_base
@@ -110,6 +131,7 @@ class GitHubService:
         self._credential_manager = get_credential_manager()
         self._audit_logger = get_audit_logger()
         self._policy_engine = get_policy_engine()
+        self._authority = authority
 
         # Load mock data if in mock mode
         self._mock_data = {}
@@ -117,9 +139,60 @@ class GitHubService:
             with open(self.mock_data_path) as f:
                 self._mock_data = json.load(f)
 
-    def _get_token(self) -> str:
-        """Get GitHub token from credential manager."""
-        token = get_credential_manager().get_token(self.credential_name)
+    def authorize(
+        self,
+        operation: GitHubOperation,
+        repo: str,
+        *,
+        branch: str | None = None,
+        approval_digest: str | None = None,
+        user_id: str | None = None,
+        arguments: dict[str, Any] | None = None,
+    ) -> GitHubDecision | None:
+        """Authorize a write at the mutation boundary; fail closed (F3).
+
+        Without a configured authority every write is denied with
+        ``authority_not_configured``; there is no legacy fallback that writes
+        with a personal token.  The only exception is ``mock_mode``, where
+        :meth:`_make_request` never contacts GitHub, so ``None`` is returned.
+
+        With an authority, the request is re-evaluated against current grants
+        and policy, and any required human approval is consumed exactly once
+        from the approval ledger.  ``arguments`` are the material operation
+        arguments; their canonical digest binds the approval, so an altered
+        argument invalidates it.  Raises :class:`GitHubAuthorizationError` for
+        a denial or a missing approval, so no request is sent.
+        """
+        owner = repo.split("/", 1)[0] if "/" in repo else ""
+        if self._authority is None:
+            if self.mock_mode:
+                return None
+            raise GitHubAuthorizationError(
+                GitHubDecision(Decision.DENY, "authority_not_configured", operation, repo)
+            )
+        digest = canonical_action_digest(operation.value, repo, branch, dict(arguments or {}))
+        decision = self._authority.authorize_mutation(
+            GitHubRequest(
+                operation=operation,
+                repository=repo,
+                owner=owner,
+                branch=branch,
+                approval_digest=approval_digest,
+                user_id=user_id,
+                action_digest=digest,
+            )
+        )
+        if not decision.allowed:
+            raise GitHubAuthorizationError(decision)
+        return decision
+
+    def _get_token(self, credential_name: str | None = None) -> str:
+        """Get a GitHub token from the credential manager.
+
+        Writes pass the vault reference of the grant their decision evaluated,
+        so the credential used is the one the authority checked.
+        """
+        token = get_credential_manager().get_token(credential_name or self.credential_name)
         if token is None or not token.strip():
             raise ValueError("GitHub token not found")
         return token
@@ -130,6 +203,8 @@ class GitHubService:
         endpoint: str,
         data: dict | None = None,
         params: dict | None = None,
+        *,
+        decision: GitHubDecision | None = None,
     ) -> dict[str, Any]:
         """
         Make a GitHub API request.
@@ -139,6 +214,9 @@ class GitHubService:
             endpoint: API endpoint (e.g., "/user/repos")
             data: Request body data
             params: Query parameters
+            decision: For writes, the allowed GHX-01 decision from
+                :meth:`authorize`.  A write without one is refused, and the
+                token used is the evaluated grant's credential reference.
 
         Returns:
             Response JSON data
@@ -150,7 +228,19 @@ class GitHubService:
                 return self._mock_data[mock_key]  # type: ignore[no-any-return]
             return {"message": "Mock data not found"}
 
-        token = self._get_token()
+        is_write = method.upper() != "GET"
+        if is_write and (decision is None or not decision.allowed or not decision.credential_ref):
+            raise GitHubAuthorizationError(
+                decision
+                or GitHubDecision(
+                    Decision.DENY, "write_without_authorization", GitHubOperation.READ, None
+                )
+            )
+        token = (
+            self._get_token(decision.credential_ref)
+            if is_write and decision
+            else (self._get_token())
+        )
         url = f"{self.api_base}{endpoint}"
 
         headers = {
@@ -181,6 +271,14 @@ class GitHubService:
             max_backoff_seconds=8.0,
             retry_exceptions=(requests.exceptions.RequestException,),
         )
+
+        if method.upper() != "GET":
+            # A write whose outcome is unknown must be reconciled, never
+            # blindly retried (it could create a duplicate issue or PR).
+            try:
+                return _do_request()
+            except requests.exceptions.RequestException as e:
+                raise RuntimeError(f"GitHub API request failed: {str(e)}") from e
 
         try:
             return retry_call(
@@ -343,6 +441,9 @@ class GitHubService:
         title: str,
         body: str,
         labels: list[str] | None = None,
+        *,
+        user_id: str | None = None,
+        approval_id: str | None = None,
     ) -> Issue:
         """
         Create an issue in a repository.
@@ -352,10 +453,19 @@ class GitHubService:
             title: Issue title
             body: Issue body
             labels: Optional list of label names
+            user_id: Acting Rex user (binds any required approval)
+            approval_id: Ledger approval reference, when policy requires one
 
         Returns:
             Created Issue object
         """
+        authorization = self.authorize(
+            GitHubOperation.ISSUE_WRITE,
+            repo,
+            user_id=user_id,
+            approval_digest=approval_id,
+            arguments={"title": title, "body": body, "labels": sorted(labels or [])},
+        )
         # Policy check for write operation
         tool_call = ToolCall(
             tool="github_create_issue",
@@ -380,7 +490,7 @@ class GitHubService:
             if labels:
                 data["labels"] = labels  # type: ignore[assignment]
 
-            response = self._make_request("POST", endpoint, data=data)
+            response = self._make_request("POST", endpoint, data=data, decision=authorization)
 
             issue = Issue(
                 number=response["number"],
@@ -433,6 +543,9 @@ class GitHubService:
         repo: str,
         issue_number: int,
         comment: str,
+        *,
+        user_id: str | None = None,
+        approval_id: str | None = None,
     ) -> dict[str, Any]:
         """
         Comment on an issue or pull request.
@@ -441,10 +554,19 @@ class GitHubService:
             repo: Repository in format "owner/repo"
             issue_number: Issue or PR number
             comment: Comment text
+            user_id: Acting Rex user (binds any required approval)
+            approval_id: Ledger approval reference, when policy requires one
 
         Returns:
             Dictionary with comment information
         """
+        authorization = self.authorize(
+            GitHubOperation.ISSUE_WRITE,
+            repo,
+            user_id=user_id,
+            approval_digest=approval_id,
+            arguments={"issue_number": issue_number, "comment": comment},
+        )
         # Policy check for write operation
         tool_call = ToolCall(
             tool="github_comment_issue",
@@ -464,7 +586,7 @@ class GitHubService:
             endpoint = f"/repos/{repo}/issues/{issue_number}/comments"
             data = {"body": comment}
 
-            response = self._make_request("POST", endpoint, data=data)
+            response = self._make_request("POST", endpoint, data=data, decision=authorization)
 
             result = {
                 "id": response["id"],
@@ -514,6 +636,9 @@ class GitHubService:
         base_branch: str,
         title: str,
         body: str,
+        *,
+        user_id: str | None = None,
+        approval_id: str | None = None,
     ) -> PullRequest:
         """
         Create a pull request.
@@ -524,10 +649,20 @@ class GitHubService:
             base_branch: Target branch
             title: PR title
             body: PR body
+            user_id: Acting Rex user (binds any required approval)
+            approval_id: Ledger approval reference, when policy requires one
 
         Returns:
             Created PullRequest object
         """
+        authorization = self.authorize(
+            GitHubOperation.PR_WRITE,
+            repo,
+            branch=head_branch,
+            user_id=user_id,
+            approval_digest=approval_id,
+            arguments={"base": base_branch, "title": title, "body": body},
+        )
         # Policy check for write operation
         tool_call = ToolCall(
             tool="github_create_pr",
@@ -552,7 +687,7 @@ class GitHubService:
                 "base": base_branch,
             }
 
-            response = self._make_request("POST", endpoint, data=data)
+            response = self._make_request("POST", endpoint, data=data, decision=authorization)
 
             pr = PullRequest(
                 number=response["number"],
@@ -684,6 +819,9 @@ class GitHubService:
         content: str,
         branch: str = "main",
         sha: str | None = None,
+        *,
+        user_id: str | None = None,
+        approval_id: str | None = None,
     ) -> dict[str, Any]:
         """
         Create or update a file in a repository via the GitHub Contents API.
@@ -701,6 +839,19 @@ class GitHubService:
         Returns:
             Dictionary with commit sha, url, and message
         """
+        authorization = self.authorize(
+            GitHubOperation.CODE_WRITE,
+            repo,
+            branch=branch,
+            user_id=user_id,
+            approval_digest=approval_id,
+            arguments={
+                "path": path,
+                "message": message,
+                "content_sha256": hashlib.sha256(content.encode()).hexdigest(),
+                "sha": sha,
+            },
+        )
         # Policy check for write operation
         tool_call = ToolCall(
             tool="github_create_commit",
@@ -726,7 +877,7 @@ class GitHubService:
             if sha:
                 payload["sha"] = sha
 
-            response = self._make_request("PUT", endpoint, data=payload)
+            response = self._make_request("PUT", endpoint, data=payload, decision=authorization)
 
             result: dict[str, Any] = {
                 "sha": response.get("commit", {}).get("sha", ""),

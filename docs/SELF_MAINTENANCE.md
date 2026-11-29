@@ -36,6 +36,22 @@ The current repository already contains foundations that this feature must reuse
 
 These are building blocks, not proof that autonomous self-maintenance is already complete.
 
+## Forge candidate intake
+
+Forge can seal an internal candidate for review from a bounded set of file
+bytes. The package includes a versioned manifest, Python entrypoint,
+input and output schema documents, test source, and a README. The digest
+binds every exact file to the owner, workspace and original proposal.
+Intake validates the file inventory and keeps its files in memory as
+immutable bytes. It never extracts the files or imports the entrypoint.
+
+Every intake result is quarantined. Scope declarations are requests for
+review and carry zero authority. Schema presence and parseability do not
+establish argument compatibility or secure execution. Future steps must
+verify provenance, run sandboxed evaluation and obtain separate approval
+before registration. The optional Craft adapter must dispatch only a
+separately consented synthetic build context.
+
 ## Self-maintenance workflow
 
 ```text

@@ -11,6 +11,7 @@ import struct
 import wave
 
 from rex.mobile_api.voice import sniff_audio_container
+from rex.runtime.foreground import ForegroundActivity
 from tests.mobile_api.conftest import auth_header, create_user, paired_login_tokens
 
 
@@ -72,11 +73,81 @@ class TestVoiceUpload:
         assert body["transcript"] == fake_stt.transcript
         assert body["response"] == f"echo[{user_id}]: {fake_stt.transcript}"
         assert body["status"] == "completed"
-        assert body["tool_used"] is None
+        assert body["toolUsed"] is None
         assert body["request_id"]
-        assert base64.b64decode(body["tts_base64"]) == fake_tts.audio
-        assert body["tts_mime_type"] == "audio/wav"
+        assert base64.b64decode(body["ttsBase64"]) == fake_tts.audio
         assert fake_chat_service.calls == [(fake_stt.transcript, user_id)]
+
+    def test_authenticated_voice_routes_lease_decode_through_synthesis(
+        self, client, services, fake_stt, fake_chat_service, fake_tts, monkeypatch, tmp_path
+    ) -> None:
+        _, headers = _authed(client)
+        activity = ForegroundActivity(tmp_path / "runtime")
+        services.foreground = activity
+        initial = activity.capture_idle()
+        assert initial is not None
+        stages = []
+
+        def observe(service, method):
+            original = getattr(service, method)
+
+            def run(*args, **kwargs):
+                assert activity.capture_idle() is None
+                stages.append(method)
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(service, method, run)
+
+        for service, method in (
+            (fake_stt, "decode"),
+            (fake_stt, "transcribe"),
+            (fake_chat_service, "generate"),
+            (fake_tts, "synthesize"),
+        ):
+            observe(service, method)
+
+        assert _upload(client, {}, _wav_bytes()).status_code == 401
+        assert (
+            client.post("/mobile/tts/playback", json={"text": "Synthetic reply."}).status_code
+            == 401
+        )
+        assert initial()
+        response = _upload(client, headers, _wav_bytes())
+        assert response.status_code == 200
+        assert not initial()
+        assert stages == ["decode", "transcribe", "generate", "synthesize"]
+
+        after_upload = activity.capture_idle()
+        assert after_upload is not None
+        response = client.post(
+            "/mobile/tts/playback", json={"text": "Synthetic reply."}, headers=headers
+        )
+        assert response.status_code == 200
+        assert not after_upload()
+        assert stages == ["decode", "transcribe", "generate", "synthesize", "synthesize"]
+        assert activity.capture_idle() is not None
+
+    def test_revoked_session_cannot_receive_reply_after_synthesis(
+        self, client, services, fake_stt, fake_tts, monkeypatch, tmp_path
+    ) -> None:
+        user_id, headers = _authed(client)
+        activity = ForegroundActivity(tmp_path / "runtime")
+        services.foreground = activity
+        synthesize = fake_tts.synthesize
+
+        def revoke_during_synthesis(text: str, voice_id: str) -> bytes:
+            assert activity.capture_idle() is None
+            assert services.session_store.revoke_all_sessions_for_user(user_id, "logout") > 0
+            return synthesize(text, voice_id)
+
+        monkeypatch.setattr(fake_tts, "synthesize", revoke_during_synthesis)
+        response = _upload(client, headers, _wav_bytes())
+        assert len(fake_tts.synthesized) == 1
+        assert response.status_code == 401
+        body = response.get_json()
+        assert {"transcript", "response", "ttsBase64"}.isdisjoint(body)
+        assert fake_stt.transcript not in response.get_data(as_text=True)
+        assert activity.capture_idle() is not None
 
     def test_missing_audio_part(self, client) -> None:
         """VOI-003."""
@@ -203,7 +274,12 @@ class TestVoiceUpload:
         assert fake_stt.transcript not in caplog.text
 
     def test_status_never_upgraded(self, client) -> None:
-        """VOI-019: conversational replies are 'completed', never 'verified'."""
+        """VOI-019: a response never falsely claims action verification.
+
+        Published S35 (wire 2026-09-16.s35.1): a voice turn is a conversational
+        reply, so its status is the chat "completed", never an action status.
+        """
         _, headers = _authed(client)
         body = _upload(client, headers, _wav_bytes()).get_json()
         assert body["status"] == "completed"
+        assert body["status"] not in {"attempted", "verified", "failed", "needs_confirmation"}

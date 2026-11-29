@@ -18,6 +18,7 @@ interface ArtifactSmokeResult {
 
 interface FirstRunArtifactSmokeResult {
   ok: boolean
+  setup_layout: boolean
   setup_ui: boolean
   preauth_ipc: boolean
   setup_completed: boolean
@@ -73,6 +74,20 @@ export function runInstalledFirstRunSmoke(mainWindow: BrowserWindow): boolean {
           throw new Error('Fresh install did not expose the first-run setup surface');
         }
 
+        const card = document.querySelector('.rounded-2xl');
+        const input = document.querySelector('input[autocomplete="username"]');
+        const nextButton = Array.from(document.querySelectorAll('button')).find(
+          (node) => node.textContent?.trim().startsWith('Next')
+        );
+        const padded = (node, minimum) => node &&
+          parseFloat(getComputedStyle(node).paddingTop) >= minimum;
+        const setupLayout = Boolean(padded(card, 24) && padded(input, 8) &&
+          padded(nextButton, 8) && Math.round(input.getBoundingClientRect().height) >= 36 &&
+          Math.round(nextButton.getBoundingClientRect().height) >= 36);
+        if (!setupLayout) {
+          throw new Error('First-run layout lost card or control spacing');
+        }
+
         const wakeInventory = await api.listWakeWords();
         if (!wakeInventory || wakeInventory.ok !== true || !Array.isArray(wakeInventory.wake_words)) {
           throw new Error('Pre-auth wake-word enumeration did not return a usable inventory');
@@ -117,7 +132,8 @@ export function runInstalledFirstRunSmoke(mainWindow: BrowserWindow): boolean {
           authenticatedStatus &&
           typeof authenticatedStatus.status === 'string';
         return {
-          ok: setupUi && preauthIpc && completed.ok && authenticatedIpc,
+          ok: setupUi && setupLayout && preauthIpc && completed.ok && authenticatedIpc,
+          setup_layout: setupLayout,
           setup_ui: setupUi,
           preauth_ipc: preauthIpc,
           setup_completed: completed.ok,
@@ -129,6 +145,7 @@ export function runInstalledFirstRunSmoke(mainWindow: BrowserWindow): boolean {
       .catch((error: unknown) =>
         finish({
           ok: false,
+          setup_layout: false,
           setup_ui: false,
           preauth_ipc: false,
           setup_completed: false,

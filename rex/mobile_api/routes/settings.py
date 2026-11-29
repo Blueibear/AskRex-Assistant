@@ -100,6 +100,7 @@ def _get_context_privacy_view(services: MobileApiServices):
         state = _build_context_privacy_service().get_state(principal.user_id)
     except (KeyError, PermissionError, TypeError, ValueError) as exc:
         raise _translate_privacy_error(exc) from exc
+    revalidate_principal(services, principal, required_scope=ROUTE_SCOPES["settings.read"])
     return jsonify({"ok": True, **state}), 200
 
 
@@ -271,6 +272,22 @@ def _register_context_privacy_routes(bp: Blueprint, services: MobileApiServices)
 
 def build_settings_blueprint(services: MobileApiServices) -> Blueprint:
     bp = Blueprint("mobile_settings", __name__)
+
+    @bp.get("/mobile/settings")
+    @require_mobile_auth(required_scope=ROUTE_SCOPES["settings.read"])
+    def get_settings_summary():
+        principal = _privacy_principal(services, ROUTE_SCOPES["settings.read"])
+        try:
+            preferences = _build_context_privacy_service().get_assistance_preferences(
+                principal.user_id
+            )
+        except (KeyError, PermissionError, TypeError, ValueError) as exc:
+            raise _translate_privacy_error(exc) from exc
+        revalidate_principal(services, principal, required_scope=ROUTE_SCOPES["settings.read"])
+        response = jsonify({"settings_version": "2026-11-24.settings.1", **preferences})
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Vary"] = "Authorization"
+        return response, 200
 
     @bp.get("/mobile/settings/output-routing")
     @require_mobile_auth(required_scope=ROUTE_SCOPES["settings.read"])

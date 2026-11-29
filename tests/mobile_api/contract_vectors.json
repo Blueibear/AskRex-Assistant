@@ -1,6 +1,29 @@
 {
-  "contract_version": "2026-08-02.323.4",
+  "contract_version": "2026-11-25.combined.12",
   "api_version": "1.0",
+  "contract_lineage": {
+    "owner": "backend",
+    "merged_from": [
+      "2026-09-25.323.7",
+      "2026-09-16.s35.1"
+    ],
+    "speech_wire_contract_version": "2026-09-16.s35.1",
+    "speech_audio_vector_sha256": "93bef78ec2fb0694560ab8a8cb26c1d914799f6a11db73335d3e0f74ab3fc2ae",
+    "revision_notes": [
+      "2026-11-20.combined.1: merged 2026-09-25.323.7 with published 2026-09-16.s35.1",
+      "2026-11-21.combined.2: added http.limits; native receive cap raised to fit the largest backend TTS payload (review finding R4)",
+      "2026-11-21.combined.3: added gateway-captured strong-auth and Home command responses (review finding REV-09); no request or response shape changed",
+      "2026-11-22.combined.4: strong-auth v2 signs with a separately enrolled presence key (transcript AskRex-Strong-Auth-v2 adds presence_key_id, presence_enrollment_version, presence_policy_version, key_role); presence enrollment v1 added; session adds presence; pairing-key strong-auth signatures are refused",
+      "2026-11-22.combined.5: GET /mobile/notifications (owner-scoped inbox, newest first, {notifications, next_cursor} envelope, opaque owner-bound cursor, limit 1-50 default 20) and POST /mobile/notifications/read (readback-confirmed read state) under the notifications.read grant scope; capabilities.notifications becomes true for the inbox; push delivery is not part of this capability",
+      "2026-11-24.combined.6: GET /mobile/reminders adds a read-only owner-scoped page under tasks.read.",
+      "2026-11-24.combined.7: GET /mobile/audit-log adds summary-only Home command history under the explicit audit.read grant.",
+      "2026-11-24.combined.8: GET /mobile/tasks lists private scheduled task summaries under tasks.read.",
+      "2026-11-24.combined.9: GET /mobile/settings returns private assistance preferences under settings.read.",
+      "2026-11-25.combined.10: GET /mobile/workflows lists private draft titles under workflows.read.",
+      "2026-11-25.combined.11: GET /mobile/tasks?type=waiting lists pending draft reviews under explicit approvals.read and tasks.read grants.",
+      "2026-11-25.combined.12: GET /mobile/approvals lists pending draft reviews under approvals.read. approval_reviews describes the read-only route."
+    ]
+  },
   "statuses": {
     "normal_chat": "completed",
     "action_statuses": [
@@ -9,7 +32,8 @@
       "verified",
       "failed",
       "needs_confirmation"
-    ]
+    ],
+    "voice_turn": "completed"
   },
   "http": {
     "login_request": {
@@ -76,6 +100,12 @@
           "admin"
         ],
         "color": "#2D7FF9"
+      },
+      "presence": {
+        "status": "active",
+        "key_id": "9f5ad6a1d3b4c2e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4",
+        "enrollment_version": 1,
+        "policy_version": "askrex-presence-v1"
       }
     },
     "error_envelope": {
@@ -96,7 +126,8 @@
         "device": "iphone",
         "location_hint": "home",
         "response_preference": "brief"
-      }
+      },
+      "attachment_ids": []
     },
     "chat_response": {
       "request_id": "9a2b1c3d-4444-4444-8444-444444444444",
@@ -104,7 +135,31 @@
       "conversation_id": "5f8f1f2a-2222-4222-8222-222222222222",
       "response": "The downstairs lights are off.",
       "status": "completed",
-      "events": []
+      "events": [],
+      "attachments": []
+    },
+    "attachments": {
+      "upload_path": "/mobile/attachments",
+      "chat_attachment_ids_max_count": 5,
+      "chat_attachment_ids_overflow": {
+        "http_status": 413,
+        "error_code": "PAYLOAD_TOO_LARGE"
+      },
+      "upload_fields": [
+        "conversation_id",
+        "attachment"
+      ],
+      "upload_response": {
+        "request_id": "9a2b1c3d-4444-4444-8444-444444444444",
+        "status": "ready",
+        "attachment": {
+          "attachment_id": "5f8f1f2a-3333-4333-8333-333333333333",
+          "conversation_id": "5f8f1f2a-2222-4222-8222-222222222222",
+          "filename": "note.txt",
+          "media_type": "text/plain",
+          "size_bytes": 12
+        }
+      }
     },
     "sse": {
       "content_type": "text/event-stream",
@@ -120,9 +175,8 @@
       "transcript": "Turn off the downstairs lights",
       "response": "The downstairs lights are off.",
       "status": "completed",
-      "tool_used": null,
-      "tts_base64": "<base64-audio>",
-      "tts_mime_type": "audio/mpeg"
+      "toolUsed": null,
+      "ttsBase64": "UklGRigAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQQAAACAgICA"
     },
     "tts_request": {
       "text": "The downstairs lights are off.",
@@ -130,9 +184,8 @@
     },
     "tts_response": {
       "request_id": "9a2b1c3d-4444-4444-8444-444444444444",
-      "audio_base64": "<base64-audio>",
-      "mime_type": "audio/mpeg",
-      "voice": "en-US-AriaNeural",
+      "audio_url": "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQQAAACAgICA",
+      "voice": "default",
       "requested_voice": "default"
     },
     "capabilities_response": {
@@ -146,9 +199,11 @@
         "websocket_chat": true,
         "voice_upload": true,
         "tts": true,
+        "attachments": true,
         "live_voice": false,
-        "notifications": false,
+        "notifications": true,
         "approvals": false,
+        "approval_reviews": true,
         "home_assistant": false
       }
     },
@@ -193,10 +248,14 @@
         "grant_version": 1,
         "expires_at": "2026-08-02T23:30:00+00:00",
         "transcript_type": "askrex-strong-auth-proof",
-        "transcript_version": 1
+        "transcript_version": 2,
+        "presence_key_id": "9f5ad6a1d3b4c2e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4",
+        "presence_enrollment_version": 1,
+        "presence_policy_version": "askrex-presence-v1",
+        "key_role": "presence"
       },
-      "canonical_transcript": "AskRex-Strong-Auth-v1\n{\"action_hash\":\"74f1dcb5d8db66a3c7a4fe41036a8844ad407e6dc2a32d1516d8a49d871e9453\",\"action_name\":\"home_assistant_call_service\",\"challenge_id\":\"6a4f98a0-1111-4111-8111-111111111111\",\"desktop_id\":\"desktop-askrex-vector\",\"device_id\":\"b6a7f7e4-0c3d-4c19-9d8b-3f45f4f0a111\",\"expires_at\":\"2026-08-02T23:30:00+00:00\",\"grant_id\":\"4b8d7a11-2222-4222-8222-222222222222\",\"grant_version\":1,\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"required_scope\":\"home.control\",\"risk_level\":\"high\",\"session_id\":\"0d9c3a52-6f4e-4e91-8b7c-2f81f3f0a222\",\"typ\":\"askrex-strong-auth-proof\",\"user_id\":\"3d6f2c1e-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"v\":1}",
-      "transcript_sha256": "5508834e9dbf51a8e0e608a635a9f01eb7013f0d5b990bcac9c624c9b3183399",
+      "canonical_transcript": "AskRex-Strong-Auth-v2\n{\"action_hash\":\"74f1dcb5d8db66a3c7a4fe41036a8844ad407e6dc2a32d1516d8a49d871e9453\",\"action_name\":\"home_assistant_call_service\",\"challenge_id\":\"6a4f98a0-1111-4111-8111-111111111111\",\"desktop_id\":\"desktop-askrex-vector\",\"device_id\":\"b6a7f7e4-0c3d-4c19-9d8b-3f45f4f0a111\",\"expires_at\":\"2026-08-02T23:30:00+00:00\",\"grant_id\":\"4b8d7a11-2222-4222-8222-222222222222\",\"grant_version\":1,\"key_role\":\"presence\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"presence_enrollment_version\":1,\"presence_key_id\":\"9f5ad6a1d3b4c2e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4\",\"presence_policy_version\":\"askrex-presence-v1\",\"required_scope\":\"home.control\",\"risk_level\":\"high\",\"session_id\":\"0d9c3a52-6f4e-4e91-8b7c-2f81f3f0a222\",\"typ\":\"askrex-strong-auth-proof\",\"user_id\":\"3d6f2c1e-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"v\":2}",
+      "transcript_sha256": "539874ad43cf94c50078cd056b40f7c656dbc5a04262bb67c46593855eb3d04f",
       "verify_request": {
         "challenge_id": "6a4f98a0-1111-4111-8111-111111111111",
         "signature": "<base64-der-ecdsa-signature>"
@@ -228,6 +287,220 @@
           "success": true,
           "entity_id": "light.downstairs"
         }
+      },
+      "presence_enrollment_required_error": {
+        "http_status": 403,
+        "error_code": "PRESENCE_ENROLLMENT_REQUIRED"
+      }
+    },
+    "limits": {
+      "tts_max_audio_bytes": 10485760,
+      "tts_max_base64_bytes": 13981016,
+      "json_metadata_allowance_bytes": 1048576,
+      "native_max_response_bytes": 16777216
+    },
+    "presence_enrollment": {
+      "challenge_path": "/mobile/auth/presence/enroll-challenge",
+      "enroll_path": "/mobile/auth/presence/enroll",
+      "policy_version": "askrex-presence-v1",
+      "challenge_response": {
+        "challenge_id": "7c1d2e3f-4444-4444-8444-444444444444",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        "desktop_id": "desktop-askrex-vector",
+        "session_id": "0d9c3a52-6f4e-4e91-8b7c-2f81f3f0a222",
+        "user_id": "3d6f2c1e-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "device_id": "b6a7f7e4-0c3d-4c19-9d8b-3f45f4f0a111",
+        "grant_id": "4b8d7a11-2222-4222-8222-222222222222",
+        "grant_version": 1,
+        "policy_version": "askrex-presence-v1",
+        "expires_at": "2026-08-02T23:31:00+00:00",
+        "transcript_type": "askrex-presence-enrollment",
+        "transcript_version": 1
+      },
+      "presence_public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUDdD1Qx2k3jVJ8sH3m0c3kq2r4Zy0e7Zx0b6m0c1t2w3Yp9V0x1n2b3m4v5c6x7z8a9s0d1f2g3h4j5k6l7q8w9e0rA==",
+      "presence_key_id": "9f5ad6a1d3b4c2e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4",
+      "pairing_key_id": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
+      "canonical_transcript": "AskRex-Presence-Enroll-v1\n{\"challenge_id\":\"7c1d2e3f-4444-4444-8444-444444444444\",\"desktop_id\":\"desktop-askrex-vector\",\"device_id\":\"b6a7f7e4-0c3d-4c19-9d8b-3f45f4f0a111\",\"expires_at\":\"2026-08-02T23:31:00+00:00\",\"grant_id\":\"4b8d7a11-2222-4222-8222-222222222222\",\"grant_version\":1,\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"pairing_key_id\":\"1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809\",\"policy_version\":\"askrex-presence-v1\",\"presence_key_id\":\"9f5ad6a1d3b4c2e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4\",\"presence_public_key\":\"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUDdD1Qx2k3jVJ8sH3m0c3kq2r4Zy0e7Zx0b6m0c1t2w3Yp9V0x1n2b3m4v5c6x7z8a9s0d1f2g3h4j5k6l7q8w9e0rA==\",\"role\":\"presence\",\"session_id\":\"0d9c3a52-6f4e-4e91-8b7c-2f81f3f0a222\",\"typ\":\"askrex-presence-enrollment\",\"user_id\":\"3d6f2c1e-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",\"v\":1}",
+      "transcript_sha256": "94c3688bbcd05aff921fcefc054faa165abf9fc246672578233aafd4df984925",
+      "enroll_request": {
+        "challenge_id": "7c1d2e3f-4444-4444-8444-444444444444",
+        "presence_public_key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUDdD1Qx2k3jVJ8sH3m0c3kq2r4Zy0e7Zx0b6m0c1t2w3Yp9V0x1n2b3m4v5c6x7z8a9s0d1f2g3h4j5k6l7q8w9e0rA==",
+        "pairing_signature": "<base64-der-ecdsa-signature-by-pairing-key>",
+        "presence_signature": "<base64-der-ecdsa-signature-by-presence-key>"
+      },
+      "enroll_response": {
+        "enrollment_id": "5e6f7a8b-5555-4555-8555-555555555555",
+        "status": "pending",
+        "presence_key_id": "9f5ad6a1d3b4c2e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4"
+      },
+      "note": "Vector key material is illustrative text; the transcript is deterministic over it. Approval happens only on the desktop's local trusted surface."
+    },
+    "notifications": {
+      "list_path": "/mobile/notifications",
+      "read_path": "/mobile/notifications/read",
+      "required_scope": "notifications.read",
+      "default_limit": 20,
+      "max_limit": 50,
+      "list_response": {
+        "notifications": [
+          {
+            "id": "6d3f0a51-5555-4555-8555-555555555555",
+            "type": "warning",
+            "title": "Nightly backup did not finish",
+            "body": "The scheduled backup stopped before completion.",
+            "timestamp": "2026-11-22T12:00:00Z",
+            "read": false,
+            "actionable": false,
+            "actions": []
+          }
+        ],
+        "next_cursor": null
+      },
+      "type_values": [
+        "info",
+        "warning",
+        "security",
+        "smart_home",
+        "business"
+      ],
+      "read_request": {
+        "notification_id": "6d3f0a51-5555-4555-8555-555555555555"
+      },
+      "read_response": {
+        "notification_id": "6d3f0a51-5555-4555-8555-555555555555",
+        "read": true
+      },
+      "errors": {
+        "invalid_cursor_or_limit": {
+          "status": 400,
+          "code": "BAD_REQUEST"
+        },
+        "missing_scope_or_bootstrap_session": {
+          "status": 403,
+          "code": "FORBIDDEN"
+        },
+        "unknown_or_foreign_notification": {
+          "status": 404,
+          "code": "NOT_FOUND"
+        },
+        "store_unavailable": {
+          "status": 503,
+          "code": "BACKEND_UNAVAILABLE"
+        }
+      }
+    },
+    "audit_history": {
+      "list_path": "/mobile/audit-log",
+      "required_scope": "audit.read",
+      "default_limit": 20,
+      "max_limit": 20,
+      "list_response": {
+        "history_version": "2026-11-24.audit.1",
+        "entries": [
+          {
+            "id": "a1b2c3d4e5f60123456789abcdef0123",
+            "timestamp": "2026-11-24T20:00:00+00:00",
+            "kind": "home_command",
+            "outcome": "attempted_unverified",
+            "risk": "low"
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    "reminders": {
+      "list_path": "/mobile/reminders",
+      "required_scope": "tasks.read",
+      "default_limit": 20,
+      "max_limit": 50,
+      "list_response": {
+        "reminders": [
+          {
+            "id": "rem_fixture",
+            "title": "Check backup",
+            "due_at": "2026-11-28T17:00:00Z",
+            "status": "pending"
+          }
+        ],
+        "next_cursor": null
+      },
+      "status_values": [
+        "pending",
+        "fired",
+        "done",
+        "canceled"
+      ]
+    },
+    "scheduled_tasks": {
+      "list_path": "/mobile/tasks",
+      "required_scope": "tasks.read",
+      "list_response": {
+        "tasks": [
+          {
+            "id": "dcf130bfe655cc07d797d11aa77ad88d7492da2c848b7cc8a1512c940c329743",
+            "name": "Check backup",
+            "enabled": true,
+            "scheduled_at": "2026-11-28T17:00:00Z",
+            "last_interrupted_at": null
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    "settings_summary": {
+      "path": "/mobile/settings",
+      "required_scope": "settings.read",
+      "response": {
+        "settings_version": "2026-11-24.settings.1",
+        "location_assist": true,
+        "proactive_assistance": false
+      }
+    },
+    "workflow_drafts": {
+      "list_path": "/mobile/workflows",
+      "required_scope": "workflows.read",
+      "list_response": {
+        "workflows": [
+          {
+            "id": "wf_000000000001",
+            "title": "Check backup",
+            "status": "draft"
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    "approval_reviews": {
+      "list_path": "/mobile/approvals",
+      "required_scope": "approvals.read",
+      "list_response": {
+        "approvals": [
+          {
+            "id": "apr_00000000000000000000000000000000",
+            "workflow_name": "Check backup",
+            "step": "Read backup status",
+            "waiting_since": "2026-07-15T12:00:00Z"
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    "waiting_tasks": {
+      "list_path": "/mobile/tasks?type=waiting",
+      "required_scopes": [
+        "approvals.read",
+        "tasks.read"
+      ],
+      "list_response": {
+        "tasks": [
+          {
+            "id": "apr_00000000000000000000000000000000",
+            "workflow_name": "Check backup",
+            "step": "Read backup status",
+            "waiting_since": "2026-07-15T12:00:00Z"
+          }
+        ],
+        "next_cursor": null
       }
     }
   },
@@ -335,6 +608,390 @@
       "forbidden": 4403,
       "auth_timeout": 4408,
       "rate_limited": 4429
+    }
+  },
+  "captured_responses": {
+    "chat_http": {
+      "http_status": 200,
+      "body": {
+        "attachments": [],
+        "conversation_id": "00000000-0000-4000-8000-000000000001",
+        "events": [],
+        "message_id": "00000000-0000-4000-8000-000000000002",
+        "request_id": "00000000-0000-4000-8000-000000000003",
+        "response": "Rex heard: Turn off the downstairs lights",
+        "status": "completed"
+      }
+    },
+    "chat_sse": {
+      "http_status": 200,
+      "content_type": "text/event-stream",
+      "body_text": "data: {\"type\":\"token\",\"message_id\":\"00000000-0000-4000-8000-000000000004\",\"content\":\"Rex he\"}\n\ndata: {\"type\":\"token\",\"message_id\":\"00000000-0000-4000-8000-000000000004\",\"content\":\"ard: T\"}\n\ndata: {\"type\":\"token\",\"message_id\":\"00000000-0000-4000-8000-000000000004\",\"content\":\"urn of\"}\n\ndata: {\"type\":\"token\",\"message_id\":\"00000000-0000-4000-8000-000000000004\",\"content\":\"f the \"}\n\ndata: {\"type\":\"token\",\"message_id\":\"00000000-0000-4000-8000-000000000004\",\"content\":\"downst\"}\n\ndata: {\"type\":\"token\",\"message_id\":\"00000000-0000-4000-8000-000000000004\",\"content\":\"airs l\"}\n\ndata: {\"type\":\"token\",\"message_id\":\"00000000-0000-4000-8000-000000000004\",\"content\":\"ights\"}\n\ndata: {\"type\":\"message_done\",\"message_id\":\"00000000-0000-4000-8000-000000000004\",\"conversation_id\":\"00000000-0000-4000-8000-000000000001\",\"full_content\":\"Rex heard: Turn off the downstairs lights\",\"status\":\"completed\",\"attachments\":[]}\n\n"
+    },
+    "chat_websocket": {
+      "frames": [
+        {
+          "type": "auth_ok",
+          "session_id": "00000000-0000-4000-8000-000000000005",
+          "user": {
+            "id": "00000000-0000-4000-8000-000000000006",
+            "name": "james",
+            "role": "member",
+            "permissions": [],
+            "color": "#2D7FF9"
+          }
+        },
+        {
+          "type": "ack",
+          "message_id": "00000000-0000-4000-8000-000000000007",
+          "accepted_at": "2026-07-15T12:00:00+00:00"
+        },
+        {
+          "type": "token",
+          "message_id": "00000000-0000-4000-8000-000000000007",
+          "content": "Rex he"
+        },
+        {
+          "type": "token",
+          "message_id": "00000000-0000-4000-8000-000000000007",
+          "content": "ard: H"
+        },
+        {
+          "type": "token",
+          "message_id": "00000000-0000-4000-8000-000000000007",
+          "content": "ello R"
+        },
+        {
+          "type": "token",
+          "message_id": "00000000-0000-4000-8000-000000000007",
+          "content": "ex"
+        },
+        {
+          "type": "message_done",
+          "message_id": "00000000-0000-4000-8000-000000000007",
+          "conversation_id": "00000000-0000-4000-8000-000000000001",
+          "full_content": "Rex heard: Hello Rex",
+          "status": "completed",
+          "attachments": []
+        }
+      ]
+    },
+    "attachment_upload": {
+      "http_status": 201,
+      "conversation_id": "00000000-0000-4000-8000-000000000001",
+      "body": {
+        "attachment": {
+          "attachment_id": "00000000-0000-4000-8000-000000000008",
+          "conversation_id": "00000000-0000-4000-8000-000000000001",
+          "filename": "note.txt",
+          "media_type": "text/plain",
+          "size_bytes": 12
+        },
+        "request_id": "00000000-0000-4000-8000-000000000009",
+        "status": "ready"
+      }
+    },
+    "voice_upload": {
+      "http_status": 200,
+      "body": {
+        "request_id": "00000000-0000-4000-8000-000000000010",
+        "response": "Rex heard: turn off the downstairs lights",
+        "status": "completed",
+        "toolUsed": null,
+        "transcript": "turn off the downstairs lights",
+        "ttsBase64": "RkFLRS1UVFMtQVVESU8="
+      }
+    },
+    "tts_playback": {
+      "http_status": 200,
+      "body": {
+        "audio_url": "data:audio/wav;base64,RkFLRS1UVFMtQVVESU8=",
+        "request_id": "00000000-0000-4000-8000-000000000011",
+        "requested_voice": "default",
+        "voice": "fake-default-voice"
+      }
+    },
+    "tts_unknown_voice_error": {
+      "http_status": 400,
+      "body": {
+        "error": {
+          "code": "BAD_REQUEST",
+          "message": "The requested voice is not available.",
+          "request_id": "00000000-0000-4000-8000-000000000012",
+          "retryable": false
+        }
+      }
+    },
+    "status": {
+      "http_status": 200,
+      "body": {
+        "api_version": "1.0",
+        "request_id": "00000000-0000-4000-8000-000000000013",
+        "server_version": "1.4.1",
+        "status": "ok"
+      }
+    },
+    "strong_auth_presence_enrollment_required": {
+      "http_status": 403,
+      "body": {
+        "error": {
+          "code": "PRESENCE_ENROLLMENT_REQUIRED",
+          "message": "Set up action approvals on this iPhone and approve it on the desktop before confirming high-risk actions.",
+          "request_id": "00000000-0000-4000-8000-000000000014",
+          "retryable": false
+        }
+      }
+    },
+    "session_with_presence": {
+      "http_status": 200,
+      "body": {
+        "desktop_id": "00000000-0000-4000-8000-000000000015",
+        "device_id": "00000000-0000-4000-8000-000000000016",
+        "grant_id": "00000000-0000-4000-8000-000000000017",
+        "grant_version": 1,
+        "paired": true,
+        "presence": {
+          "enrollment_version": 1,
+          "key_id": "7dbe89271c41e3002a03bb35f42de82ac6c6b10c59c36c64795f07059cf81fa6",
+          "policy_version": "askrex-presence-v1",
+          "status": "active"
+        },
+        "scopes": [
+          "home.control"
+        ],
+        "session_id": "00000000-0000-4000-8000-000000000018",
+        "strong_auth_at": null,
+        "user": {
+          "color": "#2D7FF9",
+          "id": "00000000-0000-4000-8000-000000000019",
+          "name": "cole",
+          "permissions": [
+            "admin"
+          ],
+          "role": "owner"
+        }
+      }
+    },
+    "strong_auth_challenge": {
+      "http_status": 200,
+      "body": {
+        "action_hash": "74f1dcb5d8db66a3c7a4fe41036a8844ad407e6dc2a32d1516d8a49d871e9453",
+        "action_name": "home_assistant_call_service",
+        "challenge_id": "00000000-0000-4000-8000-000000000020",
+        "desktop_id": "00000000-0000-4000-8000-000000000015",
+        "device_id": "00000000-0000-4000-8000-000000000016",
+        "expires_at": "2026-07-15T12:00:00+00:00",
+        "grant_id": "00000000-0000-4000-8000-000000000017",
+        "grant_version": 1,
+        "key_role": "presence",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        "presence_enrollment_version": 1,
+        "presence_key_id": "7dbe89271c41e3002a03bb35f42de82ac6c6b10c59c36c64795f07059cf81fa6",
+        "presence_policy_version": "askrex-presence-v1",
+        "required_scope": "home.control",
+        "risk_level": "high",
+        "session_id": "00000000-0000-4000-8000-000000000018",
+        "transcript_type": "askrex-strong-auth-proof",
+        "transcript_version": 2,
+        "user_id": "00000000-0000-4000-8000-000000000019"
+      }
+    },
+    "strong_auth_verify": {
+      "http_status": 200,
+      "body": {
+        "action_hash": "74f1dcb5d8db66a3c7a4fe41036a8844ad407e6dc2a32d1516d8a49d871e9453",
+        "action_name": "home_assistant_call_service",
+        "approval_id": "00000000-0000-4000-8000-000000000021",
+        "expires_at": "2026-07-15T12:00:00+00:00",
+        "risk_level": "high",
+        "single_use": true
+      }
+    },
+    "home_command_verified": {
+      "http_status": 200,
+      "body": {
+        "action_hash": "74f1dcb5d8db66a3c7a4fe41036a8844ad407e6dc2a32d1516d8a49d871e9453",
+        "action_name": "home_assistant_call_service",
+        "approval_consumed": true,
+        "result": {
+          "entity_id": "light.downstairs",
+          "status": "verified",
+          "success": true
+        },
+        "risk_level": "high"
+      }
+    },
+    "home_command_replayed": {
+      "http_status": 403,
+      "body": {
+        "error": {
+          "code": "STRONG_AUTH_REQUIRED",
+          "message": "The strong-authentication approval was already used.",
+          "request_id": "00000000-0000-4000-8000-000000000022",
+          "retryable": false
+        }
+      }
+    },
+    "home_command_attempted_unverified": {
+      "http_status": 202,
+      "body": {
+        "action_hash": "74f1dcb5d8db66a3c7a4fe41036a8844ad407e6dc2a32d1516d8a49d871e9453",
+        "action_name": "home_assistant_call_service",
+        "approval_consumed": true,
+        "result": {
+          "detail": "Home Assistant accepted the command but the state could not be read back.",
+          "entity_id": "light.downstairs",
+          "status": "attempted_unverified",
+          "success": false
+        },
+        "risk_level": "high"
+      }
+    },
+    "home_command_denied": {
+      "http_status": 403,
+      "body": {
+        "action_hash": "74f1dcb5d8db66a3c7a4fe41036a8844ad407e6dc2a32d1516d8a49d871e9453",
+        "action_name": "home_assistant_call_service",
+        "approval_consumed": true,
+        "result": {
+          "detail": "Denied by policy.",
+          "entity_id": "light.downstairs",
+          "status": "denied",
+          "success": false
+        },
+        "risk_level": "high"
+      }
+    },
+    "home_command_failed": {
+      "http_status": 503,
+      "body": {
+        "action_hash": "74f1dcb5d8db66a3c7a4fe41036a8844ad407e6dc2a32d1516d8a49d871e9453",
+        "action_name": "home_assistant_call_service",
+        "approval_consumed": true,
+        "result": {
+          "detail": "Home Assistant is unavailable.",
+          "entity_id": "light.downstairs",
+          "status": "failed",
+          "success": false
+        },
+        "risk_level": "high"
+      }
+    },
+    "home_command_action_changed": {
+      "http_status": 403,
+      "body": {
+        "error": {
+          "code": "STRONG_AUTH_INVALID",
+          "message": "The approved action does not match this request.",
+          "request_id": "00000000-0000-4000-8000-000000000023",
+          "retryable": false
+        }
+      }
+    },
+    "home_command_legacy_shape_rejected": {
+      "http_status": 400,
+      "body": {
+        "error": {
+          "code": "BAD_REQUEST",
+          "message": "Unsupported field(s): client_context, command, device_id, target_state.",
+          "request_id": "00000000-0000-4000-8000-000000000024",
+          "retryable": false
+        }
+      }
+    },
+    "reminders": {
+      "http_status": 200,
+      "body": {
+        "next_cursor": null,
+        "reminders": [
+          {
+            "due_at": "2026-11-28T17:00:00Z",
+            "id": "rem_fixture",
+            "status": "pending",
+            "title": "Check backup"
+          }
+        ]
+      }
+    },
+    "audit_history": {
+      "http_status": 200,
+      "body": {
+        "entries": [
+          {
+            "id": "a1b2c3d4e5f60123456789abcdef0123",
+            "kind": "home_command",
+            "outcome": "attempted_unverified",
+            "risk": "low",
+            "timestamp": "2026-11-24T20:00:00+00:00"
+          }
+        ],
+        "history_version": "2026-11-24.audit.1",
+        "next_cursor": null
+      }
+    },
+    "scheduled_tasks": {
+      "http_status": 200,
+      "body": {
+        "next_cursor": null,
+        "tasks": [
+          {
+            "enabled": true,
+            "id": "dcf130bfe655cc07d797d11aa77ad88d7492da2c848b7cc8a1512c940c329743",
+            "last_interrupted_at": null,
+            "name": "Check backup",
+            "scheduled_at": "2026-11-28T17:00:00Z"
+          }
+        ]
+      }
+    },
+    "settings_summary": {
+      "http_status": 200,
+      "body": {
+        "location_assist": true,
+        "proactive_assistance": false,
+        "settings_version": "2026-11-24.settings.1"
+      }
+    },
+    "workflow_drafts": {
+      "http_status": 200,
+      "body": {
+        "next_cursor": null,
+        "workflows": [
+          {
+            "id": "wf_000000000001",
+            "status": "draft",
+            "title": "Check backup"
+          }
+        ]
+      }
+    },
+    "waiting_tasks": {
+      "http_status": 200,
+      "body": {
+        "next_cursor": null,
+        "tasks": [
+          {
+            "id": "apr_00000000000000000000000000000000",
+            "step": "Read backup status",
+            "waiting_since": "2026-07-15T12:00:00Z",
+            "workflow_name": "Check backup"
+          }
+        ]
+      }
+    },
+    "approval_reviews": {
+      "http_status": 200,
+      "body": {
+        "approvals": [
+          {
+            "id": "apr_00000000000000000000000000000000",
+            "step": "Read backup status",
+            "waiting_since": "2026-07-15T12:00:00Z",
+            "workflow_name": "Check backup"
+          }
+        ],
+        "next_cursor": null
+      }
     }
   }
 }

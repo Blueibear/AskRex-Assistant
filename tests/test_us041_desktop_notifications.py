@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from unittest.mock import MagicMock, patch
@@ -41,7 +42,10 @@ class TestNotifyPlyer:
 
     def test_plyer_not_called_when_unavailable(self) -> None:
         """When plyer is absent the function must not raise."""
-        with patch("importlib.util.find_spec", return_value=None):
+        with (
+            patch("importlib.util.find_spec", return_value=None),
+            patch("platform.system", return_value="Synthetic"),
+        ):
             # Should fall through to platform backend or log — no exception
             notify("Hi", "There")
 
@@ -78,6 +82,23 @@ class TestNotifyWindows:
         mock_run.assert_called_once()
         args = mock_run.call_args[0][0]
         assert args[0] == "powershell"
+
+    def test_notification_text_is_sent_as_json_data(self) -> None:
+        title = "Owner's update"
+        message = 'First line\n"Second line" with a backslash \\.'
+        with (
+            patch("sys.platform", "win32"),
+            patch("platform.system", return_value="Windows"),
+            patch("importlib.util.find_spec", return_value=None),
+            patch("subprocess.run") as mock_run,
+        ):
+            mock_run.return_value = MagicMock(returncode=0)
+            notify(title, message)
+
+        args, kwargs = mock_run.call_args
+        assert title not in args[0][-1]
+        assert message not in args[0][-1]
+        assert json.loads(kwargs["input"]) == {"title": title, "message": message}
 
     def test_windows_failure_returns_false(self) -> None:
         with (
@@ -130,7 +151,9 @@ class TestNotifyMacOS:
             result = _notify_macos("T", "M")
         assert result is False
 
-    def test_quotes_escaped_in_script(self) -> None:
+    def test_notification_text_is_passed_as_arguments(self) -> None:
+        title = '-Say "hello"'
+        message = "World's end"
         with (
             patch("sys.platform", "darwin"),
             patch("subprocess.run") as mock_run,
@@ -138,11 +161,12 @@ class TestNotifyMacOS:
             mock_run.return_value = MagicMock(returncode=0)
             from rex.notifications.desktop import _notify_macos
 
-            _notify_macos('Say "hello"', "World's end")
+            _notify_macos(title, message)
 
-        script_arg = mock_run.call_args[0][0][2]
-        # Double-quotes in title must be escaped
-        assert '\\"' in script_arg
+        argv = mock_run.call_args[0][0]
+        assert title not in argv[2]
+        assert message not in argv[2]
+        assert argv[3:] == ["--", message, title]
 
 
 class TestNotifyLinux:
@@ -168,10 +192,11 @@ class TestNotifyLinux:
             mock_run.return_value = MagicMock(returncode=0)
             from rex.notifications.desktop import _notify_linux
 
-            _notify_linux("T", "M", "high")
+            _notify_linux("-title", "M", "high")
 
         cmd = mock_run.call_args[0][0]
         assert "--urgency=critical" in cmd
+        assert cmd[-3:] == ["--", "-title", "M"]
 
     def test_urgency_mapped_to_low_for_low(self) -> None:
         with (
@@ -218,9 +243,10 @@ class TestLogFallback:
             patch("rex.notifications.desktop._notify_linux", return_value=False),
             caplog.at_level(logging.WARNING, logger="rex.notifications.desktop"),
         ):
-            notify("Unreachable", "This is logged only")
+            notify("Synthetic private title", "Synthetic private body")
 
         assert any("Desktop notification system unavailable" in r.message for r in caplog.records)
+        assert "Synthetic private" not in caplog.text
 
     def test_no_exception_when_all_backends_fail(self) -> None:
         with (

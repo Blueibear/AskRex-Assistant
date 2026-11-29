@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import io
 import json
@@ -25,6 +26,8 @@ from rex.runtime.cancellation import (
     await_with_cancellation,
     current_turn_cancellation,
 )
+from rex.runtime.foreground import foreground_to_thread, start_foreground_thread
+from rex.speech.policy import SpeechPolicyError
 from rex.tts_utils import chunk_text_for_xtts
 from rex.voice._types import (
     AudioArray,
@@ -34,6 +37,7 @@ from rex.voice.audio_utils import (
 )
 from rex.voice.optional_imports import (
     _require_numpy,
+    _require_sounddevice,
 )
 from rex.voice.transcripts import (
     _WARMUP_PHRASE,
@@ -80,8 +84,33 @@ class TextToSpeech:
         self._provider = getattr(_vl().settings, "tts_provider", "xtts").lower()
         if self._provider == "edge-tts":
             self._provider = "edge"
+        elif self._provider == "pyttsx3":
+            self._provider = "windows"
+
+        # S35: the pre-existing ``tts_provider`` flat field continues to
+        # select xtts/edge/pyttsx3 unchanged when the SpeechRouter is
+        # disabled (``speech.enabled=false``, the default) -- the explicit
+        # rollback path. When enabled, every synthesis request resolves its
+        # provider through the same policy-enforcing SpeechRouter the
+        # authenticated mobile gateway uses, so ``allow_cloud``,
+        # ``policy_mode`` (including Local Only), and ``voicestudio_enabled``
+        # can never be bypassed by a stale/explicit provider string.
+        self._speech_router: Any = None
+        speech_cfg = getattr(_vl().settings, "speech", None)
+        if getattr(speech_cfg, "enabled", None) is True:
+            from rex.speech.registry import build_default_router  # noqa: PLC0415
+
+            self._speech_router = build_default_router(_vl().settings)
 
         self._edge_voice = getattr(_vl().settings, "tts_voice", None) or "en-US-AndrewNeural"
+        raw_output_device = getattr(_vl().settings, "audio_output_device", None)
+        self._local_output_device = (
+            raw_output_device
+            if isinstance(raw_output_device, int)
+            and not isinstance(raw_output_device, bool)
+            and raw_output_device >= 0
+            else None
+        )
 
         # Smart speaker output device name (US-SP-002); None → local audio
         self._tts_output_device: str | None = getattr(_vl().settings, "tts_output_device", None)
@@ -90,6 +119,8 @@ class TextToSpeech:
         self._warm_manager: Any = None
         self._warm_component_name: str | None = None
         self._xtts_init_error: str | None = None
+        self._xtts_init_user_message: str | None = None
+        self._voicestudio_provider: Any = None
         self._speaking = threading.Event()
         if self._provider == "xtts":
             self._initialize_xtts()
@@ -124,6 +155,38 @@ class TextToSpeech:
         """Return True while TTS audio playback is in progress."""
         return self._speaking.is_set()
 
+    def _resolve_active_provider_chain(self) -> list[tuple[str, Any]]:
+        """Return every ``(engine_key, routed_provider)`` policy permits, in order.
+
+        When the SpeechRouter is disabled this is exactly the single
+        pre-existing ``self._provider`` entry -- zero behaviour change. When
+        enabled, a provider that passes health resolution but then fails or
+        times out once actually invoked must recover to the next permitted
+        provider (including native) instead of the caller silently printing
+        a stdout fallback after a single attempt.
+        """
+        # ``TextToSpeech`` has long supported narrow isolated construction in
+        # callers that only exercise a single provider boundary.  Treat a
+        # missing router exactly like the constructor's disabled-router
+        # state, rather than turning that compatibility path into an
+        # AttributeError before synthesis starts.
+        if getattr(self, "_speech_router", None) is None:
+            return [(self._provider, None)]
+        from rex.speech.providers.native import NATIVE_PROVIDER_ID  # noqa: PLC0415
+
+        try:
+            chain = self._speech_router.resolve_tts_fallback_chain()
+        except SpeechPolicyError as exc:
+            raise TextToSpeechError(str(exc)) from exc
+
+        resolved: list[tuple[str, Any]] = []
+        for provider in chain:
+            if provider.provider_id == NATIVE_PROVIDER_ID:
+                resolved.append((self._provider, None))
+            else:
+                resolved.append((provider.provider_id, provider))
+        return resolved
+
     def _initialize_xtts(self) -> bool:
         """Initialize XTTS model, storing diagnostics on failure."""
         if self._tts is not None:
@@ -131,8 +194,14 @@ class TextToSpeech:
 
         tts_class = _vl()._lazy_import_tts()
         if tts_class is None:
-            self._xtts_init_error = "Coqui XTTS is not installed"
-            _vl().logger.warning("XTTS init skipped: %s", self._xtts_init_error)
+            self._xtts_init_error = "XTTSUnavailable"
+            self._xtts_init_user_message = (
+                "Coqui XTTS is not installed; install TTS support or select another voice provider."
+            )
+            _vl().logger.warning(
+                "XTTS init skipped",
+                extra=_voice_log_extra(event="xtts_init_skipped", error_code="XTTSUnavailable"),
+            )
             return False
 
         try:
@@ -171,10 +240,17 @@ class TextToSpeech:
             self._warm_manager = manager
             self._warm_component_name = component_name
             self._xtts_init_error = None
+            self._xtts_init_user_message = None
             return True
         except Exception as exc:
-            self._xtts_init_error = str(exc)
-            _vl().logger.warning("XTTS init failed: %s", exc)
+            self._xtts_init_error = type(exc).__name__
+            self._xtts_init_user_message = (
+                "XTTS initialization failed; choose another voice provider or check Voice settings."
+            )
+            _vl().logger.warning(
+                "XTTS init failed",
+                extra=_voice_log_extra(event="xtts_init_failed", error_code=type(exc).__name__),
+            )
             return False
 
     @staticmethod
@@ -188,6 +264,27 @@ class TextToSpeech:
             except (TypeError, ValueError):
                 return default
         return default
+
+    def _play_selected_output(self, pcm_data: Any, sample_rate: int) -> None:
+        device = getattr(self, "_local_output_device", None)
+        if device is None:
+            raise AudioDeviceError("No explicit local speaker is selected")
+        sounddevice = _require_sounddevice()
+        try:
+            sounddevice.play(pcm_data, int(sample_rate), device=device)
+            sounddevice.wait()
+        except Exception as exc:
+            raise AudioDeviceError(f"Selected speaker playback failed: {exc}") from exc
+
+    def _play_wave_on_selected_output(self, wav_path: str) -> None:
+        sf = _vl()._lazy_import_soundfile()
+        if sf is None:
+            raise AudioDeviceError("soundfile is required for selected speaker playback")
+        try:
+            pcm_data, sample_rate = sf.read(wav_path, dtype="float32", always_2d=True)
+        except Exception as exc:
+            raise AudioDeviceError(f"Selected speaker audio decode failed: {exc}") from exc
+        self._play_selected_output(pcm_data, int(sample_rate))
 
     async def speak(
         self,
@@ -210,12 +307,21 @@ class TextToSpeech:
             trailing_answer = self._strip_tool_request_prefix(text)
             if trailing_answer:
                 _vl().logger.warning(
-                    "[TTS] Stripped raw TOOL_REQUEST prefix before speech: %r",
-                    text[:200],
+                    "[TTS] Stripped raw TOOL_REQUEST prefix before speech",
+                    extra=_voice_log_extra(
+                        event="tts_tool_request_prefix_stripped",
+                        request_chars=len(text),
+                    ),
                 )
                 text = trailing_answer
             else:
-                _vl().logger.error("[TTS] Suppressing raw TOOL_REQUEST from speech: %r", text[:200])
+                _vl().logger.error(
+                    "[TTS] Suppressing raw TOOL_REQUEST from speech",
+                    extra=_voice_log_extra(
+                        event="tts_tool_request_suppressed",
+                        request_chars=len(text),
+                    ),
+                )
                 return {
                     "configured_provider": self._provider,
                     "path_used": "suppressed_tool_request",
@@ -225,18 +331,21 @@ class TextToSpeech:
                     "speech_start_delay_s": None,
                 }
 
+        provider_chain = self._resolve_active_provider_chain()
+        active_provider = provider_chain[0][0]
         max_spoken_chars = self._settings_int("tts_max_spoken_chars", 120)
         fast_short_candidate = (
             prefer_fast
-            and self._provider == "edge"
+            and active_provider == "edge"
             and os.name == "nt"
+            and getattr(self, "_local_output_device", None) is None
             and len(text) <= self._settings_int("tts_fast_short_reply_max_chars", 140)
         )
         _vl().logger.info(
             "[TTS] Spoken text prepared",
             extra=_voice_log_extra(
                 event="tts_spoken_text_prepared",
-                provider=self._provider,
+                provider=active_provider,
                 original_text_chars=len(original_text.strip()),
                 spoken_text_chars=len(text),
                 compact_speech_used=len(text) < len(original_text.strip()),
@@ -286,52 +395,94 @@ class TextToSpeech:
                     return run_metrics
                 except Exception as exc:
                     _vl().logger.warning(
-                        "[TTS] Fast local short-reply path failed; falling back to %s: %s",
+                        "[TTS] Fast local short-reply path failed; falling back to %s",
                         self._provider,
-                        exc,
                         extra=_voice_log_extra(
                             event="tts_fast_short_path_failed",
                             configured_provider=self._provider,
-                            error=str(exc),
+                            error_code=type(exc).__name__,
                         ),
                     )
                     run_metrics["fallback_used"] = True
-                    run_metrics["fast_short_failure"] = str(exc)
+                    run_metrics["fast_short_failure"] = type(exc).__name__
 
-            if self._provider == "xtts":
-                run_metrics.update(
-                    await await_with_cancellation(
-                        self._speak_xtts(text, speaker_wav, request_started_at=started_at)
+            for candidate_index, (candidate_provider, candidate_routed) in enumerate(
+                provider_chain
+            ):
+                is_last_candidate = candidate_index == len(provider_chain) - 1
+                try:
+                    if candidate_provider == "xtts":
+                        run_metrics.update(
+                            await await_with_cancellation(
+                                self._speak_xtts(text, speaker_wav, request_started_at=started_at)
+                            )
+                        )
+                    elif candidate_provider == "edge":
+                        run_metrics.update(
+                            await await_with_cancellation(
+                                self._speak_edge(text, request_started_at=started_at)
+                            )
+                        )
+                    elif candidate_provider == "voicestudio":
+                        run_metrics.update(
+                            await await_with_cancellation(
+                                self._speak_voicestudio(
+                                    text,
+                                    request_started_at=started_at,
+                                    provider=candidate_routed,
+                                )
+                            )
+                        )
+                    elif candidate_provider == "windows":
+                        run_metrics.update(
+                            await await_with_cancellation(
+                                self._speak_windows(text, request_started_at=started_at)
+                            )
+                        )
+                    else:
+                        run_metrics["path_used"] = "stdout"
+                        run_metrics["speech_start_delay_s"] = 0.0
+                        print(f"Rex: {text}")
+                    break
+                except (TurnCancelledError, AudioDeviceError):
+                    raise
+                except Exception as exc:
+                    if is_last_candidate:
+                        raise
+                    _vl().logger.warning(
+                        "[TTS] Provider failed; trying next permitted provider",
+                        extra=_voice_log_extra(
+                            event="tts_provider_fallback",
+                            failed_provider=candidate_provider,
+                            next_provider=provider_chain[candidate_index + 1][0],
+                            error_code=type(exc).__name__,
+                        ),
                     )
-                )
-            elif self._provider == "edge":
-                run_metrics.update(
-                    await await_with_cancellation(
-                        self._speak_edge(text, request_started_at=started_at)
-                    )
-                )
-            elif self._provider == "windows":
-                run_metrics.update(
-                    await await_with_cancellation(
-                        self._speak_windows(text, request_started_at=started_at)
-                    )
-                )
-            else:
-                run_metrics["path_used"] = "stdout"
-                run_metrics["speech_start_delay_s"] = 0.0
-                print(f"Rex: {text}")
         except TurnCancelledError:
             raise
         except AudioDeviceError:
             raise
         except Exception as exc:
-            if self._provider == "xtts" and self._xtts_init_error:
-                reason = f"XTTS not initialized ({self._xtts_init_error})"
-                _vl().logger.error("[TTS] Failed: %s", reason)
-            else:
-                _vl().logger.error("[TTS] Failed: %s", exc)
+            error_code = self._xtts_init_error if self._provider == "xtts" else None
+            if not error_code:
+                error_code = type(exc).__name__
+            _vl().logger.error(
+                "[TTS] Failed",
+                extra=_voice_log_extra(event="tts_failed", error_code=error_code),
+            )
+            # The legacy direct-engine path intentionally remains usable
+            # without an audio device: it reports the reply to stdout.  Once
+            # SpeechRouter is enabled, however, stdout is not a speech
+            # provider and must not turn an exhausted policy-bounded route
+            # (including Local Only) into a false success.
+            if getattr(self, "_speech_router", None) is not None:
+                raise TextToSpeechError("No permitted text-to-speech provider succeeded.") from exc
             run_metrics["fallback_used"] = True
             run_metrics["path_used"] = "stdout_fallback"
+            if self._provider == "xtts":
+                user_message = getattr(self, "_xtts_init_user_message", None)
+                if user_message:
+                    run_metrics["user_message"] = user_message
             print(f"Rex: {text}")
         finally:
             self._speaking.clear()
@@ -489,7 +640,12 @@ class TextToSpeech:
                 wav_path, provider=target.provider, ip=target.ip
             )
         except Exception as exc:
-            _vl().logger.warning("[TTS] Smart speaker routing failed: %s", exc)
+            _vl().logger.warning(
+                "[TTS] Smart speaker routing failed",
+                extra=_voice_log_extra(
+                    event="tts_smart_speaker_route_failed", error_code=type(exc).__name__
+                ),
+            )
             return False
 
     async def _speak_xtts(
@@ -503,11 +659,11 @@ class TextToSpeech:
         if request_started_at is None:
             request_started_at = time.perf_counter()
         if self._tts is None and not self._initialize_xtts():
-            reason = (
-                f"XTTS not initialized "
-                f"({self._xtts_init_error or 'unknown initialization error'})"
+            error_code = self._xtts_init_error or "XTTSInitializationError"
+            _vl().logger.error(
+                "[TTS] XTTS unavailable",
+                extra=_voice_log_extra(event="xtts_unavailable", error_code=error_code),
             )
-            _vl().logger.error("[TTS] Failed: %s", reason)
             _vl().logger.warning("XTTS initialization failed; falling back to edge-tts")
             try:
                 metrics = await self._speak_edge(text, request_started_at=request_started_at)
@@ -518,6 +674,9 @@ class TextToSpeech:
                 metrics = fallback_result if isinstance(fallback_result, dict) else {}
             metrics["fallback_used"] = True
             metrics["path_requested"] = "xtts"
+            user_message = getattr(self, "_xtts_init_user_message", None)
+            if user_message:
+                metrics["user_message"] = user_message
             return metrics
         sf = _vl()._lazy_import_soundfile()
         if sf is None:
@@ -552,7 +711,12 @@ class TextToSpeech:
             except FileNotFoundError:
                 return
             except OSError as exc:
-                _vl().logger.warning("Failed to remove temp file %s: %s", chunk_path, exc)
+                _vl().logger.warning(
+                    "Failed to remove TTS temp file",
+                    extra=_voice_log_extra(
+                        event="tts_temp_cleanup_failed", error_code=type(exc).__name__
+                    ),
+                )
 
         try:
 
@@ -574,12 +738,12 @@ class TextToSpeech:
                     with manager.acquire(component_name) as tts_engine:
                         _synthesize(tts_engine)
 
-                worker_task = asyncio.create_task(asyncio.to_thread(_synthesize_managed))
+                worker_task = start_foreground_thread(_synthesize_managed)
                 try:
                     await asyncio.shield(worker_task)
                 except asyncio.CancelledError:
 
-                    def _cleanup_after_cancel(completed: asyncio.Task[None]) -> None:
+                    def _cleanup_after_cancel(completed: asyncio.Future[None]) -> None:
                         try:
                             completed.result()
                         except BaseException as exc:
@@ -595,25 +759,28 @@ class TextToSpeech:
                 tts_engine = self._tts
                 if tts_engine is None:
                     raise TextToSpeechError("XTTS not initialized")
-                await asyncio.to_thread(_synthesize, tts_engine)
+                await foreground_to_thread(_synthesize, tts_engine)
 
             if Path(chunk_path).exists():
-                routed = await asyncio.to_thread(self._try_smart_speaker, chunk_path)
+                routed = await foreground_to_thread(self._try_smart_speaker, chunk_path)
                 if not routed:
-                    if _vl().sa is None:
-                        raise AudioDeviceError(
-                            "Local speaker playback is unavailable because simpleaudio is not installed."
-                        )
+                    if getattr(self, "_local_output_device", None) is not None:
+                        await foreground_to_thread(self._play_wave_on_selected_output, chunk_path)
+                    else:
+                        if _vl().sa is None:
+                            raise AudioDeviceError(
+                                "Local speaker playback is unavailable because simpleaudio is not installed."
+                            )
 
-                    def _play(_path=chunk_path) -> None:
-                        wave_obj = _vl().sa.WaveObject.from_wave_file(_path)
-                        play_obj = wave_obj.play()
-                        play_obj.wait_done()
+                        def _play(_path=chunk_path) -> None:
+                            wave_obj = _vl().sa.WaveObject.from_wave_file(_path)
+                            play_obj = wave_obj.play()
+                            play_obj.wait_done()
 
-                    try:
-                        await asyncio.to_thread(_play)
-                    except Exception as exc:
-                        raise AudioDeviceError(f"Speaker playback failed: {exc}") from exc
+                        try:
+                            await foreground_to_thread(_play)
+                        except Exception as exc:
+                            raise AudioDeviceError(f"Speaker playback failed: {exc}") from exc
         finally:
             _remove_chunk_file()
 
@@ -627,7 +794,10 @@ class TextToSpeech:
             await self.speak(_WARMUP_PHRASE, speaker_wav=speaker_wav)
             _vl().logger.info("[TTS] Pre-warm complete.")
         except Exception as exc:
-            _vl().logger.warning("[TTS] Pre-warm failed (non-fatal): %s", exc)
+            _vl().logger.warning(
+                "[TTS] Pre-warm failed (non-fatal)",
+                extra=_voice_log_extra(event="tts_prewarm_failed", error_code=type(exc).__name__),
+            )
 
     async def speak_streaming(
         self,
@@ -653,50 +823,31 @@ class TextToSpeech:
                 except AudioDeviceError:
                     raise
                 except Exception as exc:
-                    _vl().logger.error("[TTS streaming] chunk failed: %s", exc)
+                    _vl().logger.error(
+                        "[TTS streaming] chunk failed",
+                        extra=_voice_log_extra(
+                            event="tts_stream_chunk_failed", error_code=type(exc).__name__
+                        ),
+                    )
         except TurnCancelledError:
             raise
         except AudioDeviceError:
             raise
         except Exception as exc:
-            _vl().logger.error("[TTS streaming] failed: %s", exc)
+            _vl().logger.error(
+                "[TTS streaming] failed",
+                extra=_voice_log_extra(event="tts_stream_failed", error_code=type(exc).__name__),
+            )
 
-    async def _speak_edge(self, text: str, *, request_started_at: float) -> dict[str, object]:
-        """Synthesize speech using Edge TTS."""
-        try:
-            import edge_tts
-        except ImportError:
-            raise TextToSpeechError("edge-tts is not installed")
-
-        numpy = _require_numpy()
-        sf = _vl()._lazy_import_soundfile()
-        if sf is None:
-            raise TextToSpeechError("soundfile is required for Edge TTS playback")
-
-        voice = self._current_edge_voice()
-        rate = self._edge_rate()
-        edge_started_at = time.perf_counter()
-        _vl().logger.info(
-            "[TTS:edge] Synthesis request started",
-            extra=_voice_log_extra(
-                event="tts_edge_synthesis_start",
-                voice=voice,
-                rate=rate,
-                simpleaudio_available=_vl().sa is not None,
-                text_chars=len(text),
-            ),
-        )
-        _vl().logger.debug(
-            "EDGE DEBUG: entered _speak_edge voice=%s sa=%s text=%r",
-            voice,
-            _vl().sa is not None,
-            text[:120],
-        )
-
+    async def _collect_edge_audio(
+        self,
+        communicate: Any,
+        *,
+        request_started_at: float,
+        edge_started_at: float,
+    ) -> tuple[bytearray, bool, float | None]:
         audio_bytes = bytearray()
-        used_streaming = True
         first_audio_chunk_s: float | None = None
-        communicate = edge_tts.Communicate(text, voice, rate=rate)
         try:
             stream = communicate.stream()
             if inspect.isawaitable(stream):
@@ -718,59 +869,54 @@ class TextToSpeech:
                         ),
                     )
                 audio_bytes.extend(data)
+            return audio_bytes, True, first_audio_chunk_s
         except Exception as exc:
-            used_streaming = False
             _vl().logger.warning(
-                "[TTS:edge] Streaming synthesis failed; falling back to file save: %s",
-                exc,
-                extra=_voice_log_extra(event="tts_edge_stream_failed", error=str(exc)),
+                "[TTS:edge] Streaming synthesis failed; falling back to file save",
+                extra=_voice_log_extra(
+                    event="tts_edge_stream_failed", error_code=type(exc).__name__
+                ),
             )
+            await self._save_edge_audio(communicate, audio_bytes)
+            return audio_bytes, False, first_audio_chunk_s
+
+    async def _save_edge_audio(self, communicate: Any, audio_bytes: bytearray) -> None:
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+            output_path = tmp.name
+        try:
+            await communicate.save(output_path)
+            audio_bytes.extend(Path(output_path).read_bytes())
+        finally:
+            self._remove_edge_temp_file(output_path)
+
+    @staticmethod
+    def _remove_edge_temp_file(path: str) -> None:
+        try:
+            os.unlink(path)
+        except (OSError, PermissionError) as exc:
+            _vl().logger.warning(
+                "Failed to remove Edge TTS temp file",
+                extra=_voice_log_extra(
+                    event="tts_temp_cleanup_failed", error_code=type(exc).__name__
+                ),
+            )
+
+    def _read_edge_audio(self, sf: Any, audio: bytes) -> tuple[Any, Any]:
+        try:
+            return cast(tuple[Any, Any], sf.read(io.BytesIO(audio), dtype="int16", always_2d=True))
+        except Exception:
             with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
-                output_path = tmp.name
+                tmp.write(audio)
+                fallback_path = tmp.name
             try:
-                await communicate.save(output_path)
-                audio_bytes.extend(Path(output_path).read_bytes())
+                return cast(tuple[Any, Any], sf.read(fallback_path, dtype="int16", always_2d=True))
             finally:
-                try:
-                    os.unlink(output_path)
-                except (OSError, PermissionError) as unlink_exc:
-                    _vl().logger.warning(
-                        "Failed to remove temp file %s: %s", output_path, unlink_exc
-                    )
+                self._remove_edge_temp_file(fallback_path)
 
-        if not audio_bytes:
-            raise TextToSpeechError("Edge TTS returned no audio data")
-
-        _vl().logger.info(
-            "[TTS:edge] Synthesis audio ready",
-            extra=_voice_log_extra(
-                event="tts_edge_synthesis_ready",
-                duration_s=round(time.perf_counter() - edge_started_at, 3),
-                audio_bytes=len(audio_bytes),
-                streaming=used_streaming,
-            ),
-        )
-        synthesis_ready_s = round(time.perf_counter() - request_started_at, 3)
-
-        def _decode_from_bytes(_audio=bytes(audio_bytes)):
-            try:
-                return sf.read(io.BytesIO(_audio), dtype="int16", always_2d=True)
-            except Exception:
-                with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
-                    tmp.write(_audio)
-                    fallback_path = tmp.name
-                try:
-                    return sf.read(fallback_path, dtype="int16", always_2d=True)
-                finally:
-                    try:
-                        os.unlink(fallback_path)
-                    except (OSError, PermissionError) as exc:
-                        _vl().logger.warning(
-                            "Failed to remove temp file %s: %s", fallback_path, exc
-                        )
-
+    async def _decode_edge_audio(self, audio: bytes, sf: Any) -> tuple[Any, int, int, float]:
+        numpy = _require_numpy()
         decode_started_at = time.perf_counter()
-        pcm_data, sample_rate = await asyncio.to_thread(_decode_from_bytes)
+        pcm_data, sample_rate = await foreground_to_thread(self._read_edge_audio, sf, audio)
         pcm_data = numpy.ascontiguousarray(pcm_data)
         pcm_data = self._trim_pcm_silence(pcm_data, int(sample_rate))
         channel_count = int(pcm_data.shape[1]) if pcm_data.ndim > 1 else 1
@@ -788,21 +934,41 @@ class TextToSpeech:
                 audio_duration_s=audio_duration_s,
             ),
         )
+        return pcm_data, int(sample_rate), channel_count, audio_duration_s
 
+    def _edge_playback_callable(self, pcm_data: Any, sample_rate: int, channel_count: int) -> Any:
+        if getattr(self, "_local_output_device", None) is not None:
+
+            def _play_selected() -> None:
+                self._play_selected_output(pcm_data, sample_rate)
+
+            return _play_selected
         if _vl().sa is None:
             raise AudioDeviceError(
                 "Local speaker playback is unavailable because simpleaudio is not installed."
             )
 
-        def _play(_pcm=pcm_data, _sample_rate=sample_rate, _channels=channel_count) -> None:
+        def _play_default() -> None:
             play_obj = _vl().sa.play_buffer(
-                _pcm.tobytes(),
-                num_channels=_channels,
+                pcm_data.tobytes(),
+                num_channels=channel_count,
                 bytes_per_sample=2,
-                sample_rate=_sample_rate,
+                sample_rate=sample_rate,
             )
             play_obj.wait_done()
 
+        return _play_default
+
+    async def _play_edge_audio(
+        self,
+        pcm_data: Any,
+        sample_rate: int,
+        channel_count: int,
+        audio_duration_s: float,
+        *,
+        request_started_at: float,
+    ) -> tuple[float, float]:
+        play = self._edge_playback_callable(pcm_data, sample_rate, channel_count)
         playback_started_at = time.perf_counter()
         _vl().logger.info(
             "[TTS:edge] Local playback started",
@@ -822,7 +988,7 @@ class TextToSpeech:
             int(pcm_data.shape[0]),
         )
         try:
-            await asyncio.to_thread(_play)
+            await foreground_to_thread(play)
         except Exception as exc:
             raise AudioDeviceError(f"Speaker playback failed: {exc}") from exc
         playback_duration_s = round(time.perf_counter() - playback_started_at, 3)
@@ -834,10 +1000,143 @@ class TextToSpeech:
                 audio_duration_s=audio_duration_s,
             ),
         )
+        return playback_started_at, playback_duration_s
+
+    async def _speak_edge(self, text: str, *, request_started_at: float) -> dict[str, object]:
+        """Synthesize speech using Edge TTS."""
+        try:
+            import edge_tts
+        except ImportError:
+            raise TextToSpeechError("edge-tts is not installed")
+
+        sf = _vl()._lazy_import_soundfile()
+        if sf is None:
+            raise TextToSpeechError("soundfile is required for Edge TTS playback")
+        voice = self._current_edge_voice()
+        rate = self._edge_rate()
+        edge_started_at = time.perf_counter()
+        _vl().logger.info(
+            "[TTS:edge] Synthesis request started",
+            extra=_voice_log_extra(
+                event="tts_edge_synthesis_start",
+                voice=voice,
+                rate=rate,
+                simpleaudio_available=_vl().sa is not None,
+                text_chars=len(text),
+            ),
+        )
+        _vl().logger.debug(
+            "EDGE DEBUG: entered _speak_edge voice=%s sa=%s text_chars=%d",
+            voice,
+            _vl().sa is not None,
+            len(text),
+        )
+        communicate = edge_tts.Communicate(text, voice, rate=rate)
+        audio_bytes, used_streaming, first_audio_chunk_s = await self._collect_edge_audio(
+            communicate,
+            request_started_at=request_started_at,
+            edge_started_at=edge_started_at,
+        )
+        if not audio_bytes:
+            raise TextToSpeechError("Edge TTS returned no audio data")
+        _vl().logger.info(
+            "[TTS:edge] Synthesis audio ready",
+            extra=_voice_log_extra(
+                event="tts_edge_synthesis_ready",
+                duration_s=round(time.perf_counter() - edge_started_at, 3),
+                audio_bytes=len(audio_bytes),
+                streaming=used_streaming,
+            ),
+        )
+        synthesis_ready_s = round(time.perf_counter() - request_started_at, 3)
+        pcm_data, sample_rate, channel_count, audio_duration_s = await self._decode_edge_audio(
+            bytes(audio_bytes), sf
+        )
+        playback_started_at, playback_duration_s = await self._play_edge_audio(
+            pcm_data,
+            sample_rate,
+            channel_count,
+            audio_duration_s,
+            request_started_at=request_started_at,
+        )
         return {
             "path_used": "edge",
             "voice": voice,
             "first_audio_chunk_s": first_audio_chunk_s,
+            "synthesis_ready_s": synthesis_ready_s,
+            "speech_start_delay_s": round(playback_started_at - request_started_at, 3),
+            "playback_duration_s": playback_duration_s,
+            "audio_duration_s": audio_duration_s,
+        }
+
+    def _get_voicestudio_provider(self) -> Any:
+        """Lazily build the VoiceStudio TTS provider from current speech config."""
+        if getattr(self, "_voicestudio_provider", None) is not None:
+            return self._voicestudio_provider
+        from rex.speech.providers.voicestudio import VoiceStudioTTSProvider  # noqa: PLC0415
+        from rex.speech.registry import build_voicestudio_config  # noqa: PLC0415
+
+        self._voicestudio_provider = VoiceStudioTTSProvider(
+            build_voicestudio_config(_vl().settings)
+        )
+        return self._voicestudio_provider
+
+    async def _speak_voicestudio(
+        self, text: str, *, request_started_at: float, provider: Any | None = None
+    ) -> dict[str, object]:
+        """Synthesize speech using VoiceStudio, reusing the existing decode/playback path.
+
+        ``provider`` is the already policy-resolved :class:`VoiceStudioTTSProvider`
+        from :meth:`_resolve_active_provider_chain` (SpeechRouter); it is
+        only rebuilt directly here as a fallback for direct/unit-test callers.
+        """
+        sf = _vl()._lazy_import_soundfile()
+        if sf is None:
+            raise TextToSpeechError("soundfile is required for VoiceStudio playback")
+
+        provider = provider or self._get_voicestudio_provider()
+        available, reason = provider.availability()
+        if not available:
+            raise TextToSpeechError(f"VoiceStudio is unavailable: {reason}")
+
+        voicestudio_started_at = time.perf_counter()
+        # VoiceStudio owns its own voice-ID namespace; ``self._default_speaker``
+        # is an XTTS speaker-WAV path and must never leak into VoiceStudio
+        # voice selection. The provider resolves its own configured/alias
+        # default when no explicit voice is requested here.
+        voice_id = provider.resolve_voice(None)
+
+        def _synthesize() -> bytes:
+            audio = provider.synthesize(text, voice_id)
+            if not isinstance(audio, bytes):
+                raise TextToSpeechError("VoiceStudio returned invalid audio data")
+            return audio
+
+        audio_bytes = await foreground_to_thread(_synthesize)
+        if not audio_bytes:
+            raise TextToSpeechError("VoiceStudio returned no audio data")
+        _vl().logger.info(
+            "[TTS:voicestudio] Synthesis audio ready",
+            extra=_voice_log_extra(
+                event="tts_voicestudio_synthesis_ready",
+                duration_s=round(time.perf_counter() - voicestudio_started_at, 3),
+                audio_bytes=len(audio_bytes),
+            ),
+        )
+        synthesis_ready_s = round(time.perf_counter() - request_started_at, 3)
+        pcm_data, sample_rate, channel_count, audio_duration_s = await self._decode_edge_audio(
+            bytes(audio_bytes), sf
+        )
+        playback_started_at, playback_duration_s = await self._play_edge_audio(
+            pcm_data,
+            sample_rate,
+            channel_count,
+            audio_duration_s,
+            request_started_at=request_started_at,
+        )
+        return {
+            "path_used": "voicestudio",
+            "voice": voice_id,
             "synthesis_ready_s": synthesis_ready_s,
             "speech_start_delay_s": round(playback_started_at - request_started_at, 3),
             "playback_duration_s": playback_duration_s,
@@ -903,7 +1202,7 @@ class TextToSpeech:
                     pythoncom.CoUninitialize()
 
         try:
-            await asyncio.to_thread(_speak)
+            await foreground_to_thread(_speak)
         except TextToSpeechError:
             raise
         except Exception as exc:
@@ -939,12 +1238,45 @@ class TextToSpeech:
         try:
             import pyttsx3
         except ImportError:
+            if getattr(self, "_local_output_device", None) is not None:
+                raise AudioDeviceError(
+                    "pyttsx3 is required to route Windows speech to the selected speaker"
+                ) from None
             return await self._speak_windows_direct(
                 text,
                 request_started_at=request_started_at,
             )
 
         speech_start_delay_s: float | None = None
+        started_at = time.perf_counter()
+
+        if getattr(self, "_local_output_device", None) is not None:
+            temporary_path: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                    temporary_path = tmp.name
+
+                def _synthesize_selected() -> None:
+                    engine = pyttsx3.init()
+                    engine.save_to_file(text, temporary_path)
+                    engine.runAndWait()
+
+                await foreground_to_thread(_synthesize_selected)
+                speech_start_delay_s = round(time.perf_counter() - request_started_at, 3)
+                await foreground_to_thread(self._play_wave_on_selected_output, temporary_path)
+            except AudioDeviceError:
+                raise
+            except Exception as exc:
+                raise AudioDeviceError(f"Windows speaker output failed: {exc}") from exc
+            finally:
+                if temporary_path is not None:
+                    with contextlib.suppress(OSError):
+                        os.unlink(temporary_path)
+            return {
+                "path_used": "pyttsx3_selected_output",
+                "speech_start_delay_s": speech_start_delay_s,
+                "playback_duration_s": round(time.perf_counter() - started_at, 3),
+            }
 
         def _speak() -> None:
             nonlocal speech_start_delay_s
@@ -953,9 +1285,8 @@ class TextToSpeech:
             engine.say(text)
             engine.runAndWait()
 
-        started_at = time.perf_counter()
         try:
-            await asyncio.to_thread(_speak)
+            await foreground_to_thread(_speak)
         except Exception as exc:
             raise AudioDeviceError(f"Windows speaker output failed: {exc}") from exc
         return {

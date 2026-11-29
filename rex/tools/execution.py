@@ -11,15 +11,18 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextvars import copy_context
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 
 from rex.actions.lifecycle import lifecycle_from_legacy_status, render_action_outcome
+from rex.agents.invocation import current_agent_invocation
 from rex.audit import LogEntry, get_audit_logger
 from rex.identity import validate_user_id
 from rex.runtime.cancellation import TurnCancelledError, current_turn_cancellation
 from rex.tools.protocol import ToolResult
+from rex.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +54,16 @@ def _is_auth_error(exc: BaseException) -> bool:
     if isinstance(status, int) and status in (401, 403):
         return True
     return bool(getattr(exc, "auth_error", False))
+
+
+def _is_speculative(context: dict[str, Any]) -> bool:
+    """Return whether this execution is a discardable speculative read.
+
+    Speculative callers must explicitly stamp the context.  That marker also
+    makes the lifecycle's diagnostic boundary metadata-only: an exception can
+    contain the private input or provider response that caused it.
+    """
+    return bool(context.get("speculative"))
 
 
 class ToolOperation(StrEnum):
@@ -114,6 +127,10 @@ def _fingerprint(args: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+class _AgentToolDenied(PermissionError):
+    pass
+
+
 class ToolExecutionLifecycle:
     """Run the ordered availability-to-audit contract for one registered tool."""
 
@@ -126,8 +143,20 @@ class ToolExecutionLifecycle:
         timeout_seconds: float = 10.0,
         available: bool = True,
         runtime_config: Any = None,
+        agent_registry: ToolRegistry | None = None,
     ) -> ToolResult:
+        agent = current_agent_invocation()
         ambient = dict(context or {})
+        if agent is not None:
+            # Execution metadata must come from the trusted run and lifecycle.
+            spoofed_metadata = set(ambient) - {"user_id"} or any(
+                key.startswith("_") or key in {"user_id", "context", "confirmed"} for key in args
+            )
+            if spoofed_metadata or ambient.get("user_id") != agent.turn.user_id:
+                return ToolResult(
+                    success=False, status="denied", error="Invalid agent tool context"
+                )
+            ambient = {"user_id": agent.turn.user_id}
         request_id = str(
             ambient.get("request_id") or args.get("_request_id") or f"tool_{uuid.uuid4().hex}"
         )
@@ -139,6 +168,16 @@ class ToolExecutionLifecycle:
         cancellation = current_turn_cancellation()
         if cancellation is not None:
             cancellation.raise_if_cancelled()
+
+        if tool.name.startswith("mcp:"):
+            return self._finish(
+                request,
+                ToolOutcome.UNAVAILABLE,
+                risk,
+                stages,
+                started,
+                error="MCP tool execution requires an isolated, policy-bound adapter.",
+            )
 
         if not available:
             required_config = tuple(getattr(tool, "requires_config", ()) or ())
@@ -184,7 +223,7 @@ class ToolExecutionLifecycle:
 
         user_id = ""
         stages.append("identity_validation")
-        if tool.requires_identity or operation == ToolOperation.MUTATION:
+        if agent is not None or tool.requires_identity or operation == ToolOperation.MUTATION:
             candidate = ambient.get("user_id") or ambient.get("user") or args.get("_user_id")
             try:
                 user_id = validate_user_id(str(candidate or ""))
@@ -233,9 +272,12 @@ class ToolExecutionLifecycle:
 
                         raw_permissions = get_permissions(user_id)
                     except Exception:
-                        logger.exception(
-                            "tool_execution: failed to resolve permissions for user %r", user_id
-                        )
+                        if agent is None:
+                            logger.exception(
+                                "tool_execution: failed to resolve permissions for user %r", user_id
+                            )
+                        else:
+                            logger.warning("tool_execution: agent permission lookup failed")
                         raw_permissions = ()
             granted_permissions = set(raw_permissions or ())
             missing_permissions = required_permissions - granted_permissions
@@ -315,13 +357,28 @@ class ToolExecutionLifecycle:
             handler_args.setdefault("confirmed", True)
         if runtime_config is not None and "_runtime_config" in signature.parameters:
             handler_args.setdefault("_runtime_config", runtime_config)
-        attempts = 2 if operation == ToolOperation.READ else 1
+
+        def run_agent_tool() -> Any:
+            assert agent is not None
+            if not agent.admit_tool_attempt(
+                agent_registry, tool, user_id=user_id, action_id=request_id
+            ):
+                raise _AgentToolDenied
+            agent.turn.cancellation.raise_if_cancelled()
+            return tool.handler(**handler_args)
+
+        max_read_retries = agent.max_read_retries if agent is not None else 1
+        attempts = 1 + max_read_retries if operation == ToolOperation.READ else 1
         for attempt in range(attempts):
             if cancellation is not None:
                 cancellation.raise_if_cancelled()
             executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            future = executor.submit(tool.handler, **handler_args)
-            deadline = time.monotonic() + timeout_seconds
+            if agent is None:
+                future = executor.submit(tool.handler, **handler_args)
+                deadline = time.monotonic() + timeout_seconds
+            else:
+                deadline = time.monotonic() + min(timeout_seconds, agent.remaining_seconds())
+                future = executor.submit(copy_context().run, run_agent_tool)
             try:
                 while True:
                     remaining = deadline - time.monotonic()
@@ -336,14 +393,30 @@ class ToolExecutionLifecycle:
                                 return cancelled_mutation_result()
                             cancellation.raise_if_cancelled()
                         continue
+                    if agent is not None:
+                        agent.check_current()
+                        if not agent.allows_tool(agent_registry, tool, user_id=user_id):
+                            raise _AgentToolDenied
                     if cancellation is not None and cancellation.cancelled:
                         if operation == ToolOperation.MUTATION:
                             return cancelled_mutation_result()
                         cancellation.raise_if_cancelled()
                     break
                 break
+            except _AgentToolDenied:
+                return self._finish(
+                    request,
+                    ToolOutcome.DENIED,
+                    risk,
+                    stages,
+                    started,
+                    error="Agent tool policy or budget denied dispatch",
+                )
             except concurrent.futures.TimeoutError:
                 future.cancel()
+                if agent is not None and agent.remaining_seconds() <= 0:
+                    agent.turn.cancellation.cancel("agent_deadline_exceeded")
+                    agent.turn.cancellation.raise_if_cancelled()
                 outcome = (
                     ToolOutcome.ATTEMPTED_UNVERIFIED
                     if operation == ToolOperation.MUTATION
@@ -408,16 +481,36 @@ class ToolExecutionLifecycle:
                     return result
                 if (
                     operation == ToolOperation.READ
-                    and attempt == 0
+                    and attempt + 1 < attempts
                     and _is_transient_error(exc)
                     and not _is_auth_error(exc)
                 ):
-                    logger.debug(
-                        "tool_execution: %r transient read failure; retrying once: %s",
-                        tool.name,
-                        exc,
-                    )
+                    if agent is not None or _is_speculative(request.context):
+                        logger.debug(
+                            "tool_execution: %r transient bounded read failure; "
+                            "retrying once (%s)",
+                            tool.name,
+                            type(exc).__name__,
+                        )
+                    else:
+                        logger.debug(
+                            "tool_execution: %r transient read failure; retrying once: %s",
+                            tool.name,
+                            exc,
+                        )
                     continue
+                if agent is not None or _is_speculative(request.context):
+                    return self._finish(
+                        request,
+                        ToolOutcome.FAILED,
+                        risk,
+                        stages,
+                        started,
+                        error=(
+                            "Tool read failed" if agent is not None else "Speculative read failed"
+                        ),
+                        error_type=type(exc).__name__,
+                    )
                 return self._finish(
                     request, ToolOutcome.FAILED, risk, stages, started, error=str(exc)
                 )
@@ -427,6 +520,9 @@ class ToolExecutionLifecycle:
         stages.append("normalized_result")
         normalized = self._normalize_handler_result(output)
         stages.append("independent_verification")
+        if operation == ToolOperation.READ and normalized and normalized[0] == ToolOutcome.VERIFIED:
+            # A read handler's status is part of its output, without independent evidence.
+            normalized = None
         positive_mutation_claim = (
             operation == ToolOperation.MUTATION
             and normalized is not None
@@ -451,6 +547,14 @@ class ToolExecutionLifecycle:
             else:
                 detail = None
             outcome = ToolOutcome.VERIFIED if verified else ToolOutcome.ATTEMPTED_UNVERIFIED
+
+        if (
+            agent is not None or _is_speculative(request.context)
+        ) and outcome == ToolOutcome.FAILED:
+            # A tool can report a provider error as structured output.  Treat
+            # it exactly like an exception so no private response text crosses
+            # the speculative diagnostic/audit boundary.
+            detail = "Tool read failed" if agent is not None else "Speculative read failed"
 
         stages.append("truthful_response")
         result = self._finish(request, outcome, risk, stages, started, output=output, detail=detail)
@@ -492,6 +596,7 @@ class ToolExecutionLifecycle:
         output: Any = None,
         detail: str | None = None,
         error: str | None = None,
+        error_type: str | None = None,
     ) -> ToolResult:
         stages.append("audit_recording")
         plan_id = request.context.get("plan_id") or request.context.get("task_id")
@@ -516,16 +621,27 @@ class ToolExecutionLifecycle:
             stages=tuple(stages),
             lifecycle=lifecycle,
         )
+        agent = current_agent_invocation()
+        agent_active = agent is not None
+        if agent is not None and "execution" in stages:
+            try:
+                agent.record_action_outcome(lifecycle)
+            except Exception:
+                logger.warning("Agent action outcome could not be recorded")
         try:
             get_audit_logger().log(
                 LogEntry(
                     action_id=request.request_id,
                     task_id=str(plan_id) if plan_id else None,
                     tool=request.name,
-                    tool_call_args={
-                        "argument_names": sorted(request.args),
-                        "arguments_hash": _fingerprint(request.args),
-                    },
+                    tool_call_args=(
+                        {}
+                        if agent_active
+                        else {
+                            "argument_names": sorted(request.args),
+                            "arguments_hash": _fingerprint(request.args),
+                        }
+                    ),
                     policy_decision=(
                         "denied"
                         if outcome in {ToolOutcome.DENIED, ToolOutcome.UNAVAILABLE}
@@ -536,10 +652,15 @@ class ToolExecutionLifecycle:
                         "success": result.success,
                         "risk": result.risk,
                         "lifecycle": lifecycle.to_dict(),
+                        **({"error_type": error_type} if error_type is not None else {}),
                     },
                     error=error,
-                    requested_by=str(
-                        request.context.get("user_id") or request.context.get("user") or ""
+                    requested_by=(
+                        ""
+                        if agent_active
+                        else str(
+                            request.context.get("user_id") or request.context.get("user") or ""
+                        )
                     ),
                     duration_ms=int((time.monotonic() - started) * 1000),
                 )

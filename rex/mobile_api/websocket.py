@@ -35,6 +35,7 @@ import json
 import logging
 import threading
 import time
+from contextlib import ExitStack, closing
 from importlib.util import find_spec
 from typing import Any
 
@@ -338,7 +339,16 @@ class MobileWebSocketServer:
             return True
 
         # Reservation is durable — acknowledge (original ack for duplicates).
-        self._send(ws, mev.ack_event(chat_request.message_id, self._now_iso()))
+        try:
+            self._send(ws, mev.ack_event(chat_request.message_id, self._now_iso()))
+        except Exception as exc:
+            if not _is_connection_closed(exc):
+                raise
+            if reservation.outcome == idem.RESERVED:
+                services.message_store.fail(
+                    principal.user_id, chat_request.message_id, CLIENT_DISCONNECTED
+                )
+            return False
 
         if reservation.outcome == idem.DUPLICATE_COMPLETED:
             stored = json.loads(reservation.response_json or "{}")
@@ -349,6 +359,7 @@ class MobileWebSocketServer:
                     chat_request.conversation_id,
                     str(stored.get("response", "")),
                     status=str(stored.get("status", STATUS_COMPLETED)),
+                    attachments=list(stored.get("attachments", [])),
                 ),
             )
             return True
@@ -374,119 +385,171 @@ class MobileWebSocketServer:
             )
             return True
 
+        device_id = principal.paired_device_id
+        if device_id is None:
+            services.message_store.fail(
+                principal.user_id, chat_request.message_id, merr.PAIRING_INVALID
+            )
+            self._send(
+                ws,
+                mev.error_event(
+                    merr.PAIRING_INVALID,
+                    "A paired device is required to send chat messages.",
+                    message_id=chat_request.message_id,
+                ),
+            )
+            return True
+
+        try:
+            attachments = services.attachment_store.validate_references(
+                user_id=principal.user_id,
+                device_id=device_id,
+                conversation_id=chat_request.conversation_id,
+                attachment_ids=chat_request.attachment_ids,
+            )
+        except MobileApiError as exc:
+            store = services.message_store
+            store.fail(principal.user_id, chat_request.message_id, exc.code)
+            self._send(
+                ws,
+                mev.error_event(
+                    exc.code,
+                    exc.message,
+                    message_id=chat_request.message_id,
+                    retryable=exc.retryable,
+                    details=exc.details,
+                ),
+            )
+            return True
+
         # New reservation: execute exactly once via the canonical Assistant
         # with the connection's immutable principal identity.
         store = services.message_store
         collected: list[str] = []
-        try:
+        with ExitStack() as foreground:
+            try:
+                foreground.enter_context(services.foreground_request())
 
-            def authorization_check() -> None:
-                revalidate_principal(
-                    services,
-                    principal,
-                    required_scope=ROUTE_SCOPES["chat.websocket"],
-                )
+                def authorization_check() -> None:
+                    revalidate_principal(
+                        services,
+                        principal,
+                        required_scope=ROUTE_SCOPES["chat.websocket"],
+                    )
 
-            def status_observer(update) -> None:  # noqa: ANN001
-                self._send(ws, mev.status_event(chat_request.message_id, update))
+                def status_observer(update) -> None:  # noqa: ANN001
+                    self._send(ws, mev.status_event(chat_request.message_id, update))
 
-            iterator = iter(
-                services.chat_service.stream(
-                    chat_request.message,
-                    user_id=principal.user_id,
-                    capability_scopes=principal.scopes,
-                    capability_permissions=principal.permissions,
-                    authorization_check=authorization_check,
-                    strong_auth_authority=services.strong_auth_authority,
-                    strong_auth_principal=principal,
-                    strong_auth_approval_id=chat_request.strong_auth_approval_id,
-                    status_observer=status_observer,
-                )
-            )
-            while True:
+                with closing(
+                    services.chat_service.stream(
+                        chat_request.message,
+                        user_id=principal.user_id,
+                        device_id=device_id,
+                        capability_scopes=principal.scopes,
+                        capability_permissions=principal.permissions,
+                        authorization_check=authorization_check,
+                        strong_auth_authority=services.strong_auth_authority,
+                        strong_auth_principal=principal,
+                        strong_auth_approval_id=chat_request.strong_auth_approval_id,
+                        status_observer=status_observer,
+                    )
+                ) as iterator:
+                    while True:
+                        if not self._require_active_session(ws, principal):
+                            store.fail(
+                                principal.user_id,
+                                chat_request.message_id,
+                                merr.AUTH_SESSION_REVOKED,
+                            )
+                            return False
+                        try:
+                            chunk = next(iterator)
+                        except StopIteration:
+                            break
+                        if not self._require_active_session(ws, principal):
+                            store.fail(
+                                principal.user_id,
+                                chat_request.message_id,
+                                merr.AUTH_SESSION_REVOKED,
+                            )
+                            return False
+                        collected.append(chunk)
+                        self._send(ws, mev.token_event(chat_request.message_id, chunk))
                 if not self._require_active_session(ws, principal):
                     store.fail(
-                        principal.user_id,
-                        chat_request.message_id,
-                        merr.AUTH_SESSION_REVOKED,
+                        principal.user_id, chat_request.message_id, merr.AUTH_SESSION_REVOKED
                     )
                     return False
+            except MobileApiError as exc:
+                if exc.details is not None and not self._require_active_session(ws, principal):
+                    store.fail(
+                        principal.user_id, chat_request.message_id, merr.AUTH_SESSION_REVOKED
+                    )
+                    return False
+                store.fail(principal.user_id, chat_request.message_id, exc.code)
                 try:
-                    chunk = next(iterator)
-                except StopIteration:
-                    break
-                if not self._require_active_session(ws, principal):
-                    store.fail(
-                        principal.user_id,
-                        chat_request.message_id,
-                        merr.AUTH_SESSION_REVOKED,
+                    self._send(
+                        ws,
+                        mev.error_event(
+                            exc.code,
+                            exc.message,
+                            message_id=chat_request.message_id,
+                            retryable=exc.retryable,
+                            details=exc.details,
+                        ),
                     )
+                except Exception:
                     return False
-                collected.append(chunk)
-                self._send(ws, mev.token_event(chat_request.message_id, chunk))
-        except MobileApiError as exc:
-            store.fail(principal.user_id, chat_request.message_id, exc.code)
-            try:
-                self._send(
-                    ws,
-                    mev.error_event(
-                        exc.code,
-                        exc.message,
-                        message_id=chat_request.message_id,
-                        retryable=exc.retryable,
-                        details=exc.details,
-                    ),
-                )
-            except Exception:
-                return False
-            return True
-        except Exception as exc:
-            if _is_connection_closed(exc):
-                # Socket dropped mid-stream: coherent terminal state so a
-                # replayed ID never re-executes the Assistant or tools.
-                store.fail(principal.user_id, chat_request.message_id, CLIENT_DISCONNECTED)
-                return False
-            logger.exception("Mobile WebSocket chat failed (session=%s)", principal.session_id)
-            store.fail(principal.user_id, chat_request.message_id, merr.INTERNAL_ERROR)
-            try:
-                self._send(
-                    ws,
-                    mev.error_event(
-                        merr.INTERNAL_ERROR,
-                        "An unexpected error occurred.",
-                        message_id=chat_request.message_id,
-                    ),
-                )
-            except Exception:
-                return False
-            return True
+                return True
+            except Exception as exc:
+                if _is_connection_closed(exc):
+                    # Socket dropped mid-stream: coherent terminal state so a
+                    # replayed ID never re-executes the Assistant or tools.
+                    store.fail(principal.user_id, chat_request.message_id, CLIENT_DISCONNECTED)
+                    return False
+                logger.warning("Mobile WebSocket chat failed: %s", type(exc).__name__)
+                store.fail(principal.user_id, chat_request.message_id, merr.INTERNAL_ERROR)
+                try:
+                    self._send(
+                        ws,
+                        mev.error_event(
+                            merr.INTERNAL_ERROR,
+                            "An unexpected error occurred.",
+                            message_id=chat_request.message_id,
+                        ),
+                    )
+                except Exception:
+                    return False
+                return True
 
-        full_content = "".join(collected)
-        body: dict[str, object] = {
-            "request_id": None,
-            "message_id": chat_request.message_id,
-            "conversation_id": chat_request.conversation_id,
-            "response": full_content,
-            "status": STATUS_COMPLETED,
-            "events": [],
-        }
-        # Terminal result is stored before message_done is announced.
-        store.complete(
-            principal.user_id, chat_request.message_id, json.dumps(body, ensure_ascii=True)
-        )
-        try:
-            self._send(
-                ws,
-                mev.message_done_event(
-                    chat_request.message_id,
-                    chat_request.conversation_id,
-                    full_content,
-                    status=STATUS_COMPLETED,
-                ),
+            full_content = "".join(collected)
+            body: dict[str, object] = {
+                "request_id": None,
+                "message_id": chat_request.message_id,
+                "conversation_id": chat_request.conversation_id,
+                "response": full_content,
+                "status": STATUS_COMPLETED,
+                "events": [],
+                "attachments": [attachment.public_dict() for attachment in attachments],
+            }
+            # Terminal result is stored before message_done is announced.
+            store.complete(
+                principal.user_id, chat_request.message_id, json.dumps(body, ensure_ascii=True)
             )
-        except Exception:
-            return False
-        return True
+            try:
+                self._send(
+                    ws,
+                    mev.message_done_event(
+                        chat_request.message_id,
+                        chat_request.conversation_id,
+                        full_content,
+                        status=STATUS_COMPLETED,
+                        attachments=[attachment.public_dict() for attachment in attachments],
+                    ),
+                )
+            except Exception:
+                return False
+            return True
 
 
 def _is_connection_closed(exc: Exception) -> bool:

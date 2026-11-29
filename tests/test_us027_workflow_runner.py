@@ -19,6 +19,7 @@ from rex.contracts import ToolCall
 from rex.policy import PolicyDecision
 from rex.workflow import (
     Workflow,
+    WorkflowApproval,
     WorkflowStep,
     clear_condition_registry,
     register_condition,
@@ -445,6 +446,271 @@ class TestErrorsHandled:
             deny_workflow(approval_id, reason="not allowed", approval_dir=tmp)
             resume_result = runner.resume()
         assert resume_result.status == "failed"
+
+    @pytest.mark.parametrize(
+        "change", ["workflow", "step", "arguments", "precondition", "postcondition", "idempotency"]
+    )
+    @pytest.mark.parametrize("entry", ["run", "resume"])
+    def test_changed_approval_binding_does_not_release_step(
+        self, tmp_path: Path, change: str, entry: str
+    ) -> None:
+        step = make_step(step_id="s1", tool_call=ToolCall(tool="echo", args={"text": "first"}))
+        workflow = make_workflow(steps=[step])
+        workflow_dir = tmp_path / "workflows"
+        approval_dir = tmp_path / "approvals"
+        runner = WorkflowRunner(
+            workflow,
+            policy_engine=make_approval_policy(),
+            audit_logger=make_audit_logger(),
+            workflow_dir=workflow_dir,
+            approval_dir=approval_dir,
+        )
+        approval_id = runner.run().blocking_approval_id
+        assert approval_id is not None
+        assert approve_workflow(approval_id, approval_dir=approval_dir)
+        approved = WorkflowApproval.load(approval_id, approval_dir)
+        assert approved is not None
+        if change == "workflow":
+            approved.workflow_id = "another-workflow"
+        elif change == "step":
+            approved.step_id = "another-step"
+        elif change == "arguments":
+            workflow.steps[0].tool_call = ToolCall(tool="echo", args={"text": "changed"})
+        elif change == "precondition":
+            workflow.steps[0].precondition = "always_true"
+        elif change == "postcondition":
+            workflow.steps[0].postcondition = "always_true"
+        else:
+            workflow.steps[0].idempotency_key = "different_idempotency_key"
+        approved.save(approval_dir)
+        if entry == "run":
+            # A restart may restore the running state saved by resume before dispatch.
+            workflow.mark_running()
+        workflow.save(workflow_dir)
+        restored = Workflow.load(workflow.workflow_id, workflow_dir)
+        assert restored is not None
+        runner.workflow = restored
+
+        with (
+            patch("rex.workflow_runner.get_condition", return_value=lambda _: True),
+            patch("rex.workflow_runner.execute_tool", return_value={"ok": True}) as execute,
+        ):
+            result = runner.resume() if entry == "resume" else runner.run()
+        assert result.status == "blocked"
+        assert result.blocking_approval_id != approval_id
+        execute.assert_not_called()
+
+    @pytest.mark.parametrize("legacy_status", ["pending", "approved", "denied", "expired"])
+    def test_legacy_approval_cannot_authorize_a_step_without_its_full_binding(
+        self, tmp_path: Path, legacy_status: str
+    ) -> None:
+        workflow = make_workflow(steps=[make_step(tool_call=ToolCall(tool="time_now", args={}))])
+        runner = WorkflowRunner(
+            workflow,
+            policy_engine=make_approval_policy(),
+            audit_logger=make_audit_logger(),
+            workflow_dir=tmp_path / "workflows",
+            approval_dir=tmp_path / "approvals",
+        )
+        original = runner.run().blocking_approval_id
+        assert original is not None
+        path = runner.approval_dir / f"{original}.json"
+        record = WorkflowApproval.load(original, runner.approval_dir)
+        assert record is not None
+        path.write_text(
+            record.model_copy(update={"status": legacy_status}).model_dump_json(
+                exclude={"step_digest"}
+            ),
+            encoding="utf-8",
+        )
+
+        with patch("rex.workflow_runner.execute_tool", return_value={"ok": True}) as execute:
+            result = runner.resume()
+
+        if legacy_status in {"pending", "approved"}:
+            assert result.status == "blocked"
+            assert result.blocking_approval_id != original
+        else:
+            assert result.status == "failed"
+        execute.assert_not_called()
+
+    def test_workflow_hook_cannot_change_an_approved_tool_call(self, tmp_path: Path) -> None:
+        step = make_step(tool_call=ToolCall(tool="echo", args={"options": {"text": "first"}}))
+        workflow = make_workflow(steps=[step])
+
+        def change_call(current_step: WorkflowStep) -> None:
+            assert current_step.tool_call is not None
+            current_step.tool_call.args["options"]["text"] = "changed"
+
+        runner = WorkflowRunner(
+            workflow,
+            policy_engine=make_approval_policy(),
+            audit_logger=make_audit_logger(),
+            workflow_dir=tmp_path / "workflows",
+            approval_dir=tmp_path / "approvals",
+            before_tool_call_hook=change_call,
+        )
+        original = runner.run().blocking_approval_id
+        assert original is not None
+        assert approve_workflow(original, approval_dir=runner.approval_dir)
+        with patch("rex.workflow_runner.execute_tool", return_value={"ok": True}) as execute:
+            result = runner.resume()
+        assert result.status == "blocked"
+        assert result.blocking_approval_id != original
+        execute.assert_not_called()
+
+    @pytest.mark.parametrize("field", ["precondition", "postcondition"])
+    def test_missing_declared_condition_blocks_preview_and_dispatch(
+        self, tmp_path: Path, field: str
+    ) -> None:
+        step = make_step(tool_call=ToolCall(tool="echo", args={}))
+        setattr(step, field, "unavailable_condition")
+        workflow = make_workflow(steps=[step])
+        runner = WorkflowRunner(
+            workflow,
+            policy_engine=make_allowed_policy(),
+            audit_logger=make_audit_logger(),
+            workflow_dir=tmp_path / "workflows",
+            approval_dir=tmp_path / "approvals",
+        )
+        preview = runner.dry_run()
+        with patch("rex.workflow_runner.execute_tool", return_value={"ok": True}) as execute:
+            result = runner.run()
+
+        assert not preview.would_complete
+        assert not preview.steps[0].would_execute
+        assert result.status == "failed"
+        assert result.error == f"Workflow {field} is unavailable."
+        execute.assert_not_called()
+
+    @pytest.mark.parametrize("approval_record", ["claimed", "legacy", "missing"])
+    def test_approved_dispatch_is_not_repeated_after_result_save_failure(
+        self, tmp_path: Path, approval_record: str
+    ) -> None:
+        workflow = Workflow(
+            title="Single dispatch", steps=[make_step(tool_call=ToolCall(tool="time_now", args={}))]
+        )
+        workflow_dir = tmp_path / "workflows"
+        approval_dir = tmp_path / "approvals"
+        runner = WorkflowRunner(
+            workflow,
+            policy_engine=make_approval_policy(),
+            audit_logger=MagicMock(),
+            workflow_dir=workflow_dir,
+            approval_dir=approval_dir,
+        )
+        approval_id = runner.run().blocking_approval_id
+        assert approval_id is not None
+        assert approve_workflow(approval_id, approval_dir=approval_dir)
+
+        def save_until_dispatch(instance: Workflow, directory: Path) -> Path:
+            if instance.status == "completed":
+                raise OSError("could not save the result")
+            return original_save(instance, directory)
+
+        original_save = Workflow.save
+        with patch("rex.workflow_runner.execute_tool", return_value={"ok": True}) as execute:
+            with patch.object(Workflow, "save", save_until_dispatch):
+                with pytest.raises(OSError, match="could not save the result"):
+                    runner.resume()
+            if approval_record == "legacy":
+                approval = WorkflowApproval.load(approval_id, approval_dir)
+                assert approval is not None
+                (approval_dir / f"{approval_id}.json").write_text(
+                    approval.model_dump_json(exclude={"used_at"}), encoding="utf-8"
+                )
+            elif approval_record == "missing":
+                (approval_dir / f"{approval_id}.json").unlink()
+            persisted = Workflow.load(workflow.workflow_id, workflow_dir)
+            assert persisted is not None
+            recovered = WorkflowRunner(
+                persisted,
+                policy_engine=make_approval_policy(),
+                audit_logger=MagicMock(),
+                workflow_dir=workflow_dir,
+                approval_dir=approval_dir,
+            ).run()
+
+        execute.assert_called_once()
+        assert recovered.status == "failed"
+        assert recovered.error is not None and "The tool outcome is unknown." in recovered.error
+
+    @pytest.mark.parametrize("change", ["policy", "step"])
+    def test_changes_during_approval_claim_prevent_dispatch(
+        self, tmp_path: Path, change: str
+    ) -> None:
+        workflow = Workflow(
+            title="Current policy", steps=[make_step(tool_call=ToolCall(tool="time_now", args={}))]
+        )
+        policy_engine = make_approval_policy()
+        runner = WorkflowRunner(
+            workflow,
+            policy_engine=policy_engine,
+            audit_logger=MagicMock(),
+            workflow_dir=tmp_path / "workflows",
+            approval_dir=tmp_path / "approvals",
+        )
+        approval_id = runner.run().blocking_approval_id
+        assert approval_id is not None
+        assert approve_workflow(approval_id, approval_dir=runner.approval_dir)
+        consume = WorkflowApproval.consume
+
+        def claim_then_change(approval: WorkflowApproval, directory: Path) -> bool:
+            claimed = consume(approval, directory)
+            if change == "policy":
+                policy_engine.decide.return_value = PolicyDecision(
+                    allowed=False, denied=True, reason="Permission withdrawn"
+                )
+            else:
+                workflow.steps[0].idempotency_key = "different_idempotency_key"
+            return claimed
+
+        with (
+            patch.object(WorkflowApproval, "consume", claim_then_change),
+            patch("rex.workflow_runner.execute_tool") as execute,
+        ):
+            result = runner.resume()
+
+        execute.assert_not_called()
+        assert result.status == "failed"
+        assert result.error == (
+            "Denied by policy: Permission withdrawn"
+            if change == "policy"
+            else "The approved workflow step changed before dispatch."
+        )
+        stored = WorkflowApproval.load(approval_id, runner.approval_dir)
+        assert stored is not None and stored.used_at is not None
+
+    def test_stale_resume_preserves_the_committed_result(self, tmp_path: Path) -> None:
+        workflow = Workflow(
+            title="Single dispatch", steps=[make_step(tool_call=ToolCall(tool="time_now", args={}))]
+        )
+        runner = WorkflowRunner(
+            workflow,
+            policy_engine=make_approval_policy(),
+            audit_logger=MagicMock(),
+            workflow_dir=tmp_path / "workflows",
+            approval_dir=tmp_path / "approvals",
+        )
+        approval_id = runner.run().blocking_approval_id
+        assert approval_id is not None
+        assert approve_workflow(approval_id, approval_dir=runner.approval_dir)
+        stale = WorkflowRunner(
+            workflow.model_copy(deep=True),
+            policy_engine=runner.policy_engine,
+            audit_logger=runner.audit_logger,
+            workflow_dir=runner.workflow_dir,
+            approval_dir=runner.approval_dir,
+        )
+
+        with patch("rex.workflow_runner.execute_tool", return_value={"ok": True}) as execute:
+            assert runner.resume().status == "completed"
+            duplicate = stale.resume()
+
+        execute.assert_called_once()
+        assert duplicate.status == "completed"
+        assert duplicate.steps_executed == 0
+        assert Workflow.load(workflow.workflow_id, runner.workflow_dir) == workflow
 
     def test_resume_non_blocked_raises(self) -> None:
         wf = make_workflow(steps=[])

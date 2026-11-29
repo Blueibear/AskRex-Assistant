@@ -192,7 +192,7 @@ class TestWooCommerceConfig:
                         "id": "myshop",
                         "base_url": "https://example.com",
                         "consumer_key_ref": "wc:myshop:key",
-                        "consumer_secret_ref": "wc:myshop:secret",
+                        "consumer_secret_ref": "wc:myshop:secret",  # pragma: allowlist secret
                     }
                 ]
             }
@@ -204,7 +204,7 @@ class TestWooCommerceConfig:
         assert site.base_url == "https://example.com"
         assert site.enabled is True
         assert site.consumer_key_ref == "wc:myshop:key"
-        assert site.consumer_secret_ref == "wc:myshop:secret"
+        assert site.consumer_secret_ref == "wc:myshop:secret"  # pragma: allowlist secret -- fixture
 
     def test_trailing_slash_stripped(self):
         """base_url trailing slash is stripped."""
@@ -349,7 +349,7 @@ class TestWooCommerceClientOrders:
         return WooCommerceClient(
             "https://example.com",
             consumer_key="ck_testkey",
-            consumer_secret="cs_testsecret",
+            consumer_secret="cs_testsecret",  # pragma: allowlist secret
             site_id="myshop",
         )
 
@@ -471,7 +471,7 @@ class TestWooCommerceClientProducts:
         return WooCommerceClient(
             "https://example.com",
             consumer_key="ck_testkey",
-            consumer_secret="cs_testsecret",
+            consumer_secret="cs_testsecret",  # pragma: allowlist secret -- fixture
             site_id="myshop",
         )
 
@@ -840,16 +840,16 @@ class TestWooCommerceClientSecurity:
             WooCommerceClient(
                 "https://localhost",
                 consumer_key="ck_testkey",
-                consumer_secret="cs_testsecret",
+                consumer_secret="cs_testsecret",  # pragma: allowlist secret -- fixture
             )
 
     def test_rejects_embedded_credentials_in_base_url(self):
         """Embedded credentials in base_url are rejected."""
         with pytest.raises(ValueError, match="embedded credentials"):
             WooCommerceClient(
-                "https://user:pass@example.com",
+                "https://user:pass@example.com",  # pragma: allowlist secret
                 consumer_key="ck_testkey",
-                consumer_secret="cs_testsecret",
+                consumer_secret="cs_testsecret",  # pragma: allowlist secret -- fixture
             )
 
     def test_timeout_error_message_sanitized(self):
@@ -859,7 +859,7 @@ class TestWooCommerceClientSecurity:
         client = WooCommerceClient(
             "https://example.com",
             consumer_key="ck_testkey",
-            consumer_secret="cs_testsecret",
+            consumer_secret="cs_testsecret",  # pragma: allowlist secret -- fixture
         )
 
         with patch("requests.get", side_effect=requests.Timeout("secret-token")):
@@ -875,7 +875,7 @@ class TestWooCommerceClientSecurity:
         client = WooCommerceClient(
             "https://example.com",
             consumer_key="ck_testkey",
-            consumer_secret="cs_testsecret",
+            consumer_secret="cs_testsecret",  # pragma: allowlist secret -- fake credential fixture
         )
         response = requests.Response()
         response.status_code = 403

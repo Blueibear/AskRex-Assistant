@@ -2,6 +2,7 @@ import React, { useState, useCallback, useRef, useEffect } from 'react'
 import { VoiceToggle } from '../components/voice/VoiceToggle'
 import type { VoiceState } from '../components/voice/VoiceToggle'
 import { WaveformVisualizer } from '../components/voice/WaveformVisualizer'
+import { useMicrophoneCapture } from '../components/voice/useMicrophoneCapture'
 import { EmptyState } from '../components/ui/EmptyState'
 import { Tooltip } from '../components/ui/Tooltip'
 import type { ChatStreamCancelHandle, VoiceSettings, VoiceTranscriptEntry } from '../types/ipc'
@@ -244,34 +245,45 @@ const PushToTalkButton: React.FC<PushToTalkButtonProps> = ({
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const recorderRef = useRef<MediaRecorder | null>(null)
-  const chunksRef = useRef<BlobPart[]>([])
+  const beginCapture = useMicrophoneCapture()
   const activePointerIdRef = useRef<number | null>(null)
   const stopRequestedRef = useRef(false)
   const recordingStartedRef = useRef(0)
   const recordingTurnRef = useRef('')
 
   const startRecording = useCallback(async () => {
+    const capture = beginCapture({
+      audio: selectedMicId ? { deviceId: { exact: selectedMicId } } : true,
+      video: false,
+    })
+    if (!capture) return
     setError(null)
-    onInterrupt()
     try {
-      const constraints: MediaStreamConstraints = {
-        audio: selectedMicId ? { deviceId: { exact: selectedMicId } } : true,
-        video: false,
-      }
-      const stream = await navigator.mediaDevices.getUserMedia(constraints)
+      onInterrupt()
+      const stream = await capture.stream
+      if (capture.signal.aborted) return
 
       // Re-enumerate now that permission is granted — labels will be populated.
       const all = await navigator.mediaDevices.enumerateDevices()
+      if (capture.signal.aborted) return
       onMicDevicesUpdated(all.filter((d) => d.kind === 'audioinput'))
 
-      chunksRef.current = []
+      const chunks: BlobPart[] = []
       const recorder = new MediaRecorder(stream)
+      recorder.onerror = () => {
+        if (capture.signal.aborted) return
+        recorderRef.current = null
+        setRecording(false)
+        capture.close()
+        setError('Microphone recording stopped unexpectedly.')
+      }
 
       recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) chunksRef.current.push(e.data)
+        if (e.data.size > 0 && !capture.signal.aborted) chunks.push(e.data)
       }
 
       recorder.onstop = async () => {
+        if (capture.signal.aborted) return
         recorderRef.current = null
         stopRequestedRef.current = false
         stream.getTracks().forEach((t) => t.stop())
@@ -281,16 +293,18 @@ const PushToTalkButton: React.FC<PushToTalkButtonProps> = ({
           'recording',
           performance.now() - recordingStartedRef.current,
         )
-        if (chunksRef.current.length === 0) {
+        if (chunks.length === 0) {
           setBusy(false)
+          capture.close()
           return
         }
         setBusy(true)
         try {
-          const blob = new Blob(chunksRef.current, {
+          const blob = new Blob(chunks, {
             type: recorder.mimeType || 'audio/webm',
           })
           const ab = await blob.arrayBuffer()
+          if (capture.signal.aborted) return
           const bytes = new Uint8Array(ab)
           // Convert binary to base64 in 32 KB chunks to avoid stack overflow.
           const CHUNK = 0x8000
@@ -304,6 +318,7 @@ const PushToTalkButton: React.FC<PushToTalkButtonProps> = ({
           const b64 = btoa(binary)
           const sttStarted = performance.now()
           const result = await window.rex.sendChatAudio(b64)
+          if (capture.signal.aborted) return
           onTiming(recordingTurnRef.current, 'stt', performance.now() - sttStarted)
           if (result.ok && result.transcript) {
             await onTranscript({
@@ -315,25 +330,31 @@ const PushToTalkButton: React.FC<PushToTalkButtonProps> = ({
             setError(result.error ?? 'Transcription failed')
           }
         } catch (err) {
-          setError(err instanceof Error ? err.message : String(err))
+          if (!capture.signal.aborted) setError(err instanceof Error ? err.message : String(err))
         } finally {
-          setBusy(false)
+          if (!capture.signal.aborted) setBusy(false)
+          capture.close()
         }
       }
 
+      if (stopRequestedRef.current) {
+        stopRequestedRef.current = false
+        capture.close()
+        return
+      }
       recorder.start()
       recordingTurnRef.current = `hold-${Date.now()}`
       recordingStartedRef.current = performance.now()
       recorderRef.current = recorder
       setRecording(true)
-      if (stopRequestedRef.current && recorder.state !== 'inactive') {
-        recorder.stop()
-      }
     } catch (err) {
-      stopRequestedRef.current = false
-      setError(err instanceof Error ? err.message : 'Microphone access denied')
+      if (!capture.signal.aborted) {
+        stopRequestedRef.current = false
+        setError(err instanceof Error ? err.message : 'Microphone access denied')
+      }
+      capture.close()
     }
-  }, [selectedMicId, onTranscript, onMicDevicesUpdated, onInterrupt, onTiming])
+  }, [beginCapture, selectedMicId, onTranscript, onMicDevicesUpdated, onInterrupt, onTiming])
 
   const stopRecording = useCallback(() => {
     const recorder = recorderRef.current
@@ -371,12 +392,12 @@ const PushToTalkButton: React.FC<PushToTalkButtonProps> = ({
       }
       activePointerIdRef.current = null
     }
-    if (recording) {
+    if (recorderRef.current) {
       stopRecording()
     } else {
       stopRequestedRef.current = true
     }
-  }, [recording, stopRecording])
+  }, [stopRecording])
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLButtonElement>) => {
@@ -393,14 +414,12 @@ const PushToTalkButton: React.FC<PushToTalkButtonProps> = ({
 
   const handleKeyUp = useCallback(
     (e: React.KeyboardEvent<HTMLButtonElement>) => {
-      if (e.key === ' ' && recording) {
-        e.preventDefault()
-        stopRecording()
-      } else if (e.key === ' ' && !recording) {
-        stopRequestedRef.current = true
-      }
+      if (e.key !== ' ') return
+      e.preventDefault()
+      if (recorderRef.current) stopRecording()
+      else stopRequestedRef.current = true
     },
-    [recording, stopRecording],
+    [stopRecording],
   )
 
   let label: string
@@ -623,6 +642,7 @@ export function VoicePage(): React.ReactElement {
   const [selectedMicId, setSelectedMicId] = useState<string>('')
   const [holdToTalkError, setHoldToTalkError] = useState<string | null>(null)
   const [deviceNotice, setDeviceNotice] = useState<string | null>(null)
+  const beginDeviceLabelCapture = useMicrophoneCapture()
   const activeAudioRef = useRef<HTMLAudioElement | null>(null)
   const activeTurnRef = useRef<AbortController | null>(null)
 
@@ -920,15 +940,20 @@ export function VoicePage(): React.ReactElement {
 
   // Request mic permission (needed to populate device labels).
   const handleRequestMicPermission = useCallback(async () => {
+    const capture = beginDeviceLabelCapture({ audio: true, video: false })
+    if (!capture) return
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false })
-      stream.getTracks().forEach((t) => t.stop())
+      await capture.stream
       const devices = await navigator.mediaDevices.enumerateDevices()
-      setMicDevices(devices.filter((d) => d.kind === 'audioinput'))
+      if (!capture.signal.aborted) {
+        setMicDevices(devices.filter((device) => device.kind === 'audioinput'))
+      }
     } catch {
-      // User denied — stay with current device list
+      // Keep the current device list when permission or enumeration fails.
+    } finally {
+      capture.close()
     }
-  }, [])
+  }, [beginDeviceLabelCapture])
 
   useEffect(() => {
     const onToggle = (): void => {

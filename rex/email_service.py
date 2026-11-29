@@ -40,6 +40,7 @@ from typing import Any
 
 from rex.email_accounts import (
     DEFAULT_PROFILE,
+    EmailAccountAccessError,
     EmailAccountResolver,
     require_user_id,
 )
@@ -180,9 +181,8 @@ class EmailService:
         self._account_resolver = account_resolver
         self._resolver_cache: EmailAccountResolver | None = None
         self._resolver_stamp: int | None = None
-        # Backends resolved from config, cached per (user_id, account_id).
-        # A backend resolved for one user is never served to another.
-        self._user_backends: dict[tuple[str, str], object] = {}
+        # Cache each owner's backend with the exact definition that built it.
+        self._user_backends: dict[tuple[str, str], tuple[Any, object]] = {}
 
         self.credential_manager = None
         if get_credential_manager is not None:
@@ -281,34 +281,29 @@ class EmailService:
         """
         validated = require_user_id(user_id)
         resolver = self._get_resolver()
-        resolved_id = resolver.resolve_account_id(validated, account_id)
-        if resolved_id is None:
-            return None, None
-        definition = resolver.get_account_definition(resolved_id)
+        definition = resolver.resolve_account(validated, account_id)
         if definition is None:
             return None, None
 
-        key = (validated, resolved_id)
-        backend = self._user_backends.get(key)
+        key = (validated, definition.id)
+        cached = self._user_backends.get(key)
+        if cached is not None and cached[0] == definition:
+            return cached[1], definition
+
+        credential_getter = None
+        if self.credential_manager is not None and hasattr(self.credential_manager, "get_token"):
+            credential_getter = self.credential_manager.get_token
+
+        from rex.email_backends.account_router import build_backend_for_account
+
+        backend = build_backend_for_account(definition, credential_getter=credential_getter)
         if backend is None:
-            credential_getter = None
-            if self.credential_manager is not None and hasattr(
-                self.credential_manager, "get_token"
-            ):
-                credential_getter = self.credential_manager.get_token
-
-            from rex.email_backends.account_router import build_backend_for_account
-
-            backend = build_backend_for_account(definition, credential_getter=credential_getter)
-            if backend is None:
-                return None, definition
-            try:
-                backend.connect()
-            except Exception as exc:
-                logger.warning(
-                    "Failed to connect email backend for account %r: %s", resolved_id, exc
-                )
-            self._user_backends[key] = backend
+            return None, definition
+        try:
+            backend.connect()
+        except Exception as exc:
+            logger.warning("Email backend could not connect (%s)", type(exc).__name__)
+        self._user_backends[key] = (definition, backend)
         return backend, definition
 
     # ------------------------------------------------------------------
@@ -369,7 +364,7 @@ class EmailService:
         try:
             self._event_bus.publish(topic, payload)
         except Exception as e:
-            logger.debug("EventBus publish failed for %s: %s", topic, e)
+            logger.debug("Email event publication failed (%s)", type(e).__name__)
 
     def _publish_user_event(
         self,
@@ -558,7 +553,10 @@ class EmailService:
                     "count": len(result),
                     "user_id": validated,
                     "account_id": account_id,
-                    "messages": [self._summary_dict(e) for e in result],
+                    "messages": [
+                        self._summary_dict(summary, envelope)
+                        for summary, envelope in zip(result, envelopes, strict=True)
+                    ],
                 },
             )
             return result
@@ -571,6 +569,12 @@ class EmailService:
             resolved_id = getattr(definition, "id", None)
             envelopes = backend.fetch_unread(limit=limit)  # type: ignore[attr-defined]
             result = [self._envelope_to_summary(env) for env in envelopes]
+            try:
+                current = self._get_resolver().resolve_account(validated, account_id)
+            except EmailAccountAccessError:
+                return []
+            if current != definition:
+                return []
             self._publish_user_event(
                 "email.unread",
                 validated,
@@ -579,7 +583,10 @@ class EmailService:
                     "count": len(result),
                     "user_id": validated,
                     "account_id": resolved_id,
-                    "messages": [self._summary_dict(e) for e in result],
+                    "messages": [
+                        self._summary_dict(summary, envelope)
+                        for summary, envelope in zip(result, envelopes, strict=True)
+                    ],
                 },
             )
             return result
@@ -862,8 +869,8 @@ class EmailService:
     def _triage_summary(self, email: EmailSummary) -> str:
         return f"{email.subject} (from {email.from_addr})"
 
-    def _summary_dict(self, email: EmailSummary) -> dict[str, Any]:
-        return {
+    def _summary_dict(self, email: EmailSummary, envelope: object | None = None) -> dict[str, Any]:
+        summary = {
             "id": email.id,
             "from_addr": email.from_addr,
             "subject": email.subject,
@@ -876,6 +883,9 @@ class EmailService:
             "importance_score": float(getattr(email, "importance_score", 0.5)),
             "category": getattr(email, "category", None),
         }
+        if envelope is not None:
+            summary["notice_key"] = getattr(envelope, "notice_key", None)
+        return summary
 
     def get_all_emails(self) -> list[EmailSummary]:
         """Get all emails from the loaded fixture (stub/testing)."""
@@ -895,7 +905,7 @@ class EmailService:
             snippet=getattr(env, "snippet", ""),
             received_at=getattr(env, "received_at", datetime.now(UTC)),
             labels=list(getattr(env, "labels", [])),
-            importance_score=0.5,
+            importance_score=0.8 if getattr(env, "flagged", False) is True else 0.5,
         )
 
 

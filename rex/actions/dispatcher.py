@@ -19,14 +19,29 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from rex.context.active import ActiveContextRef, ActiveContextStore
+from rex.evidence import (
+    ClaimKind,
+    EvidenceLedger,
+    FactualClaim,
+    ResponseEvidence,
+    SourceEvidence,
+)
 from rex.latency import LatencyTrace
+from rex.openclaw.tool_executor import record_text_tool_observations
+from rex.response.canonical_time import render_time_answer
+from rex.response.conversational import LOCAL_AUTHORITATIVE_TEXT_TOOLS, classify_non_factual_request
 from rex.runtime.cancellation import await_with_cancellation, current_turn_cancellation
 from rex.runtime.events import EventKind, TurnEventStream
 from rex.runtime.invocation import current_turn_invocation
+from rex.tools.result_handler import CANONICAL_CONTROL_MESSAGES, record_control_replacements
 
 logger = logging.getLogger(__name__)
 
 _UNDO_PATTERN = re.compile(r"^\s*undo\s*(?:that)?\s*$", re.IGNORECASE)
+_LIVE_WEATHER_PATTERN = re.compile(
+    r"\b(?:weather|temperature|forecast|humidity|wind)\b", re.IGNORECASE
+)
+_LIVE_STOCK_PATTERN = re.compile(r"\b(?:stock(?:\s+price)?|share\s+price|ticker)\b", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -44,6 +59,23 @@ class ActionResult:
     error: str | None = None
     model_generated: bool = False
     recovery_actions: list[dict[str, object]] = field(default_factory=list)
+    evidence: Any | None = None
+    # This is a classification flag, not a default policy.  Only producer paths
+    # that have been classified as factual set it.  Control/status replies are
+    # not factual claims and must remain usable without fabricated citations.
+    requires_evidence: bool = False
+    # Canonical dispatch records explicit non-factual request framing.  The
+    # response builder applies it only to model-generated output, so a
+    # fail-closed retrieval response cannot be exempted from evidence checks.
+    model_response_kind: str | None = None
+    # Attribution metadata only: the model-authored prefix when other text was
+    # appended.  The response gate never narrows validation to it; the whole
+    # delivered body is checked (F2).
+    model_text: str | None = None
+    # Formatted results of first-party local tools (``time_now``) that Rex
+    # rendered canonically in this turn.  Audit/provenance only: it never
+    # turns model prose into supported content (F1).
+    tool_grounding: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,6 +324,46 @@ class ActionDispatcher:
         self._model_call_fn_builder = model_call_fn_builder
         self._run_plugins_fn = run_plugins_fn
 
+    def _recovery_completion(
+        self,
+        transcript: str,
+        user_id: str,
+        emit: Callable[[EventKind, dict[str, Any]], None],
+    ) -> tuple[str, list[dict[str, object]]] | None:
+        """Return a non-executing capability-gap recovery message and actions.
+
+        Recovery only describes next steps; it never grants authority, enables
+        a capability, or executes the proposed action.
+        """
+        if self._tool_dispatcher is None:
+            return None
+        if inspect.getattr_static(self._tool_dispatcher, "recovery_plan", None) is None:
+            return None
+        try:
+            recovery_plan = self._tool_dispatcher.recovery_plan(transcript, user_id=user_id)
+        except Exception:
+            logger.exception("capability recovery planning failed")
+            return None
+        if recovery_plan is None:
+            return None
+        recovery_payload = recovery_plan.to_dict()
+        raw_actions = recovery_payload.get("actions")
+        actions: list[dict[str, object]] = (
+            [
+                {str(key): value for key, value in action.items()}
+                for action in raw_actions
+                if isinstance(action, dict)
+            ]
+            if isinstance(raw_actions, list)
+            else []
+        )
+        emit(EventKind.CAPABILITY_PROGRESS, {"stage": "recovery", "recovery": recovery_payload})
+        emit(
+            EventKind.ACTION_PROGRESS,
+            {"stage": "recovery", "status": "offered", "count": len(actions)},
+        )
+        return str(recovery_plan.message), actions
+
     def _tool_context_for_user(self, user_id: str) -> dict:
         if self._build_tool_context_fn is None:
             return {}
@@ -347,9 +419,12 @@ class ActionDispatcher:
                 is provided.
             ValueError: When the provided identity fails canonical validation.
         """
+        from rex.agents.invocation import current_agent_invocation
         from rex.assistant_errors import IdentityRequiredError
         from rex.identity import validate_user_id
 
+        if current_agent_invocation() is not None:
+            raise PermissionError("agent action routing is unavailable")
         _loop = loop or asyncio.get_running_loop()
         effective_user = active_user_id or user_id
         if effective_user is None:
@@ -464,13 +539,24 @@ class ActionDispatcher:
         # 6. Auto tool dispatch: build pre-LLM tool context string
         _tool_context: str | None = None
         _tool_results: dict[str, Any] = {}
+        _tool_receipts: dict[str, Any] = {}
         _selected_tools: list[Any] = []
         _tool_candidates_found = False
         _timekeeping_handled = False
         _media_handled = False
         _recovery_actions: list[dict[str, object]] = []
         current_info_requested = getattr(intent, "intent_type", None) == "current_info"
-        selection_text = f"web search {transcript}" if current_info_requested else transcript
+        live_weather_requested = bool(_LIVE_WEATHER_PATTERN.search(transcript))
+        live_stock_requested = bool(_LIVE_STOCK_PATTERN.search(transcript))
+        live_info_requested = (
+            current_info_requested or live_weather_requested or live_stock_requested
+        )
+        model_response_kind = classify_non_factual_request(transcript)
+        selection_text = (
+            f"web search {transcript}"
+            if current_info_requested or live_stock_requested
+            else transcript
+        )
         if self._tool_dispatcher is not None:
             exact_route = _select_exact_route(
                 self._active_context_store,
@@ -483,6 +569,7 @@ class ActionDispatcher:
                     success=True,
                     response=exact_route.clarification,
                     actions_taken=["context_clarification"],
+                    requires_evidence=False,
                 )
 
             if exact_route is not None and exact_route.tool_name is not None:
@@ -569,14 +656,35 @@ class ActionDispatcher:
                     if latency_trace is not None:
                         latency_trace.start("tool")
                     try:
-                        _tool_results = await run_blocking(
-                            functools.partial(
-                                self._tool_dispatcher.execute_tools,
-                                _selected_tools,
-                                transcript,
-                                user_id=effective_user,
-                            ),
+                        # Only a genuinely defined method counts (as for
+                        # recovery_plan below): a dynamic attribute proxy must
+                        # not be mistaken for a canonical receipt issuer.
+                        execute_with_receipts = (
+                            getattr(self._tool_dispatcher, "execute_tools_with_receipts", None)
+                            if inspect.getattr_static(
+                                self._tool_dispatcher, "execute_tools_with_receipts", None
+                            )
+                            is not None
+                            else None
                         )
+                        if callable(execute_with_receipts):
+                            _tool_results, _tool_receipts = await run_blocking(
+                                functools.partial(
+                                    execute_with_receipts,
+                                    _selected_tools,
+                                    transcript,
+                                    user_id=effective_user,
+                                ),
+                            )
+                        else:
+                            _tool_results = await run_blocking(
+                                functools.partial(
+                                    self._tool_dispatcher.execute_tools,
+                                    _selected_tools,
+                                    transcript,
+                                    user_id=effective_user,
+                                ),
+                            )
                     finally:
                         if latency_trace is not None:
                             latency_trace.end("tool")
@@ -591,27 +699,88 @@ class ActionDispatcher:
                     )
 
         completion: str | None = None
-        if current_info_requested:
-            search_result = _tool_results.get("web_search")
-            search_failed = (
-                not isinstance(search_result, str)
-                or not search_result.strip()
-                or search_result.startswith("[tool error:")
-                or search_result.startswith("I couldn't reach web_search")
+        response_evidence: ResponseEvidence | None = None
+        response_requires_evidence = False
+        if live_info_requested:
+            tool_name = "weather_now" if live_weather_requested else "web_search"
+            receipt = _tool_receipts.get(tool_name)
+            recovery = (
+                self._recovery_completion(transcript, effective_user, emit)
+                if receipt is None and not _tool_candidates_found
+                else None
             )
-            if search_failed:
+            if recovery is not None:
+                # No executable capability was even available: the specific,
+                # non-executing recovery diagnosis (for example "set
+                # weather_api_key") is more truthful than a generic abstention.
+                completion, _recovery_actions = recovery
+            elif receipt is None:
+                # A request framed as fiction or opinion still contains a live
+                # factual assertion when it asks for current information.  Do
+                # not let that framing preserve a detailed tool-failure reply
+                # as though it were a supported factual response: the
+                # terminal evidence gate must render its canonical abstention.
+                response_requires_evidence = model_response_kind is not None
+                subject = (
+                    "current weather"
+                    if live_weather_requested
+                    else "current stock information" if live_stock_requested else "current news"
+                )
+                settings_area = "Weather" if live_weather_requested else "Web Search"
                 completion = (
-                    "I couldn't verify current news through Web Search, so I won't guess at live "
-                    "events. Check the configured search provider/network and "
-                    "`docs/configuration.md` under Integrations > Web Search."
+                    f"I couldn't verify {subject} through an authorized retrieval, so I won't "
+                    "guess at live information. Check the configured provider/network and "
+                    f"`docs/configuration.md` under Integrations > {settings_area}."
                 )
             else:
-                grounding_rule = (
-                    "CURRENT-INFO GROUNDING: Make current/live factual claims only from the "
-                    "web_search result below. If that result is insufficient, say so instead of "
-                    "supplementing with model memory."
-                )
-                _tool_context = f"{grounding_rule}\n{_tool_context or ''}".strip()
+                # One ledger per turn, bound to the effective requester.  Only
+                # the canonical tool dispatcher may admit a receipt into it.
+                turn_ledger: EvidenceLedger | None = None
+                try:
+                    source_from_receipt = getattr(
+                        self._tool_dispatcher, "source_from_retrieval_receipt", None
+                    )
+                    if not callable(source_from_receipt):
+                        raise ValueError("tool dispatcher cannot project canonical evidence")
+                    turn_ledger = EvidenceLedger(requester_user_id=effective_user)
+                    source = source_from_receipt(
+                        receipt, requester_user_id=effective_user, ledger=turn_ledger
+                    )
+                    if (
+                        not isinstance(source, SourceEvidence)
+                        or source.excerpt is None
+                        or turn_ledger.resolve(source.source_id) is not source
+                    ):
+                        raise ValueError("projected evidence was not admitted to this turn")
+                except (ValueError, TypeError):
+                    # TypeError: a dispatcher that cannot accept the turn ledger
+                    # is not a canonical evidence issuer.  Fail closed.
+                    response_requires_evidence = model_response_kind is not None
+                    subject = (
+                        "current weather"
+                        if live_weather_requested
+                        else "current stock information" if live_stock_requested else "current news"
+                    )
+                    completion = (
+                        f"I couldn't verify {subject} because the live tool result was not a "
+                        "verifiable retrieval receipt, so I won't guess at live information."
+                    )
+                else:
+                    completion = source.excerpt
+                    response_evidence = ResponseEvidence(
+                        sources=[source],
+                        claims=[
+                            FactualClaim(
+                                text=completion,
+                                kind=ClaimKind.OBSERVED,
+                                source_id=source.source_id,
+                                supporting_excerpt=source.excerpt,
+                                current=True,
+                            )
+                        ],
+                        ledger=turn_ledger,
+                    )
+                    response_requires_evidence = True
 
         model_generated = False
 
@@ -619,7 +788,7 @@ class ActionDispatcher:
         if (
             self._ha_bridge is not None
             and self._ha_bridge.enabled
-            and not current_info_requested
+            and not live_info_requested
             and not _timekeeping_handled
             and not _media_handled
             and not mobile_action_context_active()
@@ -683,44 +852,12 @@ class ActionDispatcher:
             and self._tool_dispatcher is not None
             and not _tool_candidates_found
         ):
-            defined_recovery_plan = inspect.getattr_static(
-                self._tool_dispatcher, "recovery_plan", None
-            )
-            if defined_recovery_plan is not None:
-                try:
-                    recovery_plan = self._tool_dispatcher.recovery_plan(
-                        transcript, user_id=effective_user
-                    )
-                except Exception:
-                    logger.exception("capability recovery planning failed")
-                    recovery_plan = None
-                if recovery_plan is not None:
-                    completion = str(recovery_plan.message)
-                    recovery_payload = recovery_plan.to_dict()
-                    raw_actions = recovery_payload.get("actions")
-                    if isinstance(raw_actions, list):
-                        _recovery_actions = [
-                            {str(key): value for key, value in action.items()}
-                            for action in raw_actions
-                            if isinstance(action, dict)
-                        ]
-                    emit(
-                        EventKind.CAPABILITY_PROGRESS,
-                        {
-                            "stage": "recovery",
-                            "recovery": recovery_payload,
-                        },
-                    )
-                    emit(
-                        EventKind.ACTION_PROGRESS,
-                        {
-                            "stage": "recovery",
-                            "status": "offered",
-                            "count": len(_recovery_actions),
-                        },
-                    )
+            recovery = self._recovery_completion(transcript, effective_user, emit)
+            if recovery is not None:
+                completion, _recovery_actions = recovery
 
         # 9. LLM call (if no pre-LLM handler or recovery path produced a completion)
+        _tool_grounding: tuple[str, ...] = ()
         if completion is None:
             model_generated = True
             # Rebuild context with tool_context if auto-dispatch populated it.
@@ -789,14 +926,43 @@ class ActionDispatcher:
                     supports_media_ha_flag = True
                 if supports_media_ha_flag:
                     result_handler_kwargs["allow_ha_postprocess"] = not _media_handled
-                completion = await await_with_cancellation(
-                    self._result_handler.process(
-                        transcript,
-                        completion,
-                        **result_handler_kwargs,
+                with (
+                    record_text_tool_observations() as _text_tool_observations,
+                    record_control_replacements() as _control_replacements,
+                ):
+                    completion = await await_with_cancellation(
+                        self._result_handler.process(
+                            transcript,
+                            completion,
+                            **result_handler_kwargs,
+                        )
                     )
-                )
                 check_cancelled()
+                local_observations = [
+                    observation
+                    for observation in _text_tool_observations
+                    if observation.tool in LOCAL_AUTHORITATIVE_TEXT_TOOLS
+                ]
+                canonical_time = render_time_answer(local_observations)
+                if (
+                    _control_replacements
+                    and completion == _control_replacements[-1]
+                    and completion in CANONICAL_CONTROL_MESSAGES
+                ):
+                    # First-party code substituted its own fixed control
+                    # message during this turn (recorded, not string-matched),
+                    # so the delivered text is not a model claim.
+                    model_generated = False
+                elif canonical_time is not None:
+                    # Rex renders the typed local tool result itself; the
+                    # model's paraphrase and any unverified plugin text are
+                    # not delivered (F1, F2).
+                    completion = canonical_time
+                    model_generated = False
+                    _tool_grounding = tuple(item.line for item in local_observations)
+                # Otherwise the complete delivered body, including any
+                # appended plugin output, stays model_generated and is
+                # validated as a whole by the response evidence gate (F2).
                 emit(
                     EventKind.ACTION_PROGRESS,
                     {"stage": "result_handler", "status": "returned"},
@@ -814,4 +980,8 @@ class ActionDispatcher:
             actions_taken=["llm"] if not completion else ["dispatch"],
             model_generated=model_generated,
             recovery_actions=_recovery_actions,
+            evidence=response_evidence,
+            requires_evidence=response_requires_evidence,
+            model_response_kind=model_response_kind,
+            tool_grounding=_tool_grounding,
         )

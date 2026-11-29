@@ -28,7 +28,9 @@ class DummyPlugin:
         self.initialised = True
 
     def process(self, transcript):
-        return "plugin info"
+        # Plugin output is untrusted and passes the evidence gate only when it
+        # makes no unsupported claim (F2); see test_review_f1_f2_f4_*.
+        return "Let me know if you need more help."
 
     def shutdown(self):
         pass
@@ -58,7 +60,7 @@ def test_assistant_generates_reply(monkeypatch, tmp_path):
     reply = asyncio.run(_run_assistant(assistant))
 
     assert "hello" in reply
-    assert "plugin info" in reply
+    assert "Let me know if you need more help." in reply
     assert any("user:" in call for call in dummy_strategy.calls)
 
 
@@ -376,6 +378,17 @@ def test_chat_tool_request_routes_time_now(monkeypatch, tmp_path):
 
     monkeypatch.setattr(assistant_module, "LanguageModel", DummyLanguageModel)
 
+    # A fixed clock keeps the reply grounded in the actual routed tool result;
+    # the FCT-01 gate rejects a model time that the tool did not report.
+    def fixed_clock(*args, **kwargs):
+        return {
+            "local_time": "2026-03-20 01:37",
+            "date": "2026-03-20",
+            "timezone": "America/Chicago",
+        }
+
+    monkeypatch.setattr("rex.openclaw.tool_executor.execute_tool", fixed_clock)
+
     asst = assistant_module.Assistant(transcripts_dir=tmp_path, user_id="default")
     reply = asyncio.run(asst.generate_reply("Please check the clock for Dallas."))
 
@@ -393,14 +406,14 @@ def test_generate_reply_freeform_uses_structured_messages(monkeypatch, tmp_path)
         def generate(self, prompt=None, *, messages=None, config=None, max_tool_rounds=3):
             captured["prompt"] = prompt
             captured["messages"] = messages
-            return "normal reply"
+            return "Sure, how can I help?"
 
     monkeypatch.setattr(assistant_module, "LanguageModel", DummyLanguageModel)
 
     asst = assistant_module.Assistant(transcripts_dir=tmp_path, user_id="default")
     reply = asyncio.run(asst.generate_reply("Tell me something simple."))
 
-    assert reply == "normal reply"
+    assert reply == "Sure, how can I help?"
     assert captured["prompt"] is None
     messages = captured["messages"]
     assert isinstance(messages, list)
@@ -422,7 +435,7 @@ def test_stream_reply_freeform_uses_structured_messages(monkeypatch, tmp_path):
         def generate(self, prompt=None, *, messages=None, config=None, **kwargs):
             captured["prompt"] = prompt
             captured["messages"] = messages
-            return "normal reply"
+            return "Sure, how can I help?"
 
         def stream(self, *args, **kwargs):
             raise AssertionError("verified streaming must not expose raw provider tokens")
@@ -436,7 +449,7 @@ def test_stream_reply_freeform_uses_structured_messages(monkeypatch, tmp_path):
 
     chunks = asyncio.run(collect())
 
-    assert chunks == ["normal reply"]
+    assert chunks == ["Sure, how can I help?"]
     assert captured["prompt"] is None
     messages = captured["messages"]
     assert isinstance(messages, list)
@@ -604,9 +617,14 @@ def test_generate_reply_biographical_created_text_is_not_action_claim(monkeypatc
 def test_stream_reply_buffers_tool_request_until_resolved(monkeypatch, tmp_path):
     class StreamingToolLanguageModel:
         def __init__(self, *args, **kwargs):
-            pass
+            self.calls = 0
 
         def generate(self, *args, **kwargs):
+            # Streaming is delivery-only: the canonical pipeline generates the
+            # completion, so the tool request must come from that call.
+            self.calls += 1
+            if self.calls == 1:
+                return 'TOOL_REQUEST: {"tool": "time_now", "args": {"location": "New York, NY"}}'
             return "It's 9:00 AM in New York."
 
         def stream(self, *args, **kwargs):
@@ -636,7 +654,11 @@ def test_stream_reply_buffers_tool_request_until_resolved(monkeypatch, tmp_path)
 
     chunks = asyncio.run(collect())
 
-    assert chunks == ["It's 9:00 AM in New York."]
+    # Rex renders the typed time result itself; model prose about it is not
+    # delivered (F1).
+    assert chunks == [
+        "It is 9:00 AM on Wednesday, April 22, 2026 in New York, NY (America/New_York)."
+    ]
     assert "TOOL_REQUEST" not in "".join(chunks)
 
 

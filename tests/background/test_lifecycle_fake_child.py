@@ -30,6 +30,20 @@ def _wait_for(predicate, timeout: float = 10.0) -> bool:
     return predicate()
 
 
+def _read_published_json(path: Path) -> dict[str, object] | None:
+    """Return a complete published snapshot, tolerating a concurrent replace.
+
+    The fixture deliberately replaces health files atomically.  Windows can
+    nevertheless expose a brief sharing or not-found race to a reader between
+    its existence check and open, so the polling assertion must treat that as
+    "not ready" rather than as a child-process failure.
+    """
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, PermissionError, OSError, json.JSONDecodeError):
+        return None
+
+
 def test_fake_core_writes_valid_endpoint_and_exits_on_stop_file(tmp_path: Path) -> None:
     paths = BackgroundPaths.from_runtime_root(tmp_path)
     process = subprocess.Popen([PYTHON, str(FIXTURE), "core", str(tmp_path)])
@@ -55,8 +69,15 @@ def test_fake_voice_agent_publishes_ready_heartbeat_and_exits_on_stop_file(
     paths = BackgroundPaths.from_runtime_root(tmp_path)
     process = subprocess.Popen([PYTHON, str(FIXTURE), "voice_agent", str(tmp_path)])
     try:
-        assert _wait_for(lambda: paths.voice_agent_health_file.exists())
-        payload = json.loads(paths.voice_agent_health_file.read_text(encoding="utf-8"))
+        payload: dict[str, object] | None = None
+
+        def _ready_snapshot_exists() -> bool:
+            nonlocal payload
+            payload = _read_published_json(paths.voice_agent_health_file)
+            return payload is not None
+
+        assert _wait_for(_ready_snapshot_exists)
+        assert payload is not None
         assert payload["component"] == "voice_agent"
         assert payload["state"] == "ready"
         assert payload["pid"] == process.pid
@@ -64,8 +85,8 @@ def test_fake_voice_agent_publishes_ready_heartbeat_and_exits_on_stop_file(
         first_observed_at = payload["observed_at"]
 
         def _heartbeat_advanced() -> bool:
-            current = json.loads(paths.voice_agent_health_file.read_text(encoding="utf-8"))
-            return current["observed_at"] > first_observed_at
+            current = _read_published_json(paths.voice_agent_health_file)
+            return current is not None and current["observed_at"] > first_observed_at
 
         assert _wait_for(_heartbeat_advanced, timeout=5.0)
 

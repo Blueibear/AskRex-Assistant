@@ -1,6 +1,25 @@
 import { app, shell, BrowserWindow } from 'electron'
 import { join } from 'path'
+import { pathToFileURL } from 'node:url'
 import { is } from '@electron-toolkit/utils'
+
+const rendererFile = join(__dirname, '../renderer/index.html')
+
+function devRendererUrl(): string | undefined {
+  return is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined
+}
+
+export function isTrustedRendererUrl(url: string): boolean {
+  try {
+    const actual = new URL(url)
+    const expected = new URL(devRendererUrl() ?? pathToFileURL(rendererFile))
+    actual.hash = ''
+    expected.hash = ''
+    return actual.href === expected.href
+  } catch {
+    return false
+  }
+}
 
 export function createWindow(): BrowserWindow {
   const appIconPath = app.isPackaged
@@ -29,10 +48,11 @@ export function createWindow(): BrowserWindow {
     return { action: 'deny' }
   })
 
-  if (is.dev && process.env['ELECTRON_RENDERER_URL']) {
-    mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
+  const devUrl = devRendererUrl()
+  if (devUrl) {
+    mainWindow.loadURL(devUrl)
   } else {
-    mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+    mainWindow.loadFile(rendererFile)
   }
 
   return mainWindow

@@ -75,13 +75,19 @@ def cmd_notify(args: argparse.Namespace) -> int:
             metadata=metadata,
         )
 
-        notifier.send(notification)
+        try:
+            notifier.send(notification)
+        except OSError:
+            print("AskRex could not save the notification queue.")
+            return 1
 
         if notification.priority == "urgent":
             next_channel = channel_list[1] if len(channel_list) > 1 else "email"
             escalation_manager.track_notification(notification, next_channel)
 
-        print("Notification sent successfully")
+        print(
+            "Notification queued" if notification.priority == "digest" else "Notification submitted"
+        )
         print(f"  ID: {notification.id}")
         print(f"  Priority: {notification.priority}")
         print(f"  Channels: {', '.join(channel_list)}")
@@ -89,7 +95,14 @@ def cmd_notify(args: argparse.Namespace) -> int:
         return 0
 
     if subcommand == "list-digests":
-        digests = notifier.list_digests()
+        if user_id is None:
+            print("Select a Rex profile to list queued notifications.")
+            return 1
+        try:
+            digests = notifier.list_digests(owner_user_id=user_id)
+        except OSError:
+            print("AskRex could not read the notification queue.")
+            return 1
 
         if not digests or all(len(q) == 0 for q in digests.values()):
             print("No queued digest notifications.")
@@ -121,11 +134,18 @@ def cmd_notify(args: argparse.Namespace) -> int:
         return 0
 
     if subcommand == "flush-digests":
+        if user_id is None:
+            print("Select a Rex profile to flush queued notifications.")
+            return 1
         channel = args.channel
-        count = notifier.flush_digests(channel=channel)
+        try:
+            count = notifier.flush_digests(channel=channel, owner_user_id=user_id)
+        except OSError:
+            print("AskRex could not confirm the notification queue update.")
+            return 1
 
         if count == 0:
-            print("No digest notifications to flush.")
+            print("No digest batches were dispatched. Undelivered notifications stay queued.")
         else:
             if channel:
                 print(f"Flushed digest queue for channel: {channel}")
@@ -134,8 +154,11 @@ def cmd_notify(args: argparse.Namespace) -> int:
         return 0
 
     if subcommand == "ack":
+        if user_id is None:
+            print("Select a Rex profile to acknowledge notifications.")
+            return 1
         notification_id = args.notification_id
-        if escalation_manager.acknowledge(notification_id):
+        if escalation_manager.acknowledge(notification_id, owner_user_id=user_id):
             print(f"Acknowledged notification: {notification_id}")
             return 0
         print(f"Notification not found or already acknowledged: {notification_id}")
@@ -238,14 +261,14 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     notify_list_digests = notify_subparsers.add_parser(
         "list-digests",
         help="List queued digest notifications",
-        description="Show all notifications queued for digest delivery.",
+        description="Show notifications queued for the selected profile.",
     )
     notify_list_digests.set_defaults(func=_cli().cmd_notify, notify_command="list-digests")
 
     notify_flush = notify_subparsers.add_parser(
         "flush-digests",
         help="Flush digest queues",
-        description="Send all queued digest notifications immediately.",
+        description="Send queued digest notifications for the selected profile.",
     )
     notify_flush.add_argument(
         "--channel", type=str, help="Specific channel to flush (default: all)"

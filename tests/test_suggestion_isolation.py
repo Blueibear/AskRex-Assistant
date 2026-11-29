@@ -78,7 +78,7 @@ class TestPendingIsolation:
         # Alice's pending suggestion is untouched and still accepted by her
         assert engine.has_pending("alice")
         assert not (tmp_path / "automations.json").exists()
-        assert "set that up" in engine.handle_yes("alice").lower()
+        assert "draft" in engine.handle_yes("alice").lower()
 
     def test_user_b_dismiss_does_not_consume_user_a_pending(self, tmp_path: Path) -> None:
         engine = _make_engine(tmp_path)
@@ -283,9 +283,12 @@ class TestRouterIntercept:
 
 class TestResponseBuilderScoping:
     def _build(self, engine: SuggestionEngine, user_id: str | None):
+        from rex.actions.dispatcher import ActionResult
+
         rb = ResponseBuilder(suggestion_engine=engine)
-        action_result = MagicMock()
-        action_result.response = "Done."
+        # A real non-factual control result: a MagicMock would report a truthy
+        # requires_evidence attribute and trip the FCT-01 fail-closed gate.
+        action_result = ActionResult(success=True, response="Done.")
         return rb.build(action_result, None, transcript="hi", user_id=user_id)
 
     def test_owner_sees_pending_suggestion(self, tmp_path: Path) -> None:

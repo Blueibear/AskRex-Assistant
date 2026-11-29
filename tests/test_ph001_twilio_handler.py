@@ -205,6 +205,49 @@ def test_inbound_sms_503_when_not_configured(monkeypatch: pytest.MonkeyPatch) ->
     assert resp.status_code == 503
 
 
+@pytest.mark.parametrize("channel", ["gather", "sms"])
+def test_reply_keeps_foreground_busy_through_local_delivery(
+    app_client, tmp_path, monkeypatch, channel
+):
+    from rex import assistant, config, identity
+    from rex.runtime import foreground
+    from rex.telephony import twilio_handler
+
+    activity = foreground.ForegroundActivity(tmp_path)
+    old_idle = activity.capture_idle()
+    assert old_idle is not None
+    stages = []
+
+    class SyntheticAssistant:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def generate_reply(self, _text):
+            stages.append(("generate", activity.capture_idle() is None))
+            return "Synthetic reply"
+
+    def deliver(*_args, **_kwargs):
+        stages.append(("deliver", activity.capture_idle() is None))
+        return "<Response/>"
+
+    monkeypatch.setattr(foreground, "configured_foreground_activity", lambda: activity)
+    monkeypatch.setattr(twilio_handler, "_validate_twilio_signature", lambda _token: True)
+    monkeypatch.setattr(config, "load_config", lambda: object())
+    monkeypatch.setattr(identity, "resolve_entrypoint_user_id", lambda _cfg: "fixture")
+    monkeypatch.setattr(assistant, "Assistant", SyntheticAssistant)
+    monkeypatch.setattr(twilio_handler, "_send_sms", deliver)
+    monkeypatch.setattr(twilio_handler, "_build_gather_twiml", deliver)
+
+    response = app_client.post(
+        f"/telephony/inbound/{channel}",
+        data={"SpeechResult": "Hello", "Body": "Hello", "From": "+15559990000"},
+    )
+    assert response.status_code == 200
+    assert stages == [("generate", True), ("deliver", True)]
+    assert not old_idle()
+    assert activity.capture_idle() is not None
+
+
 # ---------------------------------------------------------------------------
 # Inbound voicemail route
 # ---------------------------------------------------------------------------

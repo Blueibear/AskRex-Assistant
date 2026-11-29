@@ -65,6 +65,29 @@ def test_setup_calendar_job():
     assert call_kwargs["job_id"] == "calendar_sync"
 
 
+def test_scheduled_email_check_omits_owner_and_provider_error(monkeypatch, caplog):
+    from rex.email_accounts import EmailAccountResolver
+    from rex.integrations import _setup
+
+    scheduler = _make_mock_scheduler()
+    monkeypatch.setattr(_setup, "get_scheduler", lambda: scheduler)
+    resolver = MagicMock()
+    resolver.configured_user_ids.return_value = ["private-owner-a", "private-owner-b"]
+    monkeypatch.setattr(EmailAccountResolver, "load", lambda: resolver)
+    service = MagicMock()
+    service.fetch_unread.side_effect = [RuntimeError("private-provider-response"), []]
+    monkeypatch.setattr(_setup, "get_email_service", lambda: service)
+
+    _setup.setup_email_job()
+    callback = scheduler.register_callback.call_args.args[1]
+    callback(None)
+
+    assert service.fetch_unread.call_count == 2
+    assert "RuntimeError" in caplog.text
+    assert "private-provider-response" not in caplog.text
+    assert "private-owner" not in caplog.text
+
+
 def test_setup_default_event_handlers():
     """setup_default_event_handlers subscribes to email.unread and calendar.update via EventBridge."""
     from rex.integrations._setup import setup_default_event_handlers
@@ -93,7 +116,6 @@ def test_initialize_scheduler_system_no_start():
         patch("rex.integrations._setup.get_event_bus", return_value=mock_event_bus),
         patch("rex.openclaw.event_bridge.EventBridge", return_value=mock_bridge),
         patch("rex.integrations._setup.get_email_service", side_effect=RuntimeError("no email")),
-        patch("rex.integrations._setup.get_calendar_service", side_effect=RuntimeError("no cal")),
         patch("rex.integrations._setup._try_register_retention_jobs"),
     ):
         initialize_scheduler_system(start_scheduler=False)

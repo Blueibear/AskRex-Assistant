@@ -5,6 +5,12 @@ Matrix rows: SSE-001..SSE-004, SSE-006, SSE-008, SSE-009.
 
 from __future__ import annotations
 
+import asyncio
+import threading
+from contextvars import ContextVar
+
+from rex.mobile_api.chat import MobileChatService
+from rex.runtime.foreground import ForegroundActivity
 from tests.mobile_api.conftest import (
     auth_header,
     chat_payload,
@@ -18,6 +24,63 @@ def _authed(client, username: str = "james", password: str = "pw-123456") -> tup
     user_id = create_user(username, password)
     tokens = paired_login_tokens(client, username, password)
     return user_id, auth_header(tokens["access_token"])
+
+
+def test_sse_disconnect_keeps_foreground_lease_until_executor_drains(
+    client, services, tmp_path
+) -> None:
+    foreground = services.foreground = ForegroundActivity(tmp_path)
+    idle = foreground.capture_idle()
+    assert idle is not None
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+    generator_closed = threading.Event()
+    observations: list[bool] = []
+    stream_marker: ContextVar[bool] = ContextVar("stream_marker")
+
+    def work() -> None:
+        worker_started.set()
+        release_worker.wait(timeout=5)
+
+    class Assistant:
+        async def stream_reply(self, message, **kwargs):
+            token = stream_marker.set(True)
+            worker = asyncio.create_task(asyncio.to_thread(work))
+            try:
+                while not worker_started.is_set():
+                    await asyncio.sleep(0.001)
+                yield "first"
+            finally:
+                worker.cancel()
+                stream_marker.reset(token)
+                generator_closed.set()
+
+    services.chat_service = MobileChatService(Assistant)
+    _, headers = _authed(client)
+    payload = chat_payload()
+    response = client.post("/mobile/chat/stream", json=payload, headers=headers)
+
+    def observe_cleanup() -> None:
+        try:
+            observations.append(generator_closed.wait(timeout=5))
+            observations.append(foreground.capture_idle() is None)
+        finally:
+            release_worker.set()
+
+    observer = threading.Thread(target=observe_cleanup)
+    observer.start()
+    try:
+        while_streaming = foreground.capture_idle() is None
+        assert b"first" in next(iter(response.response))
+    finally:
+        response.close()
+        observer.join(timeout=6)
+
+    assert while_streaming and not idle()
+    assert observations == [True, True]
+    assert foreground.capture_idle() is not None
+    replay = client.post("/mobile/chat/stream", json=payload, headers=headers)
+    assert replay.status_code == 500
 
 
 class TestSseGrammar:

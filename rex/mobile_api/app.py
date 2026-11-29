@@ -17,15 +17,20 @@ from rex.mobile_api import errors as merr
 from rex.mobile_api.db import migrate_users_db
 from rex.mobile_api.errors import install_mobile_error_handlers
 from rex.mobile_api.routes import (
+    build_attachments_blueprint,
+    build_audit_history_blueprint,
     build_auth_blueprint,
     build_chat_blueprint,
     build_home_blueprint,
+    build_notifications_blueprint,
     build_pairing_blueprint,
-    build_scaffolds_blueprint,
+    build_reminders_blueprint,
     build_settings_blueprint,
     build_status_blueprint,
     build_strong_auth_blueprint,
+    build_tasks_blueprint,
     build_voice_blueprint,
+    build_workflows_blueprint,
 )
 from rex.mobile_api.services import MobileApiServices
 from rex.mobile_api.tls import MobileTlsConfigurationError, host_is_loopback
@@ -141,6 +146,11 @@ def create_mobile_app(
         if request_id:
             response.headers["X-Request-ID"] = request_id
         response.headers["X-AskRex-API-Version"] = cfg.api_version
+        if request.path == "/mobile/status/detail":
+            # The private status response, including a denial/error envelope,
+            # must never be stored or reused across authenticated principals.
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Vary"] = "Authorization"
         return response
 
     app.register_blueprint(build_status_blueprint(services))
@@ -149,9 +159,14 @@ def create_mobile_app(
     app.register_blueprint(build_strong_auth_blueprint(services))
     app.register_blueprint(build_home_blueprint(services))
     app.register_blueprint(build_chat_blueprint(services, limiter))
+    app.register_blueprint(build_attachments_blueprint(services, limiter))
     app.register_blueprint(build_voice_blueprint(services, limiter))
     app.register_blueprint(build_settings_blueprint(services))
-    app.register_blueprint(build_scaffolds_blueprint(services))
+    app.register_blueprint(build_notifications_blueprint(services))
+    app.register_blueprint(build_reminders_blueprint(services))
+    app.register_blueprint(build_audit_history_blueprint(services))
+    app.register_blueprint(build_tasks_blueprint(services))
+    app.register_blueprint(build_workflows_blueprint(services))
 
     ws_registered = register_websocket(app, services)
     services.websocket_registered = ws_registered

@@ -216,6 +216,46 @@ def test_verification_required_mutation_fails_closed_on_completed_only_result() 
     assert result.success is False
 
 
+@pytest.mark.parametrize("receipt", ["exact", "status_only", "wrong_action", "wrong_plan"])
+def test_dependency_requires_exact_action_evidence(receipt: str) -> None:
+    calls = []
+
+    def dispatch(name, args, context):
+        calls.append(name)
+        if name != "write":
+            return _result(name, "completed", plan_id=context["plan_id"])
+        if receipt == "status_only":
+            return ToolResult(success=True, status="verified", request_id=context["request_id"])
+        action = "earlier-write" if receipt == "wrong_action" else context["request_id"]
+        plan = "earlier-plan" if receipt == "wrong_plan" else context["plan_id"]
+        return _result(action, "verified", plan_id=plan)
+
+    graph = ActionGraph(
+        plan_id="exact-evidence",
+        nodes=(
+            ActionNode("grandchild", "grandchild", dependencies=("child",)),
+            ActionNode("child", "child", dependencies=("write",)),
+            ActionNode("write", "write", operation=ToolOperation.MUTATION),
+        ),
+    )
+    operations = dict.fromkeys(("child", "grandchild"), ToolOperation.READ)
+    operations["write"] = ToolOperation.MUTATION
+    result = ActionGraphExecutor(
+        SimpleNamespace(dispatch=dispatch), operation_resolver=operations.__getitem__
+    ).execute(graph)
+
+    if receipt == "exact":
+        assert calls == ["write", "child", "grandchild"]
+        assert result.success
+    else:
+        assert calls == ["write"]
+        assert result.records["write"].lifecycle.state is ActionState.UNVERIFIED
+        assert result.records["write"].tool_result is None
+        assert result.records["child"].blocked_reason is not None
+        assert result.records["grandchild"].blocked_reason is not None
+        assert not result.success
+
+
 def test_real_dispatcher_rechecks_confirmation_and_permissions(monkeypatch) -> None:
     monkeypatch.setattr(
         "rex.tools.execution.get_audit_logger",

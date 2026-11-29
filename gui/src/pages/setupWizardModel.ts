@@ -1,10 +1,17 @@
-import type { SetupCompletePayload, TurnStatusUpdate, VoiceTranscriptEntry } from '../types/ipc'
+import type {
+  SetupCompletePayload,
+  TurnStatusUpdate,
+  VoiceTranscriptEntry,
+  WakeWordInfo
+} from '../types/ipc'
 
 export interface SetupFormData {
   username: string
   password: string
   llmProvider: string
   llmApiKey: string
+  openaiBaseUrl?: string
+  openaiModel?: string
   ttsProvider: string
   ttsVoiceId?: string
   microphoneDeviceIndex?: number | null
@@ -19,6 +26,17 @@ export interface SetupFormData {
 
 export interface SetupSubmissionOptions {
   deferHomeAssistant?: boolean
+}
+
+export function resolveSetupWakeWordId(
+  available: readonly Pick<WakeWordInfo, 'id'>[],
+  requestedId: string
+): string {
+  return available.some((wakeWord) => wakeWord.id === requestedId) ? requestedId : ''
+}
+
+export function hasWakeWordSample(wakeWord: WakeWordInfo | undefined): boolean {
+  return wakeWord?.has_sample === true
 }
 
 export type VoiceVerificationStage = 'wake' | 'capture' | 'stt' | 'turn' | 'tts' | 'playback'
@@ -169,6 +187,14 @@ export function buildSetupSubmission(
 
   if (data.llmApiKey) {
     submission.llm_api_key = data.llmApiKey
+  }
+
+  if (data.llmProvider === 'lmstudio' && data.openaiBaseUrl?.trim()) {
+    submission.openai_base_url = data.openaiBaseUrl.trim()
+  }
+
+  if (data.llmProvider === 'lmstudio' && data.openaiModel?.trim()) {
+    submission.openai_model = data.openaiModel.trim()
   }
 
   if (deferHA || options?.deferHomeAssistant === false) {

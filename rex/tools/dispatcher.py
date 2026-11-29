@@ -14,8 +14,17 @@ the current ``execute_tools()`` API is preserved for backward compatibility.
 from __future__ import annotations
 
 import logging
+import sys
 import time
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from hashlib import sha256
+from threading import Lock
 from typing import Any
+from urllib.parse import urlparse
+from weakref import ref
 
 from rex.capabilities.recovery import (
     CapabilityGapResolver,
@@ -44,6 +53,29 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT: float = 10.0
 
+# Outstanding (issued but not yet projected) receipts per dispatcher.  The
+# bound keeps a long-lived dispatcher from growing without limit when a caller
+# never projects a receipt; the oldest outstanding receipts expire first.
+_MAX_OUTSTANDING_RECEIPTS: int = 256
+
+
+@dataclass(frozen=True, slots=True)
+class _CanonicalRetrievalReceipt:
+    """A dispatcher-local, single-use receipt for a completed canonical retrieval.
+
+    A receipt is data, not authority: projection succeeds only when this exact
+    object is still outstanding in the issuing dispatcher, was issued for the
+    same requester, and is admitted into that requester's per-turn
+    ``EvidenceLedger``.  Projection consumes the receipt, so it cannot be
+    replayed into a later turn or another user's response.
+    """
+
+    tool_name: str
+    output: Any
+    request_id: str | None
+    retrieved_at: datetime
+    requester_user_id: str | None
+
 
 class ToolDispatcher:
     """Select and execute tools from a registry.
@@ -69,6 +101,8 @@ class ToolDispatcher:
         *,
         mcp_candidates: tuple[ExternalCapabilityCandidate, ...] = (),
         openapi_candidates: tuple[ExternalCapabilityCandidate, ...] = (),
+        retrieval_clock: Callable[[], datetime] | None = None,
+        private_retrieval_handler: Callable[..., Any] | None = None,
     ) -> None:
         self._registry = registry
         self._config = config
@@ -80,6 +114,68 @@ class ToolDispatcher:
             config=config,
             candidate_filter=self._tool_candidate_enabled,
         )
+        # Retrieval records remain data.  A receipt is issued only after the
+        # canonical lifecycle has run and is retained in this dispatcher's
+        # identity ledger.  Do not expose an issuer/projection factory from
+        # rex.evidence: ordinary producers must not register metadata.
+        from rex.evidence import (  # noqa: PLC0415
+            PrivateRetrievalRecord,
+            WeatherRetrievalRecord,
+            WebSearchRetrievalRecord,
+        )
+        from rex.openclaw.tools.weather_tool import (
+            weather_now as _canonical_weather_handler,  # noqa: PLC0415
+        )
+        from rex.tools.registry import _web_search_handler  # noqa: PLC0415
+
+        outstanding: OrderedDict[int, _CanonicalRetrievalReceipt] = OrderedDict()
+        receipts_lock = Lock()
+        issuer = ref(self)
+        canonical_dispatch = _CANONICAL_DISPATCH_CODE
+
+        def issue_receipt(receipt: _CanonicalRetrievalReceipt) -> None:
+            caller = sys._getframe(1)
+            if (
+                caller.f_code is not canonical_dispatch
+                or caller.f_locals.get("self") is not issuer()
+            ):
+                raise PermissionError("retrieval receipts are issued only by canonical dispatch")
+            with receipts_lock:
+                outstanding[id(receipt)] = receipt
+                if len(outstanding) > _MAX_OUTSTANDING_RECEIPTS:
+                    outstanding.popitem(last=False)
+
+        def consume_receipt(
+            receipt: Any, requester_user_id: str | None
+        ) -> _CanonicalRetrievalReceipt:
+            with receipts_lock:
+                canonical = outstanding.get(id(receipt))
+                if canonical is None or canonical is not receipt:
+                    raise ValueError("evidence requires a canonical retrieval receipt")
+                if canonical.requester_user_id != requester_user_id:
+                    raise ValueError("retrieval receipt is not authorized for this requester")
+                del outstanding[id(receipt)]
+                return canonical
+
+        # Keep the live receipt store private to this dispatcher's lifecycle.
+        self.__issue_receipt = issue_receipt
+        self.__consume_receipt = consume_receipt
+        # Ledger admission is confined to the receipt projection method below.
+        # There is no module/class registry: ordinary producers have no
+        # callable that upgrades their SourceEvidence to canonical provenance.
+        self._web_search_retrieval_record_type = WebSearchRetrievalRecord
+        self._weather_retrieval_record_type = WeatherRetrievalRecord
+        self._canonical_web_search_handler = _web_search_handler
+        # A tool name is routing metadata, not provenance. Only the
+        # provider-backed built-in weather handler may create a receipt.
+        self._canonical_weather_handler = _canonical_weather_handler
+        # The reader is injected by the owner-authorized private retrieval
+        # boundary.  It must apply its own document/source policy before
+        # returning a PrivateRetrievalRecord; a same-name registry handler is
+        # deliberately insufficient.
+        self._canonical_private_retrieval_handler = private_retrieval_handler
+        self._private_retrieval_record_type = PrivateRetrievalRecord
+        self._retrieval_clock = retrieval_clock or (lambda: datetime.now(UTC))
         self._gap_resolver = CapabilityGapResolver(
             registry.capability_registry,
             mcp_candidates=mcp_candidates,
@@ -209,7 +305,18 @@ class ToolDispatcher:
         Returns:
             Dict mapping tool name to its result (or error/timeout string).
         """
+        return self.execute_tools_with_receipts(tools, message, user_id=user_id)[0]
+
+    def execute_tools_with_receipts(
+        self, tools: list[Tool], message: str, *, user_id: str | None = None
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Execute tools and retain canonical execution receipts for retrievals.
+
+        Compatibility callers use :meth:`execute_tools`; the ActionDispatcher
+        uses this method when it must convert a live tool result into evidence.
+        """
         results: dict[str, Any] = {}
+        receipts: dict[str, Any] = {}
         for tool in tools:
             start = time.monotonic()
             result = self.dispatch(
@@ -226,13 +333,15 @@ class ToolDispatcher:
             )
             if result.success:
                 results[tool.name] = result.output
+                if getattr(result, "retrieval_receipt", None) is not None:
+                    receipts[tool.name] = result.retrieval_receipt
             elif result.error == "Execution timed out":
                 results[tool.name] = f"I couldn't reach {tool.name} in time"
             else:
                 results[tool.name] = (
                     f"[tool error: {result.detail or result.error or 'unknown error'}]"
                 )
-        return results
+        return results, receipts
 
     def dispatch(
         self,
@@ -263,6 +372,15 @@ class ToolDispatcher:
         if tool is None:
             return ToolResult(success=False, error=f"Unknown tool: {name!r}")
 
+        from rex.agents.invocation import current_agent_invocation
+
+        if current_agent_invocation() is not None and (
+            tool.operation != "read" or tool.risk != "safe"
+        ):
+            return ToolResult(
+                success=False, status="denied", error="Agent tool policy denied dispatch"
+            )
+
         from rex.mobile_api.action_context import authorized_mobile_tool  # noqa: PLC0415
 
         available = self._config is None or tool in self._registry.available_tools(self._config)
@@ -272,14 +390,162 @@ class ToolDispatcher:
             operation=getattr(tool, "operation", None),
             arguments=args,
         ):
-            return ToolExecutionLifecycle().execute(
+            result = ToolExecutionLifecycle().execute(
                 tool,
                 args,
                 context,
                 timeout_seconds=self._timeout_seconds,
                 available=available,
                 runtime_config=self._config,
+                agent_registry=self._registry,
             )
+        receipt_output: Any | None = None
+        if (
+            result.success
+            and tool.name == "weather_now"
+            and tool.handler is self._canonical_weather_handler
+            and isinstance(result.output, dict)
+        ):
+            try:
+                receipt_output = self._weather_retrieval_record_type.from_provider(result.output)
+            except ValueError:
+                logger.warning("tool_dispatcher: canonical weather output was not evidence-safe")
+        elif result.success and (
+            tool.name == "web_search"
+            and tool.handler is self._canonical_web_search_handler
+            and isinstance(result.output, self._web_search_retrieval_record_type)
+        ):
+            receipt_output = result.output
+        elif result.success and (
+            tool.name == "private_document_search"
+            and tool.handler is self._canonical_private_retrieval_handler
+            and isinstance(result.output, self._private_retrieval_record_type)
+            and result.output.owner_user_id == (context or {}).get("user_id")
+        ):
+            receipt_output = result.output
+        if receipt_output is not None:
+            requester = (context or {}).get("user_id")
+            receipt = _CanonicalRetrievalReceipt(
+                tool_name=tool.name,
+                output=receipt_output,
+                request_id=result.request_id,
+                retrieved_at=self._retrieval_clock(),
+                requester_user_id=requester if isinstance(requester, str) else None,
+            )
+            self.__issue_receipt(receipt)
+            result.retrieval_receipt = receipt
+        return result
+
+    def source_from_retrieval_receipt(
+        self,
+        receipt: Any,
+        *,
+        requester_user_id: str | None = None,
+        ledger: Any = None,
+    ) -> Any:
+        """Consume a receipt issued by this dispatcher into the turn's ledger.
+
+        Fails closed for a look-alike receipt, a receipt from another
+        dispatcher, an already-consumed receipt, a receipt issued for another
+        requester, a ledger bound to another requester, or a missing ledger.
+        Private receipts additionally require the same owner-authorized reader
+        and requester identity that produced the retrieval.
+        """
+        from rex.evidence import (  # noqa: PLC0415
+            EvidenceLedger,
+            PrivateRetrievalRecord,
+            SourceEvidence,
+            TrustLevel,
+            VerificationStatus,
+            WeatherRetrievalRecord,
+            WebSearchRetrievalRecord,
+        )
+
+        if not isinstance(ledger, EvidenceLedger):
+            raise ValueError("evidence requires the current turn's evidence ledger")
+        if ledger.requester_user_id != requester_user_id:
+            raise ValueError("evidence ledger is not bound to this requester")
+        canonical = self.__consume_receipt(receipt, requester_user_id)
+
+        def project_source(source: SourceEvidence) -> SourceEvidence:
+            return ledger._admit(source)
+
+        if canonical.tool_name == "web_search":
+            if not isinstance(canonical.output, WebSearchRetrievalRecord):
+                raise ValueError("web-search receipt has no provider-bound retrieval record")
+            web_record = canonical.output
+            digest = sha256(
+                (
+                    f"web_search\0{web_record.locator}\0{web_record.title}\0{web_record.excerpt}"
+                    f"\0{canonical.retrieved_at.isoformat()}\0{canonical.request_id or ''}"
+                ).encode()
+            ).hexdigest()
+            return project_source(
+                SourceEvidence(
+                    source_id=f"web_search:{digest}",
+                    locator=web_record.locator,
+                    title=web_record.title,
+                    publisher=web_record.publisher
+                    or urlparse(web_record.locator).hostname
+                    or "unknown",
+                    retrieved_at=canonical.retrieved_at,
+                    excerpt=web_record.excerpt,
+                    record_key=canonical.request_id or digest,
+                    trust_level=TrustLevel.THIRD_PARTY,
+                    verification_status=VerificationStatus.RETRIEVED,
+                )
+            )
+        if canonical.tool_name == "weather_now":
+            if not isinstance(canonical.output, WeatherRetrievalRecord):
+                raise ValueError("weather receipt has no structured provider record")
+            weather_record = canonical.output
+            excerpt = (
+                f"Weather in {weather_record.city}: {weather_record.description}, {weather_record.temp_f} F / "
+                f"{weather_record.temp_c} C, humidity {weather_record.humidity}%, wind {weather_record.wind_mph} mph"
+            )
+            record_key = canonical.request_id or sha256(excerpt.encode()).hexdigest()
+            return project_source(
+                SourceEvidence(
+                    source_id=f"weather_now:{record_key}",
+                    locator=f"local:tool-receipt/weather_now/{record_key}",
+                    title=f"OpenWeatherMap current weather for {weather_record.city}",
+                    publisher="OpenWeatherMap",
+                    retrieved_at=canonical.retrieved_at,
+                    excerpt=excerpt,
+                    record_key=record_key,
+                    trust_level=TrustLevel.FIRST_PARTY,
+                    verification_status=VerificationStatus.RETRIEVED,
+                )
+            )
+        if canonical.tool_name == "private_document_search":
+            if not isinstance(canonical.output, PrivateRetrievalRecord):
+                raise ValueError("private receipt has no authorized retrieval record")
+            private_record = canonical.output
+            if requester_user_id != private_record.owner_user_id:
+                raise ValueError("private retrieval receipt is not authorized for this requester")
+            digest = sha256(
+                (
+                    f"private_document_search\0{private_record.locator}\0{private_record.title}\0{private_record.excerpt}"
+                    f"\0{private_record.owner_user_id}\0{canonical.retrieved_at.isoformat()}"
+                ).encode()
+            ).hexdigest()
+            return project_source(
+                SourceEvidence(
+                    source_id=f"private_document_search:{digest}",
+                    locator=private_record.locator,
+                    title=private_record.title,
+                    publisher=private_record.publisher,
+                    retrieved_at=canonical.retrieved_at,
+                    excerpt=private_record.excerpt,
+                    record_key=private_record.record_key or canonical.request_id or digest,
+                    permissions=private_record.permissions,
+                    trust_level=private_record.trust_level,
+                    verification_status=private_record.verification_status,
+                    owner_user_id=private_record.owner_user_id,
+                    expose_locator=False,
+                )
+            )
+        raise ValueError("evidence requires a supported canonical retrieval receipt")
 
     @staticmethod
     def format_tool_context(results: dict[str, Any]) -> str:
@@ -294,3 +560,7 @@ class ToolDispatcher:
             lines.append(f"  {name}: {value}")
         lines.append("]")
         return "\n".join(lines)
+
+
+# Seal issuance to the real dispatch implementation before any caller constructs a dispatcher.
+_CANONICAL_DISPATCH_CODE = ToolDispatcher.dispatch.__code__

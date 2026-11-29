@@ -180,6 +180,14 @@ print(f"Executed: {result.steps_executed}/{result.steps_total}")
 
 ## Managing Approvals
 
+Desktop Tasks can save a private draft for one exact Home Assistant light
+power change. Review the step in **Pending workflow reviews**, then open
+**Approved workflow steps** and select **Run once**. The second native
+confirmation names the light and requested state. Rex consumes the approval
+before dispatch and reports verification only after reading the light state.
+If Rex cannot confirm the outcome, check the light. The draft remains
+unscheduled, and a consumed approval cannot run again.
+
 ### List Pending Approvals
 
 ```bash

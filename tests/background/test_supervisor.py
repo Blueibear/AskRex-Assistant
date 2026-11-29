@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import rex.background.supervisor as supervisor_module
 from rex.background.lock import AlreadyRunningError, SingleInstanceLock
 from rex.background.paths import BackgroundPaths
 from rex.background.supervisor import (
@@ -185,6 +186,75 @@ def test_repeated_voice_crash_becomes_failed_after_bounded_restarts(tmp_path: Pa
     assert health.core.state is HealthState.READY
     assert health.voice_agent.state is HealthState.FAILED
     assert health.voice_agent.detail_code == "restart_limit_exceeded"
+    supervisor.stop()
+
+
+def test_explicit_voice_recovery_resets_exhausted_voice_budget_without_restarting_core(
+    tmp_path: Path,
+) -> None:
+    factory = _FakeProcessFactory()
+    now = [100.0]
+    supervisor = _supervisor(tmp_path, factory, voice_restarts=1, now=now)
+    supervisor.start()
+    _write_core_endpoint(supervisor.paths, factory.children["core"][0].pid)
+    supervisor.tick()
+
+    factory.children["voice_agent"][0].returncode = 1
+    supervisor.tick()
+    now[0] = 101.0
+    supervisor.tick()
+    factory.children["voice_agent"][1].returncode = 1
+    supervisor.tick()
+    assert supervisor.health().voice_agent.detail_code == "restart_limit_exceeded"
+
+    supervisor.paths.voice_recovery_file.touch()
+    supervisor.tick()
+
+    assert len(factory.children["core"]) == 1
+    assert len(factory.children["voice_agent"]) == 3
+    assert supervisor.health().voice_agent.state is HealthState.STARTING
+    assert not supervisor.paths.voice_recovery_file.exists()
+    supervisor.stop()
+
+
+def test_voice_recovery_respects_privacy_pause_and_waits_for_resume(tmp_path: Path) -> None:
+    factory = _FakeProcessFactory()
+    supervisor = _supervisor(tmp_path, factory)
+    supervisor.start()
+    _write_core_endpoint(supervisor.paths, factory.children["core"][0].pid)
+    supervisor.tick()
+
+    supervisor.paths.pause_file.touch()
+    supervisor.paths.voice_recovery_file.touch()
+    supervisor.tick()
+
+    assert len(factory.children["voice_agent"]) == 1
+    assert supervisor.health().voice_agent.state is HealthState.PAUSED
+    assert supervisor.health().voice_agent.detail_code == "listening_paused"
+    assert not supervisor.paths.voice_recovery_file.exists()
+
+    supervisor.paths.pause_file.unlink()
+    supervisor.tick()
+    assert len(factory.children["voice_agent"]) == 2
+    assert supervisor.health().voice_agent.state is HealthState.STARTING
+    supervisor.stop()
+
+
+def test_recovery_of_running_voice_replaces_voice_only(tmp_path: Path) -> None:
+    factory = _FakeProcessFactory()
+    supervisor = _supervisor(tmp_path, factory)
+    supervisor.start()
+    _write_core_endpoint(supervisor.paths, factory.children["core"][0].pid)
+    supervisor.tick()
+    first_voice = factory.children["voice_agent"][0]
+
+    supervisor.paths.voice_recovery_file.touch()
+    supervisor.tick()
+
+    assert first_voice.returncode == 0
+    assert len(factory.children["core"]) == 1
+    assert len(factory.children["voice_agent"]) == 2
+    assert supervisor.health().voice_agent.state is HealthState.STARTING
     supervisor.stop()
 
 
@@ -1239,6 +1309,49 @@ def test_supervisor_accepts_listening_paused_voice_health(tmp_path: Path) -> Non
     supervisor.stop()
 
 
+def test_pause_stops_only_voice_and_reports_paused(tmp_path: Path) -> None:
+    factory = _FakeProcessFactory()
+    supervisor = _supervisor(tmp_path, factory)
+    supervisor.start()
+    _write_core_endpoint(supervisor.paths, factory.children["core"][0].pid)
+    supervisor.tick()
+    voice = factory.children["voice_agent"][0]
+
+    supervisor.paths.state_dir.mkdir(parents=True, exist_ok=True)
+    supervisor.paths.pause_file.touch()
+    supervisor.tick()
+
+    health = supervisor.health()
+    assert health.core.state is HealthState.READY
+    assert health.voice_agent.state is HealthState.PAUSED
+    assert health.voice_agent.detail_code == "listening_paused"
+    assert voice.returncode == 0
+    assert len(factory.children["core"]) == 1
+    assert len(factory.children["voice_agent"]) == 1
+    supervisor.stop()
+
+
+def test_resume_restarts_voice_without_resetting_core(tmp_path: Path) -> None:
+    factory = _FakeProcessFactory()
+    supervisor = _supervisor(tmp_path, factory)
+    supervisor.start()
+    core = factory.children["core"][0]
+    _write_core_endpoint(supervisor.paths, core.pid)
+    supervisor.tick()
+    supervisor.paths.state_dir.mkdir(parents=True, exist_ok=True)
+    supervisor.paths.pause_file.touch()
+    supervisor.tick()
+
+    supervisor.paths.pause_file.unlink()
+    supervisor.tick()
+
+    assert len(factory.children["core"]) == 1
+    assert factory.children["core"][0] is core
+    assert len(factory.children["voice_agent"]) == 2
+    assert supervisor.health().voice_agent.state is HealthState.STARTING
+    supervisor.stop()
+
+
 def test_orderly_stop_allows_voice_cleanup_and_requests_authenticated_core_shutdown(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -1314,6 +1427,153 @@ def test_authenticated_core_shutdown_request_uses_bounded_timeout(
 
     assert _request_authenticated_core_shutdown(tmp_path / "core-endpoint.json") is True
     assert 0 < captured["timeout"] <= 2.0
+
+
+def _windows_access_denied_error(winerror: int) -> PermissionError:
+    error = PermissionError("sharing violation")
+    error.winerror = winerror
+    return error
+
+
+def _patch_supervisor_atomic_io(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    platform_name: str,
+    replace,
+    sleeps: list[float],
+) -> None:
+    from types import SimpleNamespace
+
+    real_os = supervisor_module.os
+    monkeypatch.setattr(
+        supervisor_module,
+        "os",
+        SimpleNamespace(
+            name=platform_name,
+            replace=replace,
+            fsync=real_os.fsync,
+        ),
+    )
+    monkeypatch.setattr(supervisor_module, "time", SimpleNamespace(sleep=sleeps.append))
+
+
+@pytest.mark.parametrize("winerror", [5, 32, 33])
+def test_atomic_json_write_retries_transient_windows_sharing_violation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, winerror: int
+) -> None:
+    target = tmp_path / "health.json"
+    target.write_text('{"old":true}\n', encoding="utf-8")
+    calls = 0
+    sleeps: list[float] = []
+    real_replace = supervisor_module.os.replace
+
+    def flaky_replace(source: Path | str, destination: Path | str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise _windows_access_denied_error(winerror)
+        real_replace(source, destination)
+
+    _patch_supervisor_atomic_io(
+        monkeypatch,
+        platform_name="nt",
+        replace=flaky_replace,
+        sleeps=sleeps,
+    )
+
+    supervisor_module._atomic_write_json(target, {"new": True})
+
+    assert calls == 2
+    assert sleeps == [0.05]
+    assert json.loads(target.read_text(encoding="utf-8")) == {"new": True}
+    assert list(tmp_path.glob(".health.json.*.tmp")) == []
+
+
+def test_atomic_json_write_stops_after_bounded_transient_windows_retries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "health.json"
+    target.write_text('{"old":true}\n', encoding="utf-8")
+    calls = 0
+    sleeps: list[float] = []
+
+    def deny_replace(_source: Path | str, _destination: Path | str) -> None:
+        nonlocal calls
+        calls += 1
+        raise _windows_access_denied_error(32)
+
+    _patch_supervisor_atomic_io(
+        monkeypatch,
+        platform_name="nt",
+        replace=deny_replace,
+        sleeps=sleeps,
+    )
+
+    with pytest.raises(PermissionError, match="sharing violation"):
+        supervisor_module._atomic_write_json(target, {"new": True})
+
+    assert calls == 5
+    assert sleeps == [0.05, 0.05, 0.05, 0.05]
+    assert json.loads(target.read_text(encoding="utf-8")) == {"old": True}
+    assert list(tmp_path.glob(".health.json.*.tmp")) == []
+
+
+def test_atomic_json_write_does_not_retry_permission_error_off_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "health.json"
+    target.write_text('{"old":true}\n', encoding="utf-8")
+    calls = 0
+    sleeps: list[float] = []
+
+    def deny_replace(_source: Path | str, _destination: Path | str) -> None:
+        nonlocal calls
+        calls += 1
+        raise PermissionError("sharing violation")
+
+    _patch_supervisor_atomic_io(
+        monkeypatch,
+        platform_name="posix",
+        replace=deny_replace,
+        sleeps=sleeps,
+    )
+
+    with pytest.raises(PermissionError, match="sharing violation"):
+        supervisor_module._atomic_write_json(target, {"new": True})
+
+    assert calls == 1
+    assert sleeps == []
+    assert json.loads(target.read_text(encoding="utf-8")) == {"old": True}
+    assert list(tmp_path.glob(".health.json.*.tmp")) == []
+
+
+def test_atomic_json_write_does_not_retry_unrelated_windows_permission_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "health.json"
+    target.write_text('{"old":true}\n', encoding="utf-8")
+    calls = 0
+    sleeps: list[float] = []
+
+    def deny_replace(_source: Path | str, _destination: Path | str) -> None:
+        nonlocal calls
+        calls += 1
+        raise _windows_access_denied_error(87)
+
+    _patch_supervisor_atomic_io(
+        monkeypatch,
+        platform_name="nt",
+        replace=deny_replace,
+        sleeps=sleeps,
+    )
+
+    with pytest.raises(PermissionError, match="sharing violation"):
+        supervisor_module._atomic_write_json(target, {"new": True})
+
+    assert calls == 1
+    assert sleeps == []
+    assert json.loads(target.read_text(encoding="utf-8")) == {"old": True}
+    assert list(tmp_path.glob(".health.json.*.tmp")) == []
 
 
 def test_supervisor_codefactor_regressions_stay_closed() -> None:

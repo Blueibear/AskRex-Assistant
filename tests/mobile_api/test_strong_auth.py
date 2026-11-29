@@ -15,7 +15,7 @@ from rex.mobile_api.strong_auth import (
     canonical_strong_auth_transcript,
     policy_for_action,
 )
-from tests.mobile_api.conftest import create_user, paired_login_tokens
+from tests.mobile_api.conftest import create_user, paired_presence_tokens
 
 
 def _principal(services, tokens):
@@ -112,7 +112,7 @@ def test_music_mutation_is_not_misrepresented_as_high_risk():
 
 def test_high_risk_approval_binds_session_device_grant_action_and_is_one_time(client, services):
     create_user("james", "correct-horse", admin=True)
-    tokens = paired_login_tokens(
+    tokens = paired_presence_tokens(
         client,
         "james",
         "correct-horse",
@@ -120,7 +120,7 @@ def test_high_risk_approval_binds_session_device_grant_action_and_is_one_time(cl
     )
     principal = _principal(services, tokens)
     payload = _ha_payload()
-    challenge, approval = _verified_approval(services, principal, tokens["_private_key"], payload)
+    challenge, approval = _verified_approval(services, principal, tokens["_presence_key"], payload)
 
     assert challenge.user_id == principal.user_id
     assert challenge.session_id == principal.session_id
@@ -151,7 +151,7 @@ def test_high_risk_approval_binds_session_device_grant_action_and_is_one_time(cl
             principal,
             challenge_id=challenge.challenge_id,
             signature_b64=sign_transcript(
-                tokens["_private_key"], canonical_strong_auth_transcript(challenge)
+                tokens["_presence_key"], canonical_strong_auth_transcript(challenge)
             ),
         )
     assert verify_replay.value.reason == "challenge_replayed"
@@ -159,7 +159,7 @@ def test_high_risk_approval_binds_session_device_grant_action_and_is_one_time(cl
 
 def test_changed_action_payload_cannot_consume_approval(client, services):
     create_user("james", "correct-horse", admin=True)
-    tokens = paired_login_tokens(
+    tokens = paired_presence_tokens(
         client,
         "james",
         "correct-horse",
@@ -167,7 +167,7 @@ def test_changed_action_payload_cannot_consume_approval(client, services):
     )
     principal = _principal(services, tokens)
     payload = _ha_payload()
-    _, approval = _verified_approval(services, principal, tokens["_private_key"], payload)
+    _, approval = _verified_approval(services, principal, tokens["_presence_key"], payload)
     changed = copy.deepcopy(payload)
     changed["service"] = "turn_on"
 
@@ -191,13 +191,13 @@ def test_changed_action_payload_cannot_consume_approval(client, services):
 
 def test_wrong_session_cannot_verify_or_consume(client, services):
     create_user("james", "correct-horse", admin=True)
-    first = paired_login_tokens(
+    first = paired_presence_tokens(
         client,
         "james",
         "correct-horse",
         scopes=["chat.send", "home.control"],
     )
-    second = paired_login_tokens(
+    second = paired_presence_tokens(
         client,
         "james",
         "correct-horse",
@@ -211,7 +211,7 @@ def test_wrong_session_cannot_verify_or_consume(client, services):
         action_name="home_assistant_call_service",
         payload=payload,
     )
-    signature = sign_transcript(first["_private_key"], canonical_strong_auth_transcript(challenge))
+    signature = sign_transcript(first["_presence_key"], canonical_strong_auth_transcript(challenge))
 
     with pytest.raises(StrongAuthError) as wrong_verify:
         services.strong_auth_authority.verify_challenge(
@@ -238,7 +238,7 @@ def test_wrong_session_cannot_verify_or_consume(client, services):
 
 def test_expired_challenge_and_approval_fail_closed(client, services, clock):
     create_user("james", "correct-horse", admin=True)
-    tokens = paired_login_tokens(
+    tokens = paired_presence_tokens(
         client,
         "james",
         "correct-horse",
@@ -251,7 +251,9 @@ def test_expired_challenge_and_approval_fail_closed(client, services, clock):
         action_name="home_assistant_call_service",
         payload=payload,
     )
-    signature = sign_transcript(tokens["_private_key"], canonical_strong_auth_transcript(challenge))
+    signature = sign_transcript(
+        tokens["_presence_key"], canonical_strong_auth_transcript(challenge)
+    )
     clock.advance(seconds=CHALLENGE_TTL_SECONDS)
     with pytest.raises(StrongAuthError) as expired_challenge:
         services.strong_auth_authority.verify_challenge(
@@ -271,7 +273,7 @@ def test_expired_challenge_and_approval_fail_closed(client, services, clock):
         principal,
         challenge_id=fresh.challenge_id,
         signature_b64=sign_transcript(
-            tokens["_private_key"], canonical_strong_auth_transcript(fresh)
+            tokens["_presence_key"], canonical_strong_auth_transcript(fresh)
         ),
     )
     clock.advance(seconds=APPROVAL_TTL_SECONDS)
@@ -285,9 +287,10 @@ def test_expired_challenge_and_approval_fail_closed(client, services, clock):
     assert expired_approval.value.reason == "approval_expired"
 
 
-def test_revoked_device_invalidates_unconsumed_approval(client, services):
+@pytest.mark.parametrize("revoked_binding", ["device", "session"])
+def test_revocation_invalidates_unconsumed_approval(client, services, revoked_binding):
     create_user("james", "correct-horse", admin=True)
-    tokens = paired_login_tokens(
+    tokens = paired_presence_tokens(
         client,
         "james",
         "correct-horse",
@@ -295,12 +298,15 @@ def test_revoked_device_invalidates_unconsumed_approval(client, services):
     )
     principal = _principal(services, tokens)
     payload = _ha_payload()
-    _, approval = _verified_approval(services, principal, tokens["_private_key"], payload)
-    assert services.pairing_authority.revoke_device(
-        tokens["_paired_device_id"],
-        revoked_by="TEST\\DesktopOwner",
-        reason="test revocation",
-    )
+    _, approval = _verified_approval(services, principal, tokens["_presence_key"], payload)
+    if revoked_binding == "device":
+        assert services.pairing_authority.revoke_device(
+            tokens["_paired_device_id"],
+            revoked_by="TEST\\DesktopOwner",
+            reason="test revocation",
+        )
+    else:
+        assert services.session_store.revoke_session(principal.session_id, reason="test revocation")
     with pytest.raises(StrongAuthError) as revoked:
         services.strong_auth_authority.consume_approval(
             principal,
@@ -313,7 +319,7 @@ def test_revoked_device_invalidates_unconsumed_approval(client, services):
 
 def test_scope_and_non_applicable_actions_are_denied_before_challenge(client, services):
     create_user("james", "correct-horse", admin=True)
-    tokens = paired_login_tokens(client, "james", "correct-horse", scopes=["chat.send"])
+    tokens = paired_presence_tokens(client, "james", "correct-horse", scopes=["chat.send"])
     principal = _principal(services, tokens)
     with pytest.raises(StrongAuthError) as scope:
         services.strong_auth_authority.create_challenge(
@@ -336,7 +342,7 @@ def test_strong_auth_audit_records_hashes_and_outcomes_without_payloads(client, 
     from rex.mobile_api.db import connect
 
     create_user("james", "correct-horse", admin=True)
-    tokens = paired_login_tokens(
+    tokens = paired_presence_tokens(
         client,
         "james",
         "correct-horse",
@@ -344,7 +350,7 @@ def test_strong_auth_audit_records_hashes_and_outcomes_without_payloads(client, 
     )
     principal = _principal(services, tokens)
     payload = _ha_payload()
-    _, approval = _verified_approval(services, principal, tokens["_private_key"], payload)
+    _, approval = _verified_approval(services, principal, tokens["_presence_key"], payload)
     changed = copy.deepcopy(payload)
     changed["service"] = "turn_on"
     with pytest.raises(StrongAuthError):
@@ -387,7 +393,7 @@ def test_denied_challenge_is_persistently_audited(client, services):
     from rex.mobile_api.db import connect
 
     create_user("james", "correct-horse")
-    tokens = paired_login_tokens(client, "james", "correct-horse", scopes=["home.control"])
+    tokens = paired_presence_tokens(client, "james", "correct-horse", scopes=["home.control"])
     principal = _principal(services, tokens)
     with pytest.raises(StrongAuthError) as denied:
         services.strong_auth_authority.create_challenge(

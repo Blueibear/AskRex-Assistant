@@ -175,7 +175,7 @@ class TestVoiceLoopToolRouting:
         ), "_process_conversation should call generate_reply for tool routing"
         assert "voice_mode=True" in source, "_process_conversation should pass voice_mode=True"
 
-    def test_generate_reply_routes_time_query(self):
+    def test_generate_reply_routes_time_query(self, monkeypatch):
         """Assistant.generate_reply should still route LLM-emitted time tool requests."""
         import asyncio
         from pathlib import Path
@@ -209,7 +209,24 @@ class TestVoiceLoopToolRouting:
 
         # The generate_reply method should try to route the tool request.
         # Directly set the routing function (always ToolBridge after US-P7-008).
-        mock_route = MagicMock(return_value="The current time is 3:45 PM CDT.")
+        # Use the real router with a fixed fake clock so the reply is
+        # grounded in an actual routed tool result (FCT-01 rejects an
+        # ungrounded model time); the wrapper still proves routing happened.
+        from rex.openclaw.tool_bridge import ToolBridge
+
+        def fixed_clock(*args, **kwargs):
+            return {
+                "local_time": "2026-03-20 15:45",
+                "date": "2026-03-20",
+                "timezone": "America/Chicago",
+            }
+
+        monkeypatch.setattr("rex.openclaw.tool_executor.execute_tool", fixed_clock)
+        assistant._llm.generate.side_effect = [
+            'TOOL_REQUEST: {"tool": "time_now", "args": {"location": "Dallas, Texas"}}',
+            "The current time is 3:45 PM CDT.",
+        ]
+        mock_route = MagicMock(side_effect=ToolBridge().route_if_tool_request)
         assistant._tool_router_fn = mock_route
 
         # US-014: context builder required; US-013: result handler required

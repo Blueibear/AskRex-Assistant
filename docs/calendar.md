@@ -368,32 +368,28 @@ Calendar credentials are stored through the credential manager in the
 user-scoped OS vault. Config contains only non-secret account data and
 contextual opaque references.
 
-## Scheduled Calendar Syncing
+## Scheduled Calendar Notices
 
-The calendar service integrates with the scheduler to sync events automatically:
+Resident Core checks the assigned ICS calendar of each consenting named
+owner every five minutes when the job is due. Open Settings > Context &
+Privacy > Calendar permissions to review separate permissions for background
+reads and private mobile Inbox notices. Each permission lasts 24 hours and
+is bound to the exact assigned account and source. If the source changes,
+review it again. For HTTPS, the native dialog shows the origin and a feed
+reference. The app's review and status views omit the path and query.
 
-```python
-from rex.integrations import initialize_scheduler_system
-
-# Initialize scheduler (includes calendar sync job)
-initialize_scheduler_system(start_scheduler=True)
-```
-
-This creates a job that:
-- Runs every hour (configurable)
-- Iterates configured calendar owners; each owner runs in an isolated
-  context (one owner's failure never falls through to another's account)
-- Fetches upcoming events (next 7 days) per owner
-- Publishes a **safe envelope** (`{count, user_id}`) on the shared
-  `calendar.update` topic and the full event payload only on the
-  owner-scoped `calendar.update.user.<user_id>` topic
-
-Private event fields (titles, attendees, locations, descriptions,
-conferencing links) are never published on shared topics.
+Scheduled HTTPS reads use a validated public address, verify the TLS
+hostname, refuse redirects, and cap each fetch at 15 seconds and 4 MiB.
+Current permissions and the scheduler occurrence are checked before
+network dispatch and Inbox publication. Only upcoming one-time events with
+a stable ID and explicit UTC start qualify for private Inbox notices.
+Notices include the event title and start time. The existing CLI and
+app-service callbacks use the same consent checks for local files.
 
 ## Event Integration
 
-Subscribe to calendar events to trigger actions:
+These event-bus examples apply to integrations that publish calendar
+events. Scheduled calendar notices are recorded in the private Inbox directly.
 
 ```python
 from rex.event_bus import get_event_bus

@@ -2,6 +2,7 @@ import React, { useRef, useState, useCallback, useEffect } from 'react'
 import { Textarea } from '../ui/Textarea'
 import { Spinner } from '../ui/Spinner'
 import { useToast } from '../ui/Toast'
+import { useMicrophoneCapture } from '../voice/useMicrophoneCapture'
 
 export interface PendingAttachment {
   name: string
@@ -105,8 +106,8 @@ export const ChatInput: React.FC<ChatInputProps> = ({
   const [dragging, setDragging] = useState(false)
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
-  const chunksRef = useRef<Blob[]>([])
   const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const beginCapture = useMicrophoneCapture()
   const fileInputRef = useRef<HTMLInputElement>(null)
   const dragCounterRef = useRef(0)
 
@@ -219,18 +220,20 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     [processFiles]
   )
 
-  // Reset drag counter on component unmount or when dragging state is lost
+  const clearRecordingTimer = useCallback((): void => {
+    if (stopTimerRef.current !== null) clearTimeout(stopTimerRef.current)
+    stopTimerRef.current = null
+  }, [])
+
   useEffect(() => {
     return () => {
       dragCounterRef.current = 0
+      clearRecordingTimer()
     }
-  }, [])
+  }, [clearRecordingTimer])
 
   const stopRecording = (): void => {
-    if (stopTimerRef.current !== null) {
-      clearTimeout(stopTimerRef.current)
-      stopTimerRef.current = null
-    }
+    clearRecordingTimer()
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop()
     }
@@ -242,62 +245,66 @@ export const ChatInput: React.FC<ChatInputProps> = ({
       return
     }
 
-    let stream: MediaStream
+    const capture = beginCapture({ audio: true })
+    if (!capture) return
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-    } catch {
-      addToast(
-        'Microphone access denied. Please allow microphone permission in your browser settings.',
-        'error'
-      )
-      return
-    }
-
-    chunksRef.current = []
-    const recorder = new MediaRecorder(stream)
-    mediaRecorderRef.current = recorder
-
-    recorder.ondataavailable = (e): void => {
-      if (e.data.size > 0) chunksRef.current.push(e.data)
-    }
-
-    recorder.onstop = async (): Promise<void> => {
-      setRecording(false)
-      stream.getTracks().forEach((t) => t.stop())
-
-      const blob = new Blob(chunksRef.current, { type: 'audio/webm' })
-      chunksRef.current = []
-
-      setTranscribing(true)
-      try {
-        const arrayBuffer = await blob.arrayBuffer()
-        const uint8 = new Uint8Array(arrayBuffer)
-        let binary = ''
-        for (let i = 0; i < uint8.length; i++) {
-          binary += String.fromCharCode(uint8[i])
-        }
-        const audioBase64 = btoa(binary)
-
-        const result = await window.rex.sendChatAudio(audioBase64)
-        if (result.ok && result.transcript) {
-          setValue((prev) => (prev ? `${prev} ${result.transcript}` : result.transcript ?? ''))
-        } else {
-          addToast(result.error ?? 'Transcription failed', 'error')
-        }
-      } catch (err) {
-        addToast('Failed to transcribe audio', 'error')
-        console.error('sendChatAudio error:', err)
-      } finally {
-        setTranscribing(false)
+      const stream = await capture.stream
+      if (capture.signal.aborted) return
+      const chunks: Blob[] = []
+      const recorder = new MediaRecorder(stream)
+      mediaRecorderRef.current = recorder
+      recorder.onerror = (): void => {
+        if (capture.signal.aborted) return
+        clearRecordingTimer()
+        mediaRecorderRef.current = null
+        setRecording(false)
+        capture.close()
+        addToast('Microphone recording stopped unexpectedly.', 'error')
       }
+
+      recorder.ondataavailable = (e): void => {
+        if (e.data.size > 0 && !capture.signal.aborted) chunks.push(e.data)
+      }
+
+      recorder.onstop = async (): Promise<void> => {
+        if (capture.signal.aborted) return
+        clearRecordingTimer()
+        mediaRecorderRef.current = null
+        setRecording(false)
+        stream.getTracks().forEach((track) => track.stop())
+        setTranscribing(true)
+        try {
+          const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' })
+          const uint8 = new Uint8Array(await blob.arrayBuffer())
+          if (capture.signal.aborted) return
+          let binary = ''
+          for (let i = 0; i < uint8.length; i++) {
+            binary += String.fromCharCode(uint8[i])
+          }
+          const result = await window.rex.sendChatAudio(btoa(binary))
+          if (capture.signal.aborted) return
+          if (result.ok && result.transcript) {
+            setValue((prev) => (prev ? `${prev} ${result.transcript}` : result.transcript ?? ''))
+          } else {
+            addToast(result.error ?? 'Transcription failed', 'error')
+          }
+        } catch {
+          if (!capture.signal.aborted) addToast('Failed to transcribe audio', 'error')
+        } finally {
+          if (!capture.signal.aborted) setTranscribing(false)
+          capture.close()
+        }
+      }
+
+      recorder.start()
+      setRecording(true)
+      stopTimerRef.current = setTimeout(stopRecording, MAX_RECORD_MS)
+    } catch {
+      if (!capture.signal.aborted) {
+        addToast('Could not start the microphone. Check permissions and try again.', 'error')
+      }
+      capture.close()
     }
-
-    recorder.start()
-    setRecording(true)
-
-    stopTimerRef.current = setTimeout(() => {
-      stopRecording()
-    }, MAX_RECORD_MS)
   }
 
   const micBusy = recording || transcribing

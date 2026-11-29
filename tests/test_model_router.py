@@ -2,12 +2,37 @@
 
 import pytest
 
-from rex.model_router import ModelRouter, TaskCategory
+from rex.model_router import (
+    CHATGPT_PLAN_PROVIDER,
+    ModelRouter,
+    ProviderRouteCandidate,
+    TaskCategory,
+)
 
 
 @pytest.fixture
 def router() -> ModelRouter:
     return ModelRouter()
+
+
+def test_subscription_never_enters_the_automatic_provider_chain(router):
+    plan = ProviderRouteCandidate(CHATGPT_PLAN_PROVIDER, "plan-model")
+    local = ProviderRouteCandidate("transformers", "local-model")
+    assert router.select_provider((plan,)).provider == ""
+    selected = router.select_provider((plan, local))
+    assert selected.provider == local.provider
+    assert selected.evidence == ("provider_primary_selected",)
+
+
+@pytest.mark.parametrize("mode", ["local_preferred", "cloud_only", "local_only", "unknown"])
+def test_explicit_subscription_route_respects_current_routing_mode(router, mode):
+    selected = router.select_chatgpt_plan("plan-model", routing_mode=mode)
+    if mode in {"local_preferred", "cloud_only"}:
+        assert (selected.provider, selected.model) == (CHATGPT_PLAN_PROVIDER, "plan-model")
+        assert selected.fallback_reason is None
+    else:
+        assert (selected.provider, selected.model) == ("", "")
+        assert selected.fallback_reason == "cloud_route_denied"
 
 
 class TestCodingClassification:

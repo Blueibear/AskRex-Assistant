@@ -16,13 +16,17 @@ from .placeholder_voice import (
     DEFAULT_PLACEHOLDER_RELATIVE_PATH,
     ensure_placeholder_voice,
 )
+from .runtime_paths import memory_dir
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-MEMORY_ROOT = REPO_ROOT / "Memory"
 USERS_PATH = REPO_ROOT / "users.json"
 HISTORY_FILENAME = "history.jsonl"
 HISTORY_META = "history_meta.json"
 MAX_PATH_DEPTH = 10  # Maximum directory traversal depth
+
+
+def _resolve_memory_root(override: str | Path | None) -> Path:
+    return memory_dir() if override is None else Path(override)
 
 
 def _validate_user_key(user_key: str) -> str:
@@ -88,7 +92,7 @@ def resolve_user_key(
     identifier: str | None,
     users_map: dict[str, str],
     *,
-    memory_root: str | Path = MEMORY_ROOT,
+    memory_root: str | Path | None = None,
     profiles: dict[str, dict] | None = None,
 ) -> str | None:
     if not isinstance(identifier, str) or not identifier:
@@ -103,7 +107,7 @@ def resolve_user_key(
             return direct_id
         if direct_id in users_map.values():
             return direct_id
-        if Path(memory_root, direct_id).is_dir():
+        if (_resolve_memory_root(memory_root) / direct_id).is_dir():
             return direct_id
 
     mapped = users_map.get(identifier.casefold())
@@ -116,9 +120,9 @@ def resolve_user_key(
     return None
 
 
-def load_memory_profile(user_key: str, memory_root: str | Path = MEMORY_ROOT) -> dict:
+def load_memory_profile(user_key: str, memory_root: str | Path | None = None) -> dict:
     sanitized_key = _validate_user_key(user_key)
-    memory_root_path = Path(memory_root)
+    memory_root_path = _resolve_memory_root(memory_root)
     core_path = memory_root_path / sanitized_key / "core.json"
 
     # Validate path is within memory root
@@ -140,9 +144,9 @@ def load_memory_profile(user_key: str, memory_root: str | Path = MEMORY_ROOT) ->
         return json.load(handle)  # type: ignore[no-any-return]
 
 
-def load_all_profiles(memory_root: str | Path = MEMORY_ROOT) -> dict[str, dict]:
+def load_all_profiles(memory_root: str | Path | None = None) -> dict[str, dict]:
     profiles: dict[str, dict] = {}
-    memory_root = Path(memory_root)
+    memory_root = _resolve_memory_root(memory_root)
     if not memory_root.is_dir():
         return profiles
 
@@ -181,7 +185,7 @@ def _normalise_voice_path(
     raw_path: str,
     *,
     user_key: str | None = None,
-    memory_root: str | Path = MEMORY_ROOT,
+    memory_root: str | Path | None = None,
     repo_root: str | Path = REPO_ROOT,
 ) -> str | None:
     expanded = os.path.expanduser(raw_path)
@@ -194,9 +198,10 @@ def _normalise_voice_path(
     if original.is_absolute():
         candidates.append(original)
     else:
+        memory_root_path = _resolve_memory_root(memory_root)
         if user_key:
-            candidates.append(Path(memory_root) / user_key / raw_path)
-        candidates.append(Path(memory_root) / raw_path)
+            candidates.append(memory_root_path / user_key / raw_path)
+        candidates.append(memory_root_path / raw_path)
         candidates.append(Path(repo_root) / raw_path)
         candidates.append(original)
 
@@ -215,7 +220,7 @@ def extract_voice_reference(
     profile: dict,
     *,
     user_key: str | None = None,
-    memory_root: str | Path = MEMORY_ROOT,
+    memory_root: str | Path | None = None,
     repo_root: str | Path = REPO_ROOT,
 ) -> str | None:
     voice_sample = profile.get("voice_sample")
@@ -257,7 +262,7 @@ def append_history_entry(
     user_key: str,
     entry: dict[str, str],
     *,
-    memory_root: str | Path = MEMORY_ROOT,
+    memory_root: str | Path | None = None,
     max_turns: int | None = None,
 ) -> None:
     cfg = load_config()
@@ -270,7 +275,7 @@ def append_history_entry(
         raise ConfigurationError("History entries require 'role' and 'text' fields.")
 
     sanitized_key = _validate_user_key(user_key)
-    memory_root_path = Path(memory_root)
+    memory_root_path = _resolve_memory_root(memory_root)
     user_dir = memory_root_path / sanitized_key
     _validate_path_within(user_dir, memory_root_path)
     _ensure_directory(user_dir)
@@ -296,9 +301,9 @@ def load_recent_history(
     user_key: str,
     *,
     limit: int | None = None,
-    memory_root: str | Path = MEMORY_ROOT,
+    memory_root: str | Path | None = None,
 ) -> list[dict[str, str]]:
-    history_path = _history_path(user_key, Path(memory_root))
+    history_path = _history_path(user_key, _resolve_memory_root(memory_root))
     if not history_path.is_file():
         return []
 

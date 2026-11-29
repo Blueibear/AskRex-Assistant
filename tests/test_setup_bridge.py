@@ -125,6 +125,124 @@ def test_household_voice_choices_persist_to_canonical_runtime_config(
     assert config["runtime"]["background_voice_enabled"] is True
 
 
+def test_microphone_picker_canonical_index_is_persisted_without_name_remapping() -> None:
+    choices = rex_setup_bridge._parse_setup_choices({"microphone_device_index": 17})
+    config: dict[str, Any] = {}
+
+    rex_setup_bridge._apply_voice_config(config, choices)
+
+    assert config["audio"]["input_device_index"] == 17
+
+
+def test_speaker_picker_canonical_index_is_persisted_without_name_remapping() -> None:
+    """Mirrors the microphone canonical-index test for speakers (TEST-003):
+    the exact PortAudio output index a user selected from the grouped picker
+    must reach config unchanged, never a re-derived/name-matched index."""
+    choices = rex_setup_bridge._parse_setup_choices({"speaker_device_index": 23})
+    config: dict[str, Any] = {}
+
+    rex_setup_bridge._apply_voice_config(config, choices)
+
+    assert config["audio"]["output_device_index"] == 23
+
+
+def test_lmstudio_provider_persists_as_openai_runtime_with_base_url_and_model(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    captured, _ = _install_setup_fakes(monkeypatch)
+
+    rex_setup_bridge._handle_complete(
+        {
+            "username": "james",
+            "password": "securepass1",  # pragma: allowlist secret
+            "llm_provider": "lmstudio",
+            "openai_base_url": "http://127.0.0.1:1234/v1",
+            "openai_model": "openai/gpt-oss-20b",
+            "tts_provider": "none",
+            "ha_base_url": "",
+            "ha_token": "",
+        }
+    )
+
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    config = captured["config"]
+    assert config["models"]["llm_provider"] == "openai"
+    assert config["openai"]["base_url"] == "http://127.0.0.1:1234/v1"
+    assert config["openai"]["model"] == "openai/gpt-oss-20b"
+
+
+def test_lmstudio_provider_without_base_url_fails_validation(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _install_setup_fakes(monkeypatch)
+
+    rex_setup_bridge._handle_complete(
+        {
+            "username": "james",
+            "password": "securepass1",  # pragma: allowlist secret
+            "llm_provider": "lmstudio",
+            "openai_base_url": "",
+            "openai_model": "openai/gpt-oss-20b",
+            "tts_provider": "none",
+            "ha_base_url": "",
+            "ha_token": "",
+        }
+    )
+
+    response = json.loads(capsys.readouterr().out)
+    assert response["ok"] is False
+    assert "LM Studio" in response["error"]
+
+
+def test_lmstudio_provider_without_model_fails_validation_instead_of_defaulting(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """TEST-001: an untouched/missing LM Studio model must never silently
+    persist the unrelated official-OpenAI default `gpt-4o`."""
+    captured, _ = _install_setup_fakes(monkeypatch)
+
+    rex_setup_bridge._handle_complete(
+        {
+            "username": "james",
+            "password": "securepass1",  # pragma: allowlist secret
+            "llm_provider": "lmstudio",
+            "openai_base_url": "http://127.0.0.1:1234/v1",
+            "openai_model": "",
+            "tts_provider": "none",
+            "ha_base_url": "",
+            "ha_token": "",
+        }
+    )
+
+    response = json.loads(capsys.readouterr().out)
+    assert response["ok"] is False
+    assert "LM Studio" in response["error"]
+    assert "model" in response["error"].lower()
+    assert "config" not in captured
+
+
+def test_openai_provider_still_defaults_model_without_lmstudio_override(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cloud OpenAI setup behavior is unchanged: it keeps the gpt-4o default."""
+    captured, _ = _install_setup_fakes(monkeypatch)
+
+    rex_setup_bridge._handle_complete(
+        {
+            "username": "james",
+            "password": "securepass1",  # pragma: allowlist secret
+            "llm_provider": "openai",
+            "llm_api_key": "sk-test",  # pragma: allowlist secret
+            "tts_provider": "none",
+            "ha_base_url": "",
+            "ha_token": "",
+        }
+    )
+
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert captured["config"]["openai"]["model"] == "gpt-4o"
+
+
 def test_voice_config_replaces_stale_keyword_and_paths_for_builtin_selection() -> None:
     config: dict[str, Any] = {
         "wakeword": {
@@ -226,6 +344,28 @@ def test_background_voice_defaults_off_in_setup_runtime_contract(
     assert background_voice_schema["default"] is False
 
 
+def test_existing_legacy_profile_is_not_routed_to_first_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, _query: str):
+            return self
+
+        def fetchone(self) -> tuple[int]:
+            return (0,)
+
+    monkeypatch.setattr("rex.auth._open_db", lambda: _Connection())
+    monkeypatch.setattr("rex.identity.list_known_users", lambda: [{"id": "james"}])
+
+    assert rex_setup_bridge._read_user_count() == 1
+
+
 def test_audio_devices_returns_sanitized_portaudio_inventory(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -248,6 +388,35 @@ def test_audio_devices_returns_sanitized_portaudio_inventory(
             },
         ],
     )
+    monkeypatch.setattr(
+        "rex.audio_config.build_microphone_picker_devices",
+        lambda *, devices: [
+            {
+                "index": 0,
+                "name": (
+                    "USB Microphone Full Name (MME input, possible shortened-name "
+                    "alias; separate device 1)"
+                ),
+                "max_input_channels": 1,
+                "max_output_channels": 0,
+                "host_api": "MME",
+                "alias_count": 1,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        "rex.audio_config.build_speaker_picker_devices",
+        lambda *, devices: [
+            {
+                "index": 1,
+                "name": "Desk Speakers",
+                "max_input_channels": 0,
+                "max_output_channels": 2,
+                "host_api": "Windows WASAPI",
+                "alias_count": 1,
+            }
+        ],
+    )
 
     rex_setup_bridge._handle_audio_devices()
 
@@ -267,7 +436,87 @@ def test_audio_devices_returns_sanitized_portaudio_inventory(
                 "max_output_channels": 2,
             },
         ],
+        "microphones": [
+            {
+                "index": 0,
+                "name": (
+                    "USB Microphone Full Name (MME input, possible shortened-name "
+                    "alias; separate device 1)"
+                ),
+                "max_input_channels": 1,
+                "max_output_channels": 0,
+                "host_api": "MME",
+                "alias_count": 1,
+            }
+        ],
+        "speakers": [
+            {
+                "index": 1,
+                "name": "Desk Speakers",
+                "max_input_channels": 0,
+                "max_output_channels": 2,
+                "host_api": "Windows WASAPI",
+                "alias_count": 1,
+            }
+        ],
     }
+
+
+def test_audio_devices_keeps_a_clarified_mme_alias_and_canonical_index(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The setup bridge must pass presentation-only alias labels through unchanged."""
+    monkeypatch.setattr(
+        "rex.audio_config.list_devices",
+        lambda: [
+            {
+                "name": "Microphone (C922 Pro Stream Web",
+                "max_input_channels": 1,
+                "max_output_channels": 0,
+            },
+            {
+                "name": "Microphone (C922 Pro Stream Webcam)",
+                "max_input_channels": 1,
+                "max_output_channels": 0,
+            },
+        ],
+    )
+    microphones = [
+        {
+            "index": 4,
+            "name": (
+                "Microphone (C922 Pro Stream Webcam) (MME input, possible shortened-name "
+                "alias; separate device 1)"
+            ),
+            "max_input_channels": 1,
+            "max_output_channels": 0,
+            "host_api": "MME",
+            "alias_count": 1,
+        },
+        {
+            "index": 7,
+            "name": "Microphone (C922 Pro Stream Webcam)",
+            "max_input_channels": 1,
+            "max_output_channels": 0,
+            "host_api": "Windows DirectSound",
+            "alias_count": 1,
+        },
+    ]
+    monkeypatch.setattr(
+        "rex.audio_config.build_microphone_picker_devices",
+        lambda *, devices: microphones,
+    )
+    monkeypatch.setattr(
+        "rex.audio_config.build_speaker_picker_devices",
+        lambda *, devices: [],
+    )
+
+    rex_setup_bridge._handle_audio_devices()
+
+    result = json.loads(capsys.readouterr().out)
+    assert result["microphones"] == microphones
+    assert [choice["index"] for choice in result["microphones"]] == [4, 7]
+    assert "possible shortened-name alias" in result["microphones"][0]["name"]
 
 
 @pytest.mark.parametrize(

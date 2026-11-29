@@ -27,14 +27,19 @@ ALLOWED_SCOPES: frozenset[str] = frozenset(
     {
         "chat.send",
         "chat.history.read",
+        "attachments.upload",
         "voice.use",
         "home.read",
         "home.control",
         "notifications.read",
+        "audit.read",
         "tasks.read",
         "tasks.write",
+        "workflows.read",
         "settings.read",
         "settings.write",
+        "status.read",
+        "approvals.read",
         "approvals.respond",
     }
 )
@@ -42,6 +47,7 @@ ALLOWED_SCOPES: frozenset[str] = frozenset(
 ACTION_SCOPES: frozenset[str] = frozenset(
     {
         "chat.send",
+        "attachments.upload",
         "voice.use",
         "home.control",
         "tasks.write",
