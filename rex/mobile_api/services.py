@@ -12,16 +12,20 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from rex.config import MobileApiConfig
+from rex.mobile_api.attachments import MobileAttachmentStore
 from rex.mobile_api.auth import load_jwt_secret
 from rex.mobile_api.chat import MobileChatService
 from rex.mobile_api.db import default_users_db_path
 from rex.mobile_api.idempotency import MobileMessageStore
 from rex.mobile_api.pairing import PairingAuthority
+from rex.mobile_api.presence import PresenceKeyAuthority
 from rex.mobile_api.sessions import MobileSessionStore
 from rex.mobile_api.strong_auth import StrongAuthAuthority
 from rex.mobile_api.tls import (
@@ -31,11 +35,43 @@ from rex.mobile_api.tls import (
     host_is_wildcard,
     resolve_mobile_tls,
 )
-from rex.mobile_api.voice import SpeechToTextAdapter, TextToSpeechAdapter
+from rex.mobile_api.voice import (
+    MobileSpeechToTextService,
+    MobileTextToSpeechService,
+    SpeechToTextAdapter,
+    TextToSpeechAdapter,
+)
+
+if TYPE_CHECKING:
+    from rex.runtime.foreground import ForegroundActivity
 
 
 def _default_id_generator() -> str:
     return str(uuid.uuid4())
+
+
+def _default_speech_services() -> tuple[MobileSpeechToTextService, MobileTextToSpeechService]:
+    """Return the production default STT/TTS services (S35).
+
+    When ``speech.enabled`` is false (the default), this returns the
+    pre-existing :class:`SpeechToTextAdapter`/:class:`TextToSpeechAdapter`
+    unchanged -- the explicit rollback path. Enabling it routes mobile voice
+    through the provider-neutral ``SpeechRouter`` (native still registered
+    unconditionally; VoiceStudio only when separately enabled).
+    """
+    from rex.config import settings as _global_settings  # noqa: PLC0415
+
+    if not _global_settings.speech.enabled:
+        return SpeechToTextAdapter(), TextToSpeechAdapter()
+
+    from rex.speech.mobile_adapter import (  # noqa: PLC0415
+        RoutedSpeechToTextAdapter,
+        RoutedTextToSpeechAdapter,
+    )
+    from rex.speech.registry import build_default_router  # noqa: PLC0415
+
+    router = build_default_router(_global_settings)
+    return RoutedSpeechToTextAdapter(router), RoutedTextToSpeechAdapter(router)
 
 
 @dataclass
@@ -47,20 +83,40 @@ class MobileApiServices:
     jwt_secret: str
     session_store: MobileSessionStore
     message_store: MobileMessageStore
+    attachment_store: MobileAttachmentStore
     pairing_authority: PairingAuthority
     strong_auth_authority: StrongAuthAuthority
     chat_service: MobileChatService
-    stt: SpeechToTextAdapter
-    tts: TextToSpeechAdapter
+    stt: MobileSpeechToTextService
+    tts: MobileTextToSpeechService
     id_generator: Callable[[], str] = field(default=_default_id_generator)
     websocket_registered: bool = False
     tls_material: TlsMaterial | None = None
     transport_binding: TransportBinding | None = None
+    presence_authority: PresenceKeyAuthority = field(default=None)  # type: ignore[assignment]
+    #: Owner-scoped notification store path; ``None`` uses the canonical
+    #: household runtime store.
+    notifications_db_path: Path | None = None
+    #: Explicit isolated store override. None resolves the shared runtime data path.
+    reminders_path: Path | None = None
+    scheduler_jobs_path: Path | None = None
+    foreground: ForegroundActivity | None = None
+
+    def __post_init__(self) -> None:
+        # Presence enrollment shares the users database and the session clock.
+        if self.presence_authority is None:
+            self.presence_authority = PresenceKeyAuthority(
+                self.db_path, clock=self.session_store.now
+            )
 
     @property
     def clock(self) -> Callable[[], datetime]:
         """Return the store's injected clock (single time source)."""
         return self.session_store.now
+
+    def foreground_request(self) -> AbstractContextManager[None]:
+        """Observe an admitted request in the shared runtime during a rehearsal."""
+        return self.foreground.enter() if self.foreground is not None else nullcontext()
 
     @classmethod
     def build(
@@ -75,8 +131,10 @@ class MobileApiServices:
         audit_logger: object | None = None,
         message_store: MobileMessageStore | None = None,
         chat_service: MobileChatService | None = None,
-        stt: SpeechToTextAdapter | None = None,
-        tts: TextToSpeechAdapter | None = None,
+        stt: MobileSpeechToTextService | None = None,
+        tts: MobileTextToSpeechService | None = None,
+        notifications_db_path: Path | str | None = None,
+        foreground: ForegroundActivity | None = None,
     ) -> MobileApiServices:
         """Build the default production container with optional test overrides."""
         cfg = config or MobileApiConfig()
@@ -118,12 +176,29 @@ class MobileApiServices:
             retention_hours=cfg.idempotency_retention_hours,
             clock=clock,
         )
+        default_stt: MobileSpeechToTextService | None = None
+        default_tts: MobileTextToSpeechService | None = None
+        if stt is None or tts is None:
+            default_stt, default_tts = _default_speech_services()
+        if stt is None:
+            if default_stt is None:
+                raise RuntimeError("Default speech-to-text service was not initialized")
+            stt = default_stt
+        if tts is None:
+            if default_tts is None:
+                raise RuntimeError("Default text-to-speech service was not initialized")
+            tts = default_tts
+
         return cls(
             config=cfg,
             db_path=resolved_db_path,
             jwt_secret=secret,
             session_store=store,
             message_store=messages,
+            attachment_store=MobileAttachmentStore(
+                resolved_db_path,
+                retention_seconds=cfg.attachment_retention_seconds,
+            ),
             pairing_authority=PairingAuthority(
                 resolved_db_path,
                 clock=clock,
@@ -138,11 +213,15 @@ class MobileApiServices:
                 id_generator=id_generator,
             ),
             chat_service=chat_service or MobileChatService(),
-            stt=stt or SpeechToTextAdapter(),
-            tts=tts or TextToSpeechAdapter(),
+            stt=stt,
+            tts=tts,
             id_generator=id_generator or _default_id_generator,
             tls_material=tls_material,
             transport_binding=transport_binding,
+            notifications_db_path=(
+                Path(notifications_db_path) if notifications_db_path is not None else None
+            ),
+            foreground=foreground,
         )
 
 

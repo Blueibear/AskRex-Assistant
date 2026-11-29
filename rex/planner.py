@@ -280,6 +280,20 @@ class Planner:
         """Return True only if the tool is both registered AND in the catalog."""
         return tool_name in EXECUTABLE_TOOLS and self.tool_registry.has_tool(tool_name)
 
+    @staticmethod
+    def light_power_draft_step(entity_id: str, power: str) -> WorkflowStep:
+        """Describe an exact light action for an inert draft without resolving aliases."""
+        if power not in ("on", "off") or not re.fullmatch(r"light\.[a-z0-9_]{1,122}", entity_id):
+            raise UnableToPlanError("Enter an exact Home Assistant light entity ID.")
+        return WorkflowStep(
+            description=f"Turn {power} {entity_id}",
+            tool_call=ToolCall(
+                tool="home_assistant_call_service",
+                args={"domain": "light", "service": f"turn_{power}", "entity_id": entity_id},
+            ),
+            requires_approval=True,
+        )
+
     def plan(self, goal: str, requested_by: str | None = None) -> Workflow:
         """Generate a workflow from a high-level goal.
 

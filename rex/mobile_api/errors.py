@@ -37,6 +37,8 @@ PERMISSION_DENIED = "PERMISSION_DENIED"
 APPROVAL_REQUIRED = "APPROVAL_REQUIRED"
 STRONG_AUTH_REQUIRED = "STRONG_AUTH_REQUIRED"
 STRONG_AUTH_INVALID = "STRONG_AUTH_INVALID"
+PRESENCE_ENROLLMENT_REQUIRED = "PRESENCE_ENROLLMENT_REQUIRED"
+PRESENCE_KEY_RETIRED = "PRESENCE_KEY_RETIRED"
 PAIRING_INVALID = "PAIRING_INVALID"
 PAIRING_PENDING = "PAIRING_PENDING"
 NOT_FOUND = "NOT_FOUND"
@@ -92,6 +94,11 @@ class MobileApiError(Exception):
         self.code = code
         self.message = message
         self.http_status = http_status
+        # ``http_status`` is the canonical internal name.  Preserve the
+        # conventional exception attribute too, so callers that need to
+        # distinguish expected API failures do not depend on implementation
+        # details of this envelope class.
+        self.status_code = http_status
         self.retryable = retryable
         self.details = details
 
@@ -180,6 +187,8 @@ __all__ = [
     "RATE_LIMITED",
     "REQUEST_IN_PROGRESS",
     "STRONG_AUTH_INVALID",
+    "PRESENCE_ENROLLMENT_REQUIRED",
+    "PRESENCE_KEY_RETIRED",
     "STRONG_AUTH_REQUIRED",
     "TLS_REQUIRED",
     "UNSUPPORTED_API_VERSION",

@@ -18,6 +18,7 @@ from rex.assistant import Assistant
 from rex.assistant_errors import SpeechToTextError, TextToSpeechError
 from rex.config import settings
 from rex.mqtt_client import RexMQTTClient
+from rex.runtime.foreground import configured_foreground_activity, track_runtime_foreground
 from rex.runtime.invocation import turn_invocation
 from rex.runtime.turn import TurnSource
 from rex.voice_loop import (
@@ -27,6 +28,7 @@ from rex.voice_loop import (
 )
 
 logger = logging.getLogger(__name__)
+_CAPTURE_IDLE_SECONDS = 30
 
 
 def _utc_iso() -> str:
@@ -50,6 +52,16 @@ class AudioSession:
     sequence: int = 0
     buffer: bytearray = field(default_factory=bytearray)
     metadata: dict[str, Any] = field(default_factory=dict)
+    capture_lease: contextlib.ExitStack = field(
+        default_factory=contextlib.ExitStack, init=False, repr=False
+    )
+    capture_timeout: asyncio.TimerHandle | None = field(default=None, init=False, repr=False)
+
+    def finish_capture(self) -> None:
+        if self.capture_timeout is not None:
+            self.capture_timeout.cancel()
+            self.capture_timeout = None
+        self.capture_lease.close()
 
     def append_chunk(self, chunk: bytes, sequence: int | None) -> None:
         if sequence is not None and sequence <= self.sequence:
@@ -64,6 +76,7 @@ class AudioSession:
         self.buffer.extend(chunk)
 
     def reset(self) -> None:
+        self.finish_capture()
         self.buffer.clear()
         self.sequence = 0
         self.metadata.clear()
@@ -87,32 +100,43 @@ class MqttAudioRouter:
         self._text_to_speech = text_to_speech
         self._voice_reference: str | None = None
         self._sessions: dict[str, AudioSession] = {}
-        self._pending_tasks: set[asyncio.Task[Any]] = set()
+        self._pending_tasks: dict[asyncio.Task[Any], AudioSession] = {}
         self._started = False
+        self._stopping = False
 
     async def start(self) -> None:
         if self._started:
             return
 
-        await self._ensure_components()
+        with track_runtime_foreground():
+            await self._ensure_components()
         await self._client.add_subscription("rex/audio_in", self._handle_audio_message)
         await self._client.start(wait_connected=True)
         self._started = True
         logger.info("[MQTT] Audio router started.")
 
     async def stop(self) -> None:
-        if not self._started:
+        if not self._started or self._stopping:
             return
 
-        for task in list(self._pending_tasks):
+        self._stopping = True
+        pending = self._pending_tasks.copy()
+        for task, session in pending.items():
             task.cancel()
-        for task in list(self._pending_tasks):
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        self._pending_tasks.clear()
-
-        await self._client.stop()
-        self._started = False
+            session.finish_capture()
+        try:
+            await self._client.stop()
+        finally:
+            try:
+                for session in self._sessions.values():
+                    session.finish_capture()
+                self._sessions.clear()
+                for task in pending:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+            finally:
+                self._started = False
+                self._stopping = False
         logger.info("[MQTT] Audio router stopped.")
 
     async def _ensure_components(self) -> None:
@@ -136,20 +160,12 @@ class MqttAudioRouter:
             )
 
     async def _handle_audio_message(self, topic: str, payload: dict[str, Any]) -> None:
+        if self._stopping:
+            return
         node_id = payload.get("node_id")
         if not node_id:
             logger.warning("[MQTT] audio message missing node_id.")
             return
-
-        session = self._sessions.setdefault(node_id, AudioSession(node_id=node_id))
-
-        sample_rate = payload.get("sample_rate")
-        if isinstance(sample_rate, int) and sample_rate > 0:
-            session.sample_rate = sample_rate
-
-        codec = payload.get("codec") or payload.get("format")
-        if codec:
-            session.codec = codec
 
         sequence = payload.get("sequence")
         audio_b64 = payload.get("audio")
@@ -163,23 +179,63 @@ class MqttAudioRouter:
             logger.warning("[MQTT] Failed to decode audio chunk from node %s: %s", node_id, exc)
             return
 
+        session = self._sessions.setdefault(node_id, AudioSession(node_id=node_id))
+        final = payload.get("end", False) or payload.get("is_final", False)
+        activity = configured_foreground_activity()
+        if activity is not None:
+            # Observe accepted local packets, from the first chunk through the
+            # handoff to processing. A silent sender cannot hold a lease forever.
+            if session.capture_timeout is None:
+                try:
+                    session.capture_lease.enter_context(activity.enter())
+                except OSError:
+                    logger.warning("MQTT audio admission unavailable")
+                    self._sessions.pop(node_id, None)
+                    return
+            else:
+                session.capture_timeout.cancel()
+            session.capture_timeout = None
+            if not final:
+                session.capture_timeout = asyncio.get_running_loop().call_later(
+                    _CAPTURE_IDLE_SECONDS, session.finish_capture
+                )
+
+        sample_rate = payload.get("sample_rate")
+        if isinstance(sample_rate, int) and sample_rate > 0:
+            session.sample_rate = sample_rate
+
+        codec = payload.get("codec") or payload.get("format")
+        if codec:
+            session.codec = codec
+
         session.append_chunk(chunk, sequence if isinstance(sequence, int) else None)
 
-        if payload.get("end", False) or payload.get("is_final", False):
+        if final:
             task = asyncio.create_task(
-                self._process_session(node_id, session, payload),
+                self._run_session(node_id, session),
                 name=f"rex-mqtt-audio-{node_id}",
             )
-            task.add_done_callback(self._pending_tasks.discard)
-            self._pending_tasks.add(task)
+
+            self._pending_tasks[task] = session
+            task.add_done_callback(self._finish_pending)
             self._sessions.pop(node_id, None)
 
-    async def _process_session(
-        self,
-        node_id: str,
-        session: AudioSession,
-        final_payload: dict[str, Any],
-    ) -> None:
+    def _finish_pending(self, task: asyncio.Task[Any]) -> None:
+        self._pending_tasks.pop(task).finish_capture()
+
+    async def _run_session(self, node_id: str, session: AudioSession) -> None:
+        with contextlib.ExitStack() as stack:
+            activity = configured_foreground_activity()
+            if activity is not None:
+                try:
+                    stack.enter_context(activity.track_workers())
+                except OSError as exc:
+                    logger.warning("MQTT audio admission unavailable: %s", type(exc).__name__)
+                    return
+            session.finish_capture()
+            await self._process_session(node_id, session)
+
+    async def _process_session(self, node_id: str, session: AudioSession) -> None:
         start = session.created_at
 
         def duration_ms():
@@ -205,7 +261,6 @@ class MqttAudioRouter:
         transcript: str | None = None
         try:
             transcript = await self._speech_to_text.transcribe(audio, session.sample_rate)
-            logger.info("[MQTT] Node %s transcript: %s", node_id, transcript)
         except Exception as exc:
             logger.exception("[MQTT] Speech-to-text failed for node %s: %s", node_id, exc)
             await self._publish_error(node_id, "stt_error", str(exc), duration_ms())
@@ -214,7 +269,6 @@ class MqttAudioRouter:
         try:
             with turn_invocation(TurnSource.MQTT, device_id=node_id):
                 reply = await self._assistant.generate_reply(transcript)
-            logger.info("[MQTT] Node %s reply: %s", node_id, reply)
         except Exception as exc:
             logger.exception("[MQTT] LLM generation failed for node %s: %s", node_id, exc)
             await self._publish_error(node_id, "llm_error", str(exc), duration_ms())

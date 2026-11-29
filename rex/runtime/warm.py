@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 
 class WarmState(StrEnum):
@@ -232,6 +232,25 @@ class WarmRuntimeManager:
         except BaseException:
             use_lock.release()
             raise
+
+    def try_acquire_resident(self, name: str) -> WarmLease | None:
+        """Lease an idle-to-use resident component without loading or waiting."""
+        with self._lock:
+            entry = self._entry(name)
+            if not self._is_resident(entry) or not entry.use_lock.acquire(blocking=False):
+                return None
+            assert entry.value is not None
+            entry.ref_count += 1
+            entry.last_used = self._clock()
+            return WarmLease(self, name, entry.value, entry.use_lock, retained=True)
+
+    def resident_state(self, name: str) -> Literal["cold", "busy", "ready"]:
+        """Observe the existing lease boundary without loading or extending residency."""
+        with self._lock:
+            entry = self._entry(name)
+            if not self._is_resident(entry):
+                return "cold"
+            return "busy" if entry.use_lock.locked() else "ready"
 
     def _reserve_load(self, name: str, entry: _WarmEntry) -> bool:
         additional = entry.spec.estimated_cost_mb

@@ -6,9 +6,39 @@ import json
 import os
 import socket
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
+
+# ---------------------------------------------------------------------------
+# Runtime-state isolation (TEST-HARNESS-ENV)
+# ---------------------------------------------------------------------------
+# A source checkout is its own runtime root when ASKREX_RUNTIME_DIR is unset,
+# so tests that use default paths would write .env, Memory/<id>/ and data/
+# into the repository.  Conversely, inherited specific overrides such as
+# ASKREX_HOUSEHOLD_DATA_DIR outrank a fixture's REX_DATA_DIR and would funnel
+# every test into one shared store.  Tests therefore start from a clean slate:
+# inherited path overrides are removed for the whole session and every test
+# gets its own disposable runtime root below the system temp directory.
+# Production path resolution in rex.runtime_paths is unchanged.
+_INHERITED_RUNTIME_PATH_ENV = (
+    "ASKREX_RUNTIME_DIR",
+    "ASKREX_CONFIG_PATH",
+    "ASKREX_ENV_PATH",
+    "ASKREX_PROFILES_DIR",
+    "REX_DATA_DIR",
+    "ASKREX_HOUSEHOLD_DATA_DIR",
+    "ASKREX_USERS_DATA_DIR",
+    "ASKREX_MEMORY_DIR",
+)
+for _inherited_name in _INHERITED_RUNTIME_PATH_ENV:
+    os.environ.pop(_inherited_name, None)
+
+_SESSION_RUNTIME_ROOT = Path(tempfile.mkdtemp(prefix="askrex-pytest-runtime-"))
+# Import-time defaults (module constants evaluated during collection) resolve
+# here rather than inside the checkout.
+os.environ["ASKREX_RUNTIME_DIR"] = str(_SESSION_RUNTIME_ROOT)
 
 # rex.cli raises SystemExit on Python versions other than 3.11 (its supported
 # runtime).  Any test module that imports rex.cli at module level will cause
@@ -131,6 +161,25 @@ else:
 
 # Signal that tests are running (some modules might check this)
 os.environ["REX_TESTING"] = "true"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_runtime_root(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """Give each test its own runtime root; explicit fixture paths still win.
+
+    Fixtures that set REX_DATA_DIR, ASKREX_HOUSEHOLD_DATA_DIR, or other specific
+    paths override this default because rex.runtime_paths prefers the more
+    specific setting.  Tests that need the source-checkout fallback must
+    ``monkeypatch.delenv("ASKREX_RUNTIME_DIR")`` explicitly.
+    """
+    # A sibling directory, not inside the test's own tmp_path, so tests that
+    # list or assert on tmp_path contents see only what they created.
+    runtime = tmp_path_factory.mktemp("askrex-runtime")
+    monkeypatch.setenv("ASKREX_RUNTIME_DIR", str(runtime))
+    return runtime
+
 
 # Optional: Directory for shared test fixtures
 FIXTURES_DIR = ROOT / "tests" / "fixtures"

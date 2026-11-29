@@ -290,6 +290,7 @@ Capabilities response:
     "websocket_chat": true,
     "voice_upload": true,
     "tts": true,
+    "attachments": true,
     "live_voice": false,
     "notifications": false,
     "approvals": false,
@@ -298,7 +299,7 @@ Capabilities response:
 }
 ```
 
-Each feature is true only after its real backend path and automated tests exist. Configuration alone does not make a capability true.
+Each feature is true only after its real backend path and automated tests exist. Configuration alone does not make a capability true. `attachments` (US-086 slice) has no optional ML runtime dependency, so it is reported unconditionally true, like `authentication`.
 
 ### 6.3 Chat
 
@@ -321,11 +322,12 @@ Canonical chat request:
     "device": "iphone",
     "location_hint": "home",
     "response_preference": "brief"
-  }
+  },
+  "attachment_ids": []
 }
 ```
 
-No `user_id`, role, permissions, approval, or risk fields are accepted.
+No `user_id`, role, permissions, approval, or risk fields are accepted. `attachment_ids` is optional (default `[]`), holds at most 5 unique UUIDs (`PAYLOAD_TOO_LARGE` beyond that), and each ID must already belong to the authenticated user, the same paired device, and this exact `conversation_id` — see section 6.5.
 
 Non-streaming response:
 
@@ -336,9 +338,12 @@ Non-streaming response:
   "conversation_id": "<conversation-id>",
   "response": "The downstairs lights are off.",
   "status": "verified",
-  "events": []
+  "events": [],
+  "attachments": []
 }
 ```
+
+`attachments` mirrors the resolved `attachment_ids` as safe provenance metadata (section 6.5); it is empty when the request had none. The HTTP streaming and WebSocket terminal events carry the same `attachments` field.
 
 Normal conversational replies use `completed`. `verified` is reserved for externally verified results.
 
@@ -373,10 +378,9 @@ Voice response:
   "request_id": "<request-id>",
   "transcript": "Turn off the downstairs lights",
   "response": "The downstairs lights are off.",
-  "status": "verified",
-  "tool_used": "home_assistant",
-  "tts_base64": "<base64-audio>",
-  "tts_mime_type": "audio/mpeg"
+  "status": "attempted",
+  "toolUsed": null,
+  "ttsBase64": "<base64-audio>"
 }
 ```
 
@@ -396,32 +400,175 @@ TTS validates text length, resolves only an allowed/available voice, avoids logg
 ```json
 {
   "request_id": "<request-id>",
-  "audio_base64": "<base64-audio>",
-  "mime_type": "audio/mpeg",
-  "voice": "default"
+  "audio_url": "data:audio/mpeg;base64,<base64-audio>"
 }
 ```
 
-### 6.5 Explicit scaffolds
+The provider-neutral SpeechRouter (S35) preserves these shapes. The MIME type
+in `audio_url` describes the provider that actually synthesized the returned
+audio. `voice` may be an AskRex-owned alias (`majel`, `james`, `cole`) on the
+request side. See `docs/voice/S35_MOBILE_GATEWAY_SPEECH_CONTRACT.md`.
+
+### 6.5 Attachments (US-086 slice)
+
+```text
+POST /mobile/attachments
+```
+
+Attachments are private, short-lived, per-conversation chat inputs. They are not indexed, promoted to memory, or injected into unrelated turns — that broader indexing/memory work remains a later US-086 slice.
+
+Upload requires Bearer authentication with the `attachments.upload` scope and `multipart/form-data` with exactly two parts:
+
+- `conversation_id`: required UUID form field (repeated fields are rejected);
+- `attachment`: required single file part.
+
+Limits (`mobile_api` config): `max_attachment_bytes` (default 10 MiB, enforced from a bounded incremental read — declared `Content-Length` is never trusted alone), `max_attachments_per_conversation` (default 5, `PAYLOAD_TOO_LARGE`), `attachment_retention_seconds` (default 3600; expired rows/bytes are cleaned up lazily on the next create/reference call).
+
+Content type is never taken from the client's declared MIME type or filename extension. It is sniffed from bounded, non-decoding structural validation of the bytes themselves (PNG chunk/CRC walking, JPEG segment framing, HEIC/HEIF BMFF box walking, PDF object/trailer/xref resolution, or else plain UTF-8 text); anything else, including a bare matching signature without a complete container, returns `INVALID_MEDIA` (415). The response filename is a sanitized basename only — client directory components are stripped and never echoed back.
+
+Upload response:
+
+```json
+{
+  "request_id": "<request-id>",
+  "status": "ready",
+  "attachment": {
+    "attachment_id": "<UUID>",
+    "conversation_id": "<conversation-id>",
+    "filename": "note.txt",
+    "media_type": "text/plain",
+    "size_bytes": 12
+  }
+}
+```
+
+To use an uploaded attachment, the client passes its `attachment_id` in the chat request's `attachment_ids` (section 6.3, at most 5 per message). The server re-validates that every referenced ID belongs to the authenticated user, the same paired device, this exact `conversation_id`, and has not expired, returning `FORBIDDEN` (403) otherwise — an attachment can never be referenced from a different conversation, device, or user than the one that uploaded it. Matching chat/SSE/WebSocket responses echo the same safe `attachment` metadata (never a filesystem path) in their `attachments` field.
+
+### 6.6 Explicit scaffolds
 
 Until their real ownership, permission, and persistence contracts are implemented, these routes return HTTP 501 with `NOT_IMPLEMENTED` and their capability remains false:
 
 ```text
-GET  /mobile/home/entities
-POST /mobile/home/command
-GET  /mobile/notifications
 GET  /mobile/approvals
-GET  /mobile/tasks
+GET  /mobile/tasks?type=waiting
 GET  /mobile/workflows
-GET  /mobile/audit-log
-GET  /mobile/settings
 ```
 
 A scaffold never returns fake entities, actions, notifications, tasks, settings, approvals, or success states.
 
+### 6.6.1 Notification inbox (contract `2026-11-22.combined.5`)
+
+Both routes require a paired device grant with the `notifications.read` scope; a bootstrap session or a grant without it gets 403 `FORBIDDEN`. The owner is always the authenticated principal; client-supplied user IDs are ignored.
+
+- `GET /mobile/notifications?limit=<1-50, default 20>&cursor=<opaque>` returns `{"notifications": [...], "next_cursor": <string or null>}`, newest first. Each item is `{id, type, title, body, timestamp, read, actionable, actions}` with `type` one of `info`, `warning`, `security`, `smart_home`, `business`, `timestamp` in UTC ISO 8601 with `Z`, and `actionable: false` with empty `actions` until a notification action protocol exists. The cursor is opaque, HMAC-bound to the owner and the page position; a malformed, tampered or another user's cursor and an out-of-range `limit` give 400 `BAD_REQUEST`. Legacy rows without an owner stay quarantined and are never listed. A store failure is 503 `BACKEND_UNAVAILABLE`, never an empty list.
+- `POST /mobile/notifications/read` with exactly `{"notification_id": "<id>"}` records the read time once and returns `{"notification_id": "<id>", "read": true}` only after readback. Unknown and foreign IDs both give 404 `NOT_FOUND`.
+
+`capabilities.features.notifications` is true for this inbox. Push delivery (APNs) is not implemented and is not implied.
+
+### 6.6.2 One-off reminders (contract `2026-11-24.combined.6`)
+
+`GET /mobile/reminders` requires a live paired device grant with `tasks.read`.
+The server lists only the session owner's records and rechecks the grant before
+disclosure. The optional `limit` is 1 to 50 and defaults to 20. Pass the returned
+opaque, owner-bound `next_cursor` to read the next page in due-time order.
+
+Each successful page is `{reminders, next_cursor}` with `Cache-Control: no-store`.
+Items have `id`, `title`, `due_at` (UTC ISO 8601 with `Z`), and `status`
+(`pending`, `fired`, `done`, or `canceled`). `fired` is the stored scheduler
+state. Delivery to a particular device or channel requires separate evidence.
+An invalid cursor or limit returns 400. An invalid or revoked session returns
+401. A bootstrap session or missing scope returns 403. An unreadable store
+returns retryable 503. Reminder edits and generic task management remain open.
+
+### 6.6.3 Command History (contract `2026-11-24.combined.7`)
+
+`GET /mobile/audit-log` requires the current paired grant to include the
+explicit `audit.read` scope. The desktop offers it unchecked on new
+enrollments. The authenticated principal selects the owner. Each request
+rechecks the session and grant before disclosing rows.
+
+The response is `{history_version, entries, next_cursor}` with
+`history_version: "2026-11-24.audit.1"` and `Cache-Control: no-store`.
+Rows contain an opaque ID, timestamp, the fixed kind `home_command`, the
+approved risk and one of `verified`, `attempted_unverified`, `failed`,
+or `denied`. The summaries cover recent mobile Home commands that reach
+the canonical outcome boundary. The gateway reads the latest 1 MiB of
+the owner's audit file and publishes no raw audit fields.
+
+Pass `limit` from 1 to 20 (default 20), an optional `outcome` filter,
+and the returned cursor for subsequent pages in newest-first order.
+Cursors are signed and bound to the owner, grant and filter. A refresh
+reads the current window. An invalid filter, limit or cursor gives 400,
+a revoked session gives 401, a missing grant gives 403, and a store read
+failure gives retryable 503. The phone uses authenticated pinned GET with
+an eight-second timeout and cancels pending reads on a visit change.
+
+### 6.6.4 Scheduled tasks (contract `2026-11-24.combined.8`)
+
+`GET /mobile/tasks` or `GET /mobile/tasks?type=scheduled` requires a live
+paired grant with `tasks.read`. It reads the current shared scheduler
+snapshot and lists only jobs explicitly marked private for the session
+owner. The gateway rechecks the grant before returning any rows.
+
+The response is `{tasks, next_cursor}` with `Cache-Control: no-store`.
+Each summary contains an opaque `id`, display `name`, `enabled`,
+`scheduled_at` (UTC, null while disabled), and `last_interrupted_at`
+(UTC or null). An enabled flag and scheduled time describe the stored
+schedule. An interruption records an unknown outcome. Prompts, handlers,
+workflow references and arbitrary scheduler metadata stay on Core.
+
+Use `limit` from 1 to 50 (default 20) and the signed, grant-bound
+`next_cursor` for subsequent pages in opaque ID order. A malformed limit,
+cursor or task type returns 400. An unreadable store returns retryable 503.
+Waiting-task reads and mobile task mutations remain open.
+
+### 6.6.5 Rex privacy settings (contract `2026-11-24.combined.9`)
+
+`GET /mobile/settings` uses the authenticated owner's canonical privacy
+preferences. It requires `settings.read` on a current paired grant and
+checks the grant again before returning data. The desktop pairing option
+starts unchecked. The read grant also covers the existing context and
+output settings reads.
+
+The response contains `settings_version: "2026-11-24.settings.1"` and two
+booleans, `location_assist` and `proactive_assistance`. The latter is a
+preference. Separate live authority controls any unattended work. This
+summary omits location coordinates, sharing recipients, uploads, and
+context sources, and sends `Cache-Control: no-store`.
+
+An invalid or revoked session returns 401. A bootstrap session or missing
+grant returns 403. The phone reads through the authenticated transport with
+an eight-second timeout, aborts reads when the paired visit changes, and
+offers a manual refresh. Changes use the existing desktop settings.
+
+### 6.7 Home Assistant
+
+```text
+GET  /mobile/home/entities
+POST /mobile/home/command
+```
+
+The public `features.home_assistant` boolean stays false while full mobile
+Home availability is gated. It reveals no household provider configuration.
+The existing authenticated entity route is the read-availability check for
+a current paired device with `home.read` and live `ha_control` or admin
+permission. It returns the existing `configured`, `rooms`, and `devices`
+fields. `configured: false` indicates missing integration configuration.
+A fresh successful provider read can return an empty list with
+`configured: true`. Timeout, redirect, unreadable or malformed provider
+response yields a redacted, retryable `503 BACKEND_UNAVAILABLE`. Responses
+with inventory data are private and must not be cached.
+
+Control additionally requires `home.control` and an approval bound to the
+exact action. See [Mobile Strong Authentication](STRONG_AUTH.md) for proof,
+consumption and readback. A successful inventory read never grants control.
+
 ## 7. Canonical WebSocket protocol
 
-All wire fields use `snake_case`. The mobile TypeScript boundary may map names internally, but the network contract is not mixed-case.
+All wire fields use `snake_case` except the historical mobile voice response
+fields `toolUsed` and `ttsBase64`, which remain camelCase for compatibility
+with the shipped client. New voice fields must not introduce another casing
+style.
 
 ### 7.1 Authentication
 

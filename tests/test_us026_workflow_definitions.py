@@ -234,6 +234,24 @@ class TestWorkflowsStored:
         workflows = Workflow.list_workflows(workflow_dir=tmp_path / "nonexistent")
         assert workflows == []
 
+    def test_workflow_list_ignores_mismatched_records_and_keeps_logs_private(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        workflow = make_workflow(title="Available")
+        workflow.save(workflow_dir=tmp_path)
+        (tmp_path / "copied-record.json").write_text(workflow.model_dump_json(), encoding="utf-8")
+        (tmp_path / "broken.json").write_text(
+            '{"title": {"private": "synthetic-private-value"}}', encoding="utf-8"
+        )
+
+        assert [record.workflow_id for record in Workflow.list_workflows(tmp_path)] == [
+            workflow.workflow_id
+        ]
+        assert "Could not read workflow record" in caplog.text
+        assert "Workflow record does not match its reference" in caplog.text
+        assert "synthetic-private-value" not in caplog.text
+        assert str(tmp_path) not in caplog.text
+
     def test_workflow_list_workflows_filter_by_status(self, tmp_path: Path) -> None:
         wf_queued = make_workflow(title="q")
         wf_failed = make_workflow(title="f")

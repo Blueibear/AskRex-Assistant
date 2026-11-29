@@ -25,6 +25,7 @@ import re
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 from .config import settings
 from .runtime_paths import memory_dir as get_memory_dir
@@ -138,11 +139,40 @@ def get_session_user() -> str | None:
     return _validated_candidate(session.get("active_user"), source="session")
 
 
+def get_desktop_owner_snapshot() -> tuple[str, str] | None:
+    """Read a live, stable persisted owner selection without a config fallback."""
+    path = _session_state_path()
+    try:
+        with path.open("rb") as handle:
+            before = os.fstat(handle.fileno())
+            if datetime.now(UTC).timestamp() - before.st_mtime > settings.session_ttl_hours * 3600:
+                return None
+            data = handle.read(8193)
+        after = path.stat()
+        stamp = (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_size)
+        if stamp != (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size):
+            return None
+        if len(data) > 8192:
+            return None
+        state = json.loads(data)
+        if not isinstance(state, dict) or not isinstance(state.get("active_user"), str):
+            return None
+        generation = state.get("selection_epoch", ":".join(map(str, stamp)))
+        if "selection_epoch" in state and (
+            not isinstance(generation, str) or re.fullmatch(r"[0-9a-f]{32}", generation) is None
+        ):
+            return None
+        return validate_user_id(state["active_user"]), generation
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
 def set_session_user(user_id: str) -> None:
     """Set the active user in session state."""
     user_id = validate_user_id(user_id)
     session = _load_session()
     session["active_user"] = user_id
+    session["selection_epoch"] = uuid4().hex
     _save_session(session)
     logger.info("Session active user set to: %s", user_id)
 
@@ -151,6 +181,7 @@ def clear_session_user() -> None:
     """Clear the active user from session state."""
     session = _load_session()
     session.pop("active_user", None)
+    session.pop("selection_epoch", None)
     _save_session(session)
 
 

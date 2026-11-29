@@ -161,14 +161,20 @@ def test_turn_context_rejects_invalid_scope_on_direct_construction() -> None:
         replace(_context(), scope="global")  # type: ignore[arg-type]
 
 
-def test_event_observer_failure_does_not_change_wrapped_result() -> None:
+def test_event_observer_failure_does_not_change_wrapped_result(caplog) -> None:
     def broken_observer(_event: object) -> None:
-        raise RuntimeError("observer unavailable")
+        raise RuntimeError("private-observer-canary")
 
+    context = _context()
     result = TurnEngine().execute(
-        _context(),
+        context,
         lambda _events: "operation-result",
         on_event=broken_observer,
     )
 
     assert result == "operation-result"
+    records = [record for record in caplog.records if record.name == "rex.runtime.events"]
+    assert len(records) == 2
+    assert all(record.exc_info is None for record in records)
+    assert "private-observer-canary" not in caplog.text
+    assert context.turn_id not in caplog.text

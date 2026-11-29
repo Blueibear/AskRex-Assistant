@@ -79,12 +79,16 @@ def _require_key(payload: dict[str, Any]) -> str:
 
 
 def _require_context(payload: dict[str, Any]) -> tuple[str, str | None, str]:
+    from rex.credential_vault import CHATGPT_SUBSCRIPTION_INTEGRATION
+
     integration = str(payload.get("integration") or "").strip()
     slot = str(payload.get("slot") or "").strip()
     account_value = payload.get("account")
     account = str(account_value).strip() if isinstance(account_value, str) else None
     if not integration or not slot:
         raise ValueError("'integration' and 'slot' are required")
+    if integration == CHATGPT_SUBSCRIPTION_INTEGRATION:
+        raise PermissionError("ChatGPT plan credentials require the subscription lifecycle")
     return integration, account or None, slot
 
 
@@ -145,8 +149,14 @@ def _handle_delete(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_list(payload: dict[str, Any]) -> dict[str, Any]:
+    from rex.credential_vault import CHATGPT_SUBSCRIPTION_INTEGRATION
+
     vault = _get_vault(payload)
-    entries = [asdict(entry) for entry in vault.list_entries()]
+    entries = [
+        asdict(entry)
+        for entry in vault.list_entries()
+        if entry.integration != CHATGPT_SUBSCRIPTION_INTEGRATION
+    ]
     return {"ok": True, "entries": entries}
 
 

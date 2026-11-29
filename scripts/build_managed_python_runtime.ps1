@@ -78,13 +78,19 @@ try {
     New-Item -ItemType Directory -Force -Path $sitePackages | Out-Null
     & $BuildPython -m pip install --disable-pip-version-check --no-compile --no-deps --upgrade --target $sitePackages $wheel.FullName
     if ($LASTEXITCODE -ne 0) { throw 'AskRex runtime dependency installation failed.' }
-    & $BuildPython -m pip install --disable-pip-version-check --no-compile --upgrade --target $sitePackages -r (Join-Path $repoRoot 'requirements-electron-runtime.txt')
-    if ($LASTEXITCODE -ne 0) { throw 'Electron core runtime dependency installation failed.' }
-
+    $runtimeRequirements = @('-r', (Join-Path $repoRoot 'requirements-electron-runtime.txt'))
+    if ($RuntimeProfile -ne 'Full') {
+        $runtimeRequirements += @('-c', (Join-Path $repoRoot 'requirements-electron-runtime-windows.constraints.txt'))
+    }
     if ($RuntimeProfile -eq 'Voice') {
-        & $BuildPython -m pip install --disable-pip-version-check --no-compile --upgrade --target $sitePackages -r (Join-Path $repoRoot 'requirements-electron-voice.txt')
-        if ($LASTEXITCODE -ne 0) { throw 'Voice runtime dependency installation failed.' }
-    } elseif ($RuntimeProfile -eq 'Full') {
+        # Resolve both manifests together so Voice transitive dependencies cannot
+        # overwrite a reviewed Core pin in the target directory.
+        $runtimeRequirements += @('-r', (Join-Path $repoRoot 'requirements-electron-voice.txt'))
+    }
+    & $BuildPython -m pip install --disable-pip-version-check --no-compile --upgrade --target $sitePackages @runtimeRequirements
+    if ($LASTEXITCODE -ne 0) { throw 'Electron runtime dependency installation failed.' }
+
+    if ($RuntimeProfile -eq 'Full') {
         & $BuildPython -m pip install --disable-pip-version-check --no-compile --upgrade --target $sitePackages ($wheel.FullName + '[full]')
         if ($LASTEXITCODE -ne 0) { throw 'Full runtime dependency installation failed.' }
     }
@@ -93,7 +99,7 @@ try {
     & $runtimePython -I -c "import rex, requests; print('managed-runtime-ok')"
     if ($LASTEXITCODE -ne 0) { throw 'Managed runtime import smoke test failed.' }
     if ($RuntimeProfile -eq 'Voice') {
-        & $runtimePython -I -c "import torch, whisper, openwakeword, scipy, onnxruntime, sklearn; assert torch.__version__.split('+', 1)[0] == '2.12.1'; print('managed-voice-runtime-ok')"
+        & $runtimePython -I (Join-Path $PSScriptRoot 'verify_dependency_profile.py') --profile electron_voice
         if ($LASTEXITCODE -ne 0) { throw 'Managed Voice runtime dependency smoke test failed.' }
     }
     & $runtimePython -I -c "import importlib.util, sys; sys.exit(1 if importlib.util.find_spec('flask') else 0)"

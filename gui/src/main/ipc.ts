@@ -1,6 +1,7 @@
 import type { BrowserWindow } from 'electron'
 import { registerChatHandlers } from './handlers/chat'
 import { registerVoiceHandlers } from './handlers/voice'
+import { registerMicrophoneForegroundHandlers } from './handlers/microphoneForeground'
 import { registerTaskHandlers } from './handlers/tasks'
 import { registerCalendarHandlers } from './handlers/calendar'
 import { registerRemindersHandlers } from './handlers/reminders'
@@ -23,6 +24,9 @@ import { registerDevicesHandlers } from './handlers/devices'
 import { registerQuickActionsHandlers } from './handlers/quickActions'
 import { registerPairingHandlers } from './handlers/pairing'
 import { registerProfileHandlers } from './handlers/profile'
+import { registerChatGptPlanHandlers } from './handlers/chatGptPlan'
+import { registerAgentWorkspaceHandlers } from './handlers/agentWorkspaces'
+import { registerDesktopAgentHandlers } from './handlers/desktopAgent'
 import type { ElectronSessionIdentity } from './sessionIdentity'
 
 export function registerAuthenticatedIpcHandlers(
@@ -31,7 +35,7 @@ export function registerAuthenticatedIpcHandlers(
 ): void {
   registerChatHandlers(session)
   registerVoiceHandlers(session)
-  registerTaskHandlers(session)
+  registerTaskHandlers(session, mainWindow)
   registerCalendarHandlers(session)
   registerRemindersHandlers(session)
   registerMemoriesHandlers(session)
@@ -40,7 +44,6 @@ export function registerAuthenticatedIpcHandlers(
   registerNotificationHandlers(mainWindow)
   registerSpeakerHandlers(session)
   registerOutputRoutingHandlers(session)
-  registerContextPolicyHandlers(session)
   registerFileHandlers(session)
   registerShoppingHandlers(session)
   registerLogsHandlers()
@@ -53,4 +56,11 @@ export function registerAuthenticatedIpcHandlers(
   registerQuickActionsHandlers(session)
   registerPairingHandlers(session)
   registerProfileHandlers(session)
+  if (mainWindow) {
+    registerMicrophoneForegroundHandlers(mainWindow)
+    registerContextPolicyHandlers(mainWindow, session)
+    registerChatGptPlanHandlers(mainWindow, session)
+    registerAgentWorkspaceHandlers(mainWindow, session)
+    registerDesktopAgentHandlers(mainWindow, session)
+  }
 }

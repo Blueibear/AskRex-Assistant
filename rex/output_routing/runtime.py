@@ -62,8 +62,16 @@ def user_local_now(user_id: str) -> datetime:
     return datetime.now(UTC).astimezone(zone)
 
 
+def optional_output_in_quiet_hours(user_id: str) -> bool:
+    """Check the current owner policy without refreshing or resolving audio targets."""
+    registry = AudioTargetRegistry((), authorized_target_ids={})
+    quiet = OutputRoutingService(registry).get_policy(user_id).quiet_hours
+    return quiet.enabled and quiet.active_at(user_local_now(user_id))
+
+
 __all__ = [
     "get_output_routing_service",
+    "optional_output_in_quiet_hours",
     "set_output_registry_provider",
     "user_local_now",
 ]

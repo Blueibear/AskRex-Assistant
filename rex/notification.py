@@ -12,17 +12,24 @@ with priority-based routing and digest mode for batching low-priority alerts.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import sqlite3
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time
 from pathlib import Path
-from typing import Literal
+from threading import Lock
+from typing import Literal, TypeGuard
 
 from pydantic import BaseModel, Field
 
 from rex import email_service
+from rex.file_transactions import atomic_write_text, file_transaction
+from rex.identity import validate_user_id
+from rex.notifications.models import Notification, NotificationPriority, NotificationStore
 from rex.retry import RetryPolicy, retry_call
 
 logger = logging.getLogger(__name__)
@@ -39,6 +46,16 @@ def get_email_service():
     resolving the factory dynamically from ``rex.email_service``.
     """
     return email_service.get_email_service()
+
+
+def _valid_inbox_source_id(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and 0 < len(value) <= 512 and bool(value.strip())
+
+
+def _inbox_label(value: object, fallback: str) -> str:
+    if isinstance(value, str):
+        return " ".join(value[:200].split()) or fallback
+    return fallback
 
 
 def _utc_now() -> datetime:
@@ -127,6 +144,20 @@ class DigestQueue:
     last_flush_at: datetime | None = None
 
 
+def _notification_owner(notification: NotificationRequest) -> str | None:
+    owner = notification.metadata.get("user_id")
+    email_owner = notification.metadata.get("email_user_id")
+    if owner is not None and email_owner is not None and owner != email_owner:
+        return None
+    candidate = email_owner if owner is None else owner
+    if not isinstance(candidate, str):
+        return None
+    try:
+        return validate_user_id(candidate)
+    except ValueError:
+        return None
+
+
 # --- Notifier ---
 
 
@@ -163,48 +194,51 @@ class Notifier:
         self.max_sent_log_entries = max_sent_log_entries
         self.digest_queues: dict[str, DigestQueue] = {}
         self._sent_log: dict[str, str] = {}
-        self._load_digests()
+        self.storage_path.mkdir(parents=True, exist_ok=True)
+        try:
+            self._load_digests()
+        except OSError:
+            logger.warning("Digest queues are unavailable")
         self._load_sent_log()
 
     def _load_digests(self) -> None:
-        """Load digest queues from disk."""
-        self.storage_path.mkdir(parents=True, exist_ok=True)
-        if self.digest_file.exists():
-            try:
-                with open(self.digest_file) as f:
-                    data = json.load(f)
-                for channel, queue_data in data.items():
-                    notifications = [
-                        NotificationRequest.model_validate(n)
-                        for n in queue_data.get("notifications", [])
-                    ]
-                    last_flush_str = queue_data.get("last_flush_at")
-                    last_flush = datetime.fromisoformat(last_flush_str) if last_flush_str else None
-                    self.digest_queues[channel] = DigestQueue(
-                        channel=channel,
-                        notifications=notifications,
-                        last_flush_at=last_flush,
-                    )
-                logger.info(f"Loaded {len(self.digest_queues)} digest queues from disk")
-            except Exception as e:
-                logger.warning(f"Failed to load digest queues: {e}")
-                self.digest_queues = {}
+        """Refresh the whole snapshot, preserving an unreadable file for recovery."""
+        try:
+            text = self.digest_file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            self.digest_queues = {}
+            return
+        except UnicodeError as exc:
+            raise OSError("Digest queue is unreadable") from exc
+        try:
+            data = json.loads(text)
+            queues = {}
+            for channel, queue_data in data.items():
+                rows = queue_data["notifications"]
+                if not isinstance(rows, list):
+                    raise ValueError("Invalid digest queue")
+                notifications = [NotificationRequest.model_validate(row) for row in rows]
+                last_flush_str = queue_data.get("last_flush_at")
+                queues[channel] = DigestQueue(
+                    channel=channel,
+                    notifications=notifications,
+                    last_flush_at=(
+                        datetime.fromisoformat(last_flush_str) if last_flush_str else None
+                    ),
+                )
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise OSError("Digest queue is unreadable") from exc
+        self.digest_queues = queues
 
     def _save_digests(self) -> None:
-        """Save digest queues to disk."""
-        try:
-            data = {}
-            for channel, queue in self.digest_queues.items():
-                data[channel] = {
-                    "notifications": [n.model_dump(mode="json") for n in queue.notifications],
-                    "last_flush_at": (
-                        queue.last_flush_at.isoformat() if queue.last_flush_at else None
-                    ),
-                }
-            with open(self.digest_file, "w") as f:
-                json.dump(data, f, indent=2, default=str)
-        except Exception as e:
-            logger.error(f"Failed to save digest queues: {e}")
+        """Save the current snapshot while the digest file transaction is held."""
+        data = {}
+        for channel, queue in self.digest_queues.items():
+            data[channel] = {
+                "notifications": [n.model_dump(mode="json") for n in queue.notifications],
+                "last_flush_at": queue.last_flush_at.isoformat() if queue.last_flush_at else None,
+            }
+        atomic_write_text(self.digest_file, json.dumps(data, indent=2))
 
     def _load_sent_log(self) -> None:
         """Load sent notification idempotency log."""
@@ -214,8 +248,8 @@ class Notifier:
             with open(self.sent_log_file, encoding="utf-8") as f:
                 data = json.load(f)
             self._sent_log = dict(data.get("sent", {}).items())
-        except Exception as e:
-            logger.warning(f"Failed to load sent log: {e}")
+        except Exception as exc:
+            logger.warning("Failed to load sent log (%s)", type(exc).__name__)
             self._sent_log = {}
 
     def _save_sent_log(self) -> None:
@@ -224,8 +258,8 @@ class Notifier:
             payload = {"sent": self._sent_log}
             with open(self.sent_log_file, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
-        except Exception as e:
-            logger.warning(f"Failed to save sent log: {e}")
+        except Exception as exc:
+            logger.warning("Failed to save sent log (%s)", type(exc).__name__)
 
     def _prune_sent_log(self) -> None:
         """Prune the sent log to the most recent entries."""
@@ -258,14 +292,8 @@ class Notifier:
         Args:
             notification: The notification to send
         """
-        logger.info(f"Sending {notification.priority} notification: {notification.title}")
-
         if self._is_duplicate(notification):
-            logger.info(
-                "Skipping duplicate notification %s (idempotency key %s)",
-                notification.id,
-                self._idempotency_key(notification),
-            )
+            logger.info("Skipping duplicate notification")
             return
 
         if (
@@ -280,10 +308,7 @@ class Notifier:
                 )
                 self._queue_digest(notification)
             else:
-                logger.info(
-                    "Suppressing notification during quiet hours/DND: %s",
-                    notification.title,
-                )
+                logger.info("Suppressing notification during quiet hours/DND")
             return
 
         if notification.priority == "urgent":
@@ -295,7 +320,7 @@ class Notifier:
         elif notification.priority == "digest":
             self._queue_digest(notification)
         else:
-            logger.warning(f"Unknown priority: {notification.priority}")
+            logger.warning("Unknown notification priority")
             return
 
         if self.escalation_manager and notification.priority == "urgent":
@@ -311,39 +336,32 @@ class Notifier:
         for channel in notification.channel_preferences:
             try:
                 self._dispatch_to_channel(channel, notification)
-            except Exception as e:
-                logger.error(f"Failed to send urgent notification to {channel}: {e}")
+            except Exception as exc:
+                logger.error("Urgent notification dispatch failed (%s)", type(exc).__name__)
 
     def _send_normal(self, notification: NotificationRequest) -> None:
         """Send normal notification to first available channel."""
         for channel in notification.channel_preferences:
             try:
                 self._dispatch_to_channel(channel, notification)
-                logger.debug(
-                    f"Sent normal notification to {channel}, " f"skipping remaining channels"
-                )
                 break
-            except Exception as e:
-                logger.warning(f"Failed to send to {channel}, trying next channel: {e}")
+            except Exception as exc:
+                logger.warning("Notification channel failed, trying next (%s)", type(exc).__name__)
                 continue
 
     def _queue_digest(self, notification: NotificationRequest) -> None:
         """Add notification to digest queue."""
-        if self._is_duplicate(notification):
-            logger.info(
-                "Skipping duplicate digest notification %s (idempotency key %s)",
-                notification.id,
-                self._idempotency_key(notification),
-            )
-            return
-        for channel in notification.channel_preferences:
-            if channel not in self.digest_queues:
-                self.digest_queues[channel] = DigestQueue(channel=channel)
-            self.digest_queues[channel].notifications.append(notification)
-            logger.debug(f"Queued digest notification for {channel}")
-
-        self._save_digests()
-        self._mark_sent(notification)
+        with file_transaction(self.digest_file):
+            self._load_digests()
+            if self._is_duplicate(notification):
+                logger.info("Skipping duplicate digest notification")
+                return
+            for channel in notification.channel_preferences:
+                queue = self.digest_queues.setdefault(channel, DigestQueue(channel=channel))
+                queue.notifications.append(notification)
+                logger.debug("Queued digest notification")
+            self._save_digests()
+            self._mark_sent(notification)
 
     def _dispatch_to_channel(self, channel: str, notification: NotificationRequest) -> None:
         """Dispatch notification to a specific channel.
@@ -366,7 +384,7 @@ class Notifier:
             elif channel == "ha_tts":
                 self._send_to_ha_tts(notification)
             else:
-                logger.warning(f"Unknown channel: {channel}")
+                logger.warning("Unknown channel for notification")
 
         if channel == "dashboard":
             _dispatch()
@@ -383,12 +401,11 @@ class Notifier:
             _dispatch,
             policy=retry_policy,
             on_retry=lambda attempt, exc, delay: logger.warning(
-                "Notification dispatch retry %d/%d for %s in %.1fs: %s",
+                "Notification dispatch retry %d/%d in %.1fs (%s)",
                 attempt,
                 retry_policy.attempts,
-                channel,
                 delay,
-                exc,
+                type(exc).__name__,
             ),
         )
 
@@ -396,16 +413,9 @@ class Notifier:
         """Send a notification directly to a specific channel."""
         self._dispatch_to_channel(channel, notification)
 
-    def _send_to_dashboard(self, notification: NotificationRequest) -> None:
-        """Log notification to the dashboard channel.
-
-        The legacy dashboard notification store is pending retirement as part
-        of the OpenClaw migration.  Notifications are logged here; OpenClaw
-        will handle persistent dashboard delivery once the migration is complete.
-        """
-        # OPENCLAW-REPLACE: restore persistent storage here once the OpenClaw
-        # dashboard adapter is wired in and the legacy store is retired.
-        logger.info("[DASHBOARD] %s: %s", notification.title, notification.body)
+    def _send_to_dashboard(self, _notification: NotificationRequest) -> None:
+        """Report the unavailable legacy dashboard channel."""
+        logger.info("Legacy dashboard notification delivery is unavailable")
 
     def _send_to_email(self, notification: NotificationRequest) -> None:
         """Send notification via email.
@@ -425,28 +435,14 @@ class Notifier:
             ``email_account_id`` — route through a specific account owned by
                                    that user (optional).
         """
+        route = self._email_route(notification)
+        if route is None:
+            logger.warning("Email notification skipped without an explicit valid route")
+            return
+        user_id, to_email, account_id = route
+
         try:
             service = get_email_service()
-
-            to_email = notification.metadata.get("to_email")
-            account_id = notification.metadata.get("email_account_id")
-            user_id = notification.metadata.get("email_user_id")
-
-            if not to_email:
-                logger.warning(
-                    "[EMAIL] No recipient address configured for notification %r; skipping",
-                    notification.title,
-                )
-                return
-
-            if not user_id:
-                logger.warning(
-                    "[EMAIL] No owning user (email_user_id) for notification %r; "
-                    "skipping (email delivery requires an explicit owner)",
-                    notification.title,
-                )
-                return
-
             result = service.send(
                 to=to_email,
                 subject=notification.title,
@@ -455,37 +451,25 @@ class Notifier:
                 user_id=user_id,
             )
             if result.get("ok"):
-                logger.info(
-                    "[EMAIL] Sent notification %r to %s",
-                    notification.title,
-                    to_email,
-                )
+                logger.info("Email notification accepted by the delivery service")
             else:
                 error = result.get("error", "unknown error")
-                logger.error(
-                    "[EMAIL] Send failed for notification %r: %s",
-                    notification.title,
-                    error,
-                )
+                logger.error("Email notification delivery failed")
                 raise RuntimeError(f"Email send failed: {error}")
         except RuntimeError:
             raise
         except Exception as exc:
-            logger.error("[EMAIL] Notification delivery failed: %s", exc)
+            logger.error("Email notification delivery failed (%s)", type(exc).__name__)
             raise
 
-    def _send_to_sms(self, notification: NotificationRequest) -> None:
+    def _send_to_sms(self, _notification: NotificationRequest) -> None:
         """Send notification via SMS channel.
 
         # OPENCLAW-REPLACE: SMS delivery stub — pending migration to OpenClaw
         # messaging backend.  Persistent delivery will be restored once the
         # OpenClaw SMS tool is wired into the notification routing path.
         """
-        logger.info(
-            "[SMS] notification queued (stub): %s — to_number=%s",
-            notification.title,
-            notification.metadata.get("to_number"),
-        )
+        logger.info("SMS notification delivery is unavailable")
 
     def _send_to_ha_tts(self, notification: NotificationRequest) -> None:
         """Send notification to Home Assistant TTS.
@@ -505,12 +489,12 @@ class Notifier:
 
             client = build_ha_tts_client()
         except Exception as exc:
-            logger.warning("[HA_TTS] Could not build HA TTS client: %s", exc)
+            logger.warning("Could not build HA TTS client (%s)", type(exc).__name__)
             client = None
 
         if client is None:
             # Channel disabled or not configured — log stub and return silently.
-            logger.info("[HA_TTS] Channel not configured; would announce: %s", notification.title)
+            logger.info("HA TTS notification channel is unavailable")
             return
 
         message = (
@@ -541,62 +525,71 @@ class Notifier:
         if not result.ok:
             raise RuntimeError(result.error or "HA TTS announcement failed")
 
-    def flush_digests(self, channel: str | None = None) -> int:
-        """Flush digest queues and send summaries.
-
-        Args:
-            channel: Specific channel to flush, or None for all channels
-
-        Returns:
-            Number of digest summaries sent
-        """
-        channels_to_flush = [channel] if channel else list(self.digest_queues.keys())
-        count = 0
-
-        for ch in channels_to_flush:
-            if ch not in self.digest_queues:
-                continue
-
-            queue = self.digest_queues[ch]
-            if not queue.notifications:
-                continue
-
-            # Create digest summary — propagate to_email, email_account_id,
-            # and the owning email_user_id from the first queued notification
-            # that carries a recipient so the digest delivery goes through
-            # EmailService as the correct owner.
-            summary = self._create_digest_summary(queue.notifications)
-            digest_meta: dict = {}
-            for queued in queue.notifications:
-                if queued.metadata.get("to_email"):
-                    digest_meta["to_email"] = queued.metadata["to_email"]
-                    if queued.metadata.get("email_account_id"):
-                        digest_meta["email_account_id"] = queued.metadata["email_account_id"]
-                    if queued.metadata.get("email_user_id"):
-                        digest_meta["email_user_id"] = queued.metadata["email_user_id"]
-                    break
-            digest_notification = NotificationRequest(
-                priority="normal",
-                title=f"Digest Summary ({len(queue.notifications)} items)",
-                body=summary,
-                channel_preferences=[ch],
-                metadata=digest_meta,
-            )
-
-            # Send the digest — log failures but continue flushing other queues
-            try:
-                self._dispatch_to_channel(ch, digest_notification)
-            except Exception as exc:
-                logger.error("[DIGEST] Email delivery failed for channel %r: %s", ch, exc)
-
-            # Clear queue and update flush time
-            queue.notifications.clear()
+    def flush_digests(self, channel: str | None = None, *, owner_user_id: str | None = None) -> int:
+        """Flush exact email routes and retain failed, unassigned or unsupported entries."""
+        selected_owner = validate_user_id(owner_user_id) if owner_user_id is not None else None
+        if channel and channel != "email":
+            return 0
+        with file_transaction(self.digest_file):
+            self._load_digests()
+            queue = self.digest_queues.get("email")
+            if queue is None:
+                return 0
+            delivered = self._dispatch_email_digest(queue, selected_owner)
+            if not delivered:
+                return 0
+            queue.notifications = [
+                item for item in queue.notifications if id(item) not in delivered
+            ]
             queue.last_flush_at = _utc_now()
-            count += 1
+            self._save_digests()
+        logger.info("Dispatched email digest batches")
+        return 1
 
-        self._save_digests()
-        logger.info(f"Flushed {count} digest queue(s)")
-        return count
+    def _dispatch_email_digest(self, queue: DigestQueue, selected_owner: str | None) -> set[int]:
+        groups: dict[tuple[str, str, str | None], list[NotificationRequest]] = {}
+        for queued in queue.notifications:
+            route = self._email_route(queued)
+            if route is not None and (selected_owner is None or route[0] == selected_owner):
+                groups.setdefault(route, []).append(queued)
+
+        delivered: set[int] = set()
+        for (owner, recipient, account), items in groups.items():
+            summary = NotificationRequest(
+                title=f"Digest Summary ({len(items)} items)",
+                body=self._create_digest_summary(items),
+                channel_preferences=["email"],
+                metadata={
+                    "email_user_id": owner,
+                    "to_email": recipient,
+                    "email_account_id": account,
+                },
+            )
+            try:
+                self._dispatch_to_channel("email", summary)
+            except Exception as exc:
+                logger.error("Digest dispatch failed (%s)", type(exc).__name__)
+            else:
+                delivered.update(id(item) for item in items)
+        return delivered
+
+    @staticmethod
+    def _email_route(
+        notification: NotificationRequest,
+    ) -> tuple[str, str, str | None] | None:
+        metadata = notification.metadata
+        recipient, account = metadata.get("to_email"), metadata.get("email_account_id")
+        owner = _notification_owner(notification)
+        if (
+            owner is None
+            or metadata.get("email_user_id") != owner
+            or not isinstance(recipient, str)
+            or not recipient.strip()
+            or not recipient.isprintable()
+            or (account is not None and (not isinstance(account, str) or not account.strip()))
+        ):
+            return None
+        return owner, recipient, account
 
     def _create_digest_summary(self, notifications: list[NotificationRequest]) -> str:
         """Create a summary of digest notifications."""
@@ -609,15 +602,15 @@ class Notifier:
                 lines.append(f"   {body_preview}")
         return "\n".join(lines)
 
-    def list_digests(self) -> dict[str, list[dict]]:
-        """List all queued digest notifications.
-
-        Returns:
-            Dictionary mapping channel names to lists of notification dicts
-        """
+    def list_digests(self, *, owner_user_id: str) -> dict[str, list[dict]]:
+        """List queued digest notifications assigned to the current owner."""
+        owner = validate_user_id(owner_user_id)
+        with file_transaction(self.digest_file):
+            self._load_digests()
+            queues = self.digest_queues
         result = {}
-        for channel, queue in self.digest_queues.items():
-            result[channel] = [
+        for channel, queue in queues.items():
+            entries = [
                 {
                     "id": n.id,
                     "title": n.title,
@@ -625,7 +618,10 @@ class Notifier:
                     "timestamp": n.timestamp.isoformat(),
                 }
                 for n in queue.notifications
+                if _notification_owner(n) == owner
             ]
+            if entries:
+                result[channel] = entries
         return result
 
     def setup_event_subscriptions(self) -> None:
@@ -636,7 +632,7 @@ class Notifier:
             bus = EventBridge()
 
             # Subscribe to user-scoped email and calendar events.  The
-            # shared "email.unread" / "calendar.update" topics carry only a
+            # shared "email.unread" / "calendar.upcoming" topics carry only a
             # safe envelope (no private fields); full payloads are published
             # per owner on "<topic>.user.<user_id>", so a wildcard
             # subscription with a prefix filter is used here (this is a
@@ -644,71 +640,153 @@ class Notifier:
             bus.subscribe("*", self._on_any_event)
 
             logger.info("Notification system subscribed to event bus events")
-        except Exception as e:
-            logger.warning(f"Failed to subscribe to events: {e}")
+        except Exception as exc:
+            logger.warning("Failed to subscribe to notification events (%s)", type(exc).__name__)
 
     def _on_any_event(self, event) -> None:
         """Route user-scoped email and calendar events to their handlers."""
         event_type = getattr(event, "event_type", "")
         if not isinstance(event_type, str):
             return
-        if event_type.startswith("email.unread.user."):
-            self._on_email_unread(event)
-        elif event_type.startswith("calendar.update.user."):
-            self._on_calendar_update(event)
+        for prefix, consume in (
+            ("email.unread.user.", self._on_email_unread),
+            ("calendar.upcoming.user.", self._on_calendar_update),
+            ("calendar.update.user.", self._on_calendar_update),
+        ):
+            if not event_type.startswith(prefix):
+                continue
+            payload = getattr(event, "payload", None)
+            try:
+                owner = validate_user_id(event_type.removeprefix(prefix))
+            except ValueError:
+                logger.warning("Notification event has an invalid owner scope")
+                return
+            if not isinstance(payload, dict) or payload.get("user_id") != owner:
+                logger.warning("Notification event owner could not be confirmed")
+                return
+            try:
+                consume(payload, owner)
+            except (OSError, sqlite3.Error) as exc:
+                logger.warning("Private Inbox notice could not be saved (%s)", type(exc).__name__)
+            return
 
-    def _on_email_unread(self, event) -> None:
-        """Handle user-scoped email.unread events."""
-        try:
-            payload = event.payload if hasattr(event, "payload") else event
-            emails = payload.get("emails", []) or payload.get("messages", [])
-            user_id = payload.get("user_id")
+    @staticmethod
+    def _record_inbox_notice(
+        store: NotificationStore,
+        owner: str,
+        source: str,
+        account_id: str | None,
+        source_id: str,
+        *,
+        title: str,
+        body: str,
+        priority: NotificationPriority,
+        now: datetime,
+        occurrence: str | None = None,
+    ) -> None:
+        # An opaque ID keeps provider identifiers out of the paired response.
+        key = json.dumps([owner, source, account_id, source_id, occurrence])
+        notice = Notification(
+            id=hashlib.sha256(key.encode("ascii")).hexdigest(),
+            title=title,
+            body=body,
+            source=source,
+            priority=priority,
+            channel="inbox",
+            created_at=now,
+        )
+        store.add(notice, skip_duplicate=True)
 
-            # Check for high-importance emails
-            for email in emails:
-                importance = email.get("importance_score", 0.5)
-                if importance >= 0.8:
-                    notification = NotificationRequest(
-                        priority="urgent",
-                        title="High Importance Email",
-                        body=f"From: {email.get('from_addr', 'Unknown')}\n"
-                        f"Subject: {email.get('subject', 'No subject')}",
-                        channel_preferences=["sms", "email", "dashboard"],
-                        metadata={"email_id": email.get("id"), "user_id": user_id},
-                    )
-                    self.send(notification)
-        except Exception as e:
-            logger.error(f"Error handling email.unread event: {e}")
+    def _on_email_unread(self, payload: dict, owner: str) -> None:
+        """Record high-importance messages in the owner's Inbox."""
+        emails = payload.get("emails") or payload.get("messages")
+        account_id = payload.get("account_id")
+        if not isinstance(emails, list):
+            return
+        if account_id is not None and not _valid_inbox_source_id(account_id):
+            return
+        store = None
+        now = _utc_now()
+        for email in emails:
+            if not isinstance(email, dict):
+                continue
+            message_id = email.get("notice_key", email.get("id"))
+            importance = email.get("importance_score")
+            if not _valid_inbox_source_id(message_id):
+                continue
+            if type(importance) is not int and type(importance) is not float:
+                continue
+            if not 0.8 <= importance <= 1:
+                continue
+            if store is None:
+                store = NotificationStore(owner_user_id=owner)
+            self._record_inbox_notice(
+                store,
+                owner,
+                "email",
+                account_id,
+                message_id,
+                title="High Importance Email",
+                body=_inbox_label(email.get("subject"), "Review the message in your email app."),
+                priority="high",
+                now=now,
+            )
 
-    def _on_calendar_update(self, event) -> None:
-        """Handle user-scoped calendar.update events."""
-        try:
-            payload = event.payload if hasattr(event, "payload") else event
-            events = payload.get("events", [])
-            user_id = payload.get("user_id")
+    def _on_calendar_update(self, payload: dict, owner: str) -> None:
+        """Record calendar occurrences starting within the next 15 minutes."""
+        self.record_calendar_inbox(owner, payload.get("account_id"), payload.get("events"))
 
-            # Notify about upcoming events (within 15 minutes)
-            now = _utc_now()
-            for cal_event in events:
-                start_time_str = cal_event.get("start_time")
-                if not start_time_str:
+    @staticmethod
+    def record_calendar_inbox(
+        owner: str,
+        account_id: object,
+        events: object,
+        *,
+        may_publish: Callable[[], bool] | None = None,
+    ) -> None:
+        """Persist upcoming occurrences in the owner's Inbox with an optional live gate."""
+        if not isinstance(events, list):
+            return
+        if account_id is not None and not _valid_inbox_source_id(account_id):
+            return
+        store = None
+        now = _utc_now()
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            event_id = event.get("event_id")
+            raw_start = event.get("start_time")
+            if (
+                not _valid_inbox_source_id(event_id)
+                or not isinstance(raw_start, str)
+                or len(raw_start) > 64
+            ):
+                continue
+            try:
+                start = datetime.fromisoformat(raw_start)
+                if start.utcoffset() is None or not 0 < (start - now).total_seconds() <= 900:
                     continue
-
-                start_time = datetime.fromisoformat(start_time_str)
-                time_until = (start_time - now).total_seconds()
-
-                if 0 < time_until <= 900:  # Within 15 minutes
-                    notification = NotificationRequest(
-                        priority="normal",
-                        title="Upcoming Calendar Event",
-                        body=f"{cal_event.get('title', 'Event')} "
-                        f"starts at {start_time.strftime('%I:%M %p')}",
-                        channel_preferences=["dashboard", "ha_tts"],
-                        metadata={"event_id": cal_event.get("event_id"), "user_id": user_id},
-                    )
-                    self.send(notification)
-        except Exception as e:
-            logger.error(f"Error handling calendar.update event: {e}")
+                start_utc = start.astimezone(UTC)
+            except (ValueError, OverflowError):
+                continue
+            if may_publish is not None and not may_publish():
+                return
+            if store is None:
+                store = NotificationStore(owner_user_id=owner)
+                if may_publish is not None and not may_publish():
+                    return
+            Notifier._record_inbox_notice(
+                store,
+                owner,
+                "calendar",
+                account_id,
+                event_id,
+                title="Upcoming Calendar Event",
+                body=f"{_inbox_label(event.get('title'), 'Event')} starts at {start_utc:%H:%M} UTC.",
+                priority="medium",
+                now=now,
+                occurrence=start_utc.isoformat(),
+            )
 
 
 # --- Escalation Manager ---
@@ -753,6 +831,7 @@ class EscalationManager:
         self.escalation_delay = escalation_delay_minutes
         self.dnd_enabled = False
         self.pending_escalations: dict[str, EscalationRule] = {}
+        self._escalation_lock = Lock()
 
     def is_quiet_hours(self, dt: datetime | None = None) -> bool:
         """Check if the given time is within quiet hours.
@@ -818,23 +897,30 @@ class EscalationManager:
             next_channel=next_channel,
             notification=notification.model_copy(deep=True),
         )
-        self.pending_escalations[notification.id] = rule
-        logger.debug(f"Tracking notification {notification.id} for escalation")
+        with self._escalation_lock:
+            self.pending_escalations[notification.id] = rule
+        logger.debug("Tracking notification for escalation")
 
-    def acknowledge(self, notification_id: str) -> bool:
+    def acknowledge(self, notification_id: str, *, owner_user_id: str | None = None) -> bool:
         """Mark a notification as acknowledged.
 
         Args:
             notification_id: The notification to acknowledge
+            owner_user_id: Exact owner for a profile request
 
         Returns:
             True if the notification was found and acknowledged
         """
-        if notification_id in self.pending_escalations:
+        owner = validate_user_id(owner_user_id) if owner_user_id is not None else None
+        with self._escalation_lock:
+            rule = self.pending_escalations.get(notification_id)
+            if rule is None or (
+                owner is not None and _notification_owner(rule.notification) != owner
+            ):
+                return False
             del self.pending_escalations[notification_id]
-            logger.info(f"Acknowledged notification {notification_id}")
-            return True
-        return False
+        logger.info("Acknowledged notification")
+        return True
 
     def check_escalations(self) -> list[tuple[str, str]]:
         """Check for notifications that need escalation.
@@ -853,7 +939,7 @@ class EscalationManager:
             if elapsed >= rule.escalation_delay_minutes:
                 to_escalate.append((notif_id, rule.next_channel))
                 rule.escalated = True
-                logger.info(f"Escalating notification {notif_id} to {rule.next_channel}")
+                logger.info("Notification escalation is due")
 
         return to_escalate
 

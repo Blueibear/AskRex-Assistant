@@ -23,7 +23,8 @@ import asyncio
 import inspect
 import logging
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
+from contextvars import copy_context
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
@@ -234,7 +235,7 @@ class MobileChatService:
         strong_auth_principal: Any | None = None,
         strong_auth_approval_id: str | None = None,
         status_observer: StatusSink | None = None,
-    ) -> Iterator[str]:
+    ) -> Generator[str, None, None]:
         """Yield reply chunks for ``user_id`` via ``Assistant.stream_reply()``.
 
         Bridges the async generator onto a private event loop owned by the
@@ -252,56 +253,59 @@ class MobileChatService:
 
         assistant = self._get_assistant()
         event_observer = TurnStatusProjector(status_observer).observe if status_observer else None
-        loop = asyncio.new_event_loop()
-        agen = None
-        try:
-            stream_kwargs: dict[str, Any] = {"active_user_id": user_id}
-            if event_observer is not None and _supports_keyword(
-                assistant.stream_reply, "event_observer"
-            ):
-                stream_kwargs["event_observer"] = event_observer
-            agen = assistant.stream_reply(message, **stream_kwargs)
-            while True:
+        with (
+            mobile_action_context(
+                capability_scopes or frozenset(),
+                permissions=capability_permissions or frozenset(),
+                revalidate=authorization_check,
+                strong_auth_authority=strong_auth_authority,
+                strong_auth_principal=strong_auth_principal,
+                strong_auth_approval_id=strong_auth_approval_id,
+            ),
+            turn_invocation(TurnSource.MOBILE, device_id=device_id),
+        ):
+            stream_context = copy_context()
+        stream_kwargs: dict[str, Any] = {"active_user_id": user_id}
+        if event_observer is not None and _supports_keyword(
+            assistant.stream_reply, "event_observer"
+        ):
+            stream_kwargs["event_observer"] = event_observer
+        agen = assistant.stream_reply(message, **stream_kwargs)
+
+        async def next_chunk() -> Any:
+            return await agen.__anext__()
+
+        async def close_stream() -> None:
+            await agen.aclose()
+
+        # Runner closes pending tasks and drains the loop's default executor.
+        # Keep the same action context for iteration and generator cleanup.
+        with asyncio.Runner() as runner:
+            try:
+                while True:
+                    chunk = runner.run(next_chunk(), context=stream_context)
+                    if chunk:
+                        yield str(chunk)
+            except StopAsyncIteration:
+                pass
+            except MobileApiError:
+                raise
+            except MobileStrongAuthRequiredError as exc:
+                raise _strong_auth_required(exc) from exc
+            except MobileActionDeniedError as exc:
+                raise MobileApiError(
+                    "FORBIDDEN",
+                    "This paired device is not authorized for the requested action.",
+                    403,
+                ) from exc
+            except Exception as exc:
+                logger.error("Mobile chat stream_reply failed: %s", type(exc).__name__)
+                raise _backend_unavailable(exc) from exc
+            finally:
                 try:
-                    with (
-                        mobile_action_context(
-                            capability_scopes or frozenset(),
-                            permissions=capability_permissions or frozenset(),
-                            revalidate=authorization_check,
-                            strong_auth_authority=strong_auth_authority,
-                            strong_auth_principal=strong_auth_principal,
-                            strong_auth_approval_id=strong_auth_approval_id,
-                        ),
-                        turn_invocation(TurnSource.MOBILE, device_id=device_id),
-                    ):
-                        chunk = loop.run_until_complete(agen.__anext__())
-                except StopAsyncIteration:
-                    break
-                except MobileApiError:
-                    raise
-                except MobileStrongAuthRequiredError as exc:
-                    raise _strong_auth_required(exc) from exc
-                except MobileActionDeniedError as exc:
-                    raise MobileApiError(
-                        "FORBIDDEN",
-                        "This paired device is not authorized for the requested action.",
-                        403,
-                    ) from exc
-                except Exception as exc:
-                    logger.error(
-                        "Mobile chat stream_reply failed: %s",
-                        type(exc).__name__,
-                    )
-                    raise _backend_unavailable(exc) from exc
-                if chunk:
-                    yield str(chunk)
-        finally:
-            if agen is not None:
-                try:
-                    loop.run_until_complete(agen.aclose())
-                except Exception:  # pragma: no cover - close-time cleanup
-                    logger.debug("Mobile chat stream close failed")
-            loop.close()
+                    runner.run(close_stream(), context=stream_context)
+                except Exception as exc:  # pragma: no cover - close-time cleanup
+                    logger.debug("Mobile chat stream close failed: %s", type(exc).__name__)
 
 
 __all__ = ["STATUS_COMPLETED", "MobileChatService"]

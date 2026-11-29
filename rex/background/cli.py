@@ -21,10 +21,11 @@ from rex.background.lock import AlreadyRunningError, SingleInstanceLock
 from rex.background.paths import BackgroundPaths
 from rex.background.types import ComponentHealth, HealthState, RuntimeHealth
 from rex.background.windows_startup import (
-    DEFAULT_TASK_NAME,
     StartupTaskError,
-    install_startup,
-    remove_startup,
+    install_scoped_startup,
+    remove_installation_startup_tasks,
+    remove_scoped_startup,
+    startup_task_name,
 )
 
 _CONTENT_FREE_DETAIL_CODES = frozenset(
@@ -141,9 +142,17 @@ async def _run_core(paths: BackgroundPaths) -> None:
     from rex.assistant import Assistant
     from rex.background.core_server import CoreServer
 
-    server = CoreServer(assistant_factory=Assistant, paths=paths)
+    server = CoreServer(
+        assistant_factory=Assistant,
+        paths=paths,
+        serve_agent_monitors=True,
+        serve_desktop_agents=os.name == "nt",
+    )
     await server.start()
-    await server.wait_closed()
+    try:
+        await server.wait_closed()
+    finally:
+        await server.close()
 
 
 def _unavailable_health() -> RuntimeHealth:
@@ -237,6 +246,20 @@ def _request_stop(paths: BackgroundPaths) -> None:
     paths.stop_file.touch(exist_ok=True)
 
 
+def _request_pause(paths: BackgroundPaths) -> None:
+    paths.state_dir.mkdir(parents=True, exist_ok=True)
+    paths.pause_file.touch(exist_ok=True)
+
+
+def _request_resume(paths: BackgroundPaths) -> None:
+    paths.pause_file.unlink(missing_ok=True)
+
+
+def _request_voice_recovery(paths: BackgroundPaths) -> None:
+    paths.state_dir.mkdir(parents=True, exist_ok=True)
+    paths.voice_recovery_file.touch(exist_ok=True)
+
+
 def _supervisor_is_running(paths: BackgroundPaths) -> bool:
     lock = SingleInstanceLock(paths.supervisor_lock)
     try:
@@ -308,6 +331,15 @@ def create_parser() -> argparse.ArgumentParser:
     status = subparsers.add_parser("status")
     _add_runtime_root(status)
 
+    pause = subparsers.add_parser("pause")
+    _add_runtime_root(pause)
+
+    resume = subparsers.add_parser("resume")
+    _add_runtime_root(resume)
+
+    recover_voice = subparsers.add_parser("recover-voice")
+    _add_runtime_root(recover_voice)
+
     stop = subparsers.add_parser("stop")
     _add_runtime_root(stop)
     stop.add_argument("--wait-seconds", type=float, default=0.0)
@@ -317,12 +349,19 @@ def create_parser() -> argparse.ArgumentParser:
     install.add_argument("--pythonw-path", required=True)
     install.add_argument("--user", required=True)
     install.add_argument("--run-as-user")
-    install.add_argument("--task-name", default=DEFAULT_TASK_NAME)
     install.add_argument("--packaged", action="store_true")
 
+    # The startup task identity is derived from the runtime root; callers can
+    # no longer name (and so overwrite or delete) another installation's task.
     remove = subparsers.add_parser("remove-startup")
     _add_runtime_root(remove)
-    remove.add_argument("--task-name", default=DEFAULT_TASK_NAME)
+
+    task_name = subparsers.add_parser("startup-task-name")
+    _add_runtime_root(task_name)
+
+    remove_install = subparsers.add_parser("remove-installation-startup")
+    _add_runtime_root(remove_install)
+    remove_install.add_argument("--pythonw-path", required=True)
     return parser
 
 
@@ -338,50 +377,79 @@ def main(argv: Sequence[str] | None = None) -> int:
         _restore_runtime_environment(previous)
 
 
-def _dispatch(args: argparse.Namespace, paths: BackgroundPaths) -> int:
+def _dispatch_startup_command(args: argparse.Namespace, paths: BackgroundPaths) -> int | None:
     if args.command == "install-startup":
         try:
-            install_startup(
-                args.task_name,
+            install_scoped_startup(
                 Path(args.pythonw_path),
                 paths.runtime_root,
                 args.user,
                 run_as_user=args.run_as_user,
             )
-        except (StartupTaskError, ValueError):
+        except (StartupTaskError, ValueError, OSError):
             print(json.dumps({"ok": False, "detail_code": "startup_registration_failed"}))
             return 1
         print(json.dumps({"ok": True, "installed": True}, separators=(",", ":")))
         return 0
     if args.command == "remove-startup":
         try:
-            remove_startup(args.task_name)
-        except StartupTaskError:
+            remove_scoped_startup(paths.runtime_root)
+        except (StartupTaskError, ValueError, OSError):
             print(json.dumps({"ok": False, "detail_code": "startup_removal_failed"}))
             return 1
         print(json.dumps({"ok": True, "removed": True}, separators=(",", ":")))
         return 0
+    if args.command == "startup-task-name":
+        try:
+            name = startup_task_name(paths.runtime_root)
+        except ValueError:
+            print(json.dumps({"ok": False, "detail_code": "invalid_runtime_root"}))
+            return 1
+        print(json.dumps({"ok": True, "task_name": name}, separators=(",", ":")))
+        return 0
+    if args.command == "remove-installation-startup":
+        try:
+            removed = remove_installation_startup_tasks(Path(args.pythonw_path))
+        except (StartupTaskError, ValueError, OSError):
+            print(json.dumps({"ok": False, "detail_code": "startup_removal_failed"}))
+            return 1
+        print(json.dumps({"ok": True, "removed": len(removed)}, separators=(",", ":")))
+        return 0
+    return None
 
+
+def _dispatch_control_command(args: argparse.Namespace, paths: BackgroundPaths) -> int | None:
     if args.command == "status":
         payload, result = _read_status(paths)
         print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
         return result
-    if args.command == "stop":
-        wait_seconds = float(args.wait_seconds)
-        if (
-            not math.isfinite(wait_seconds)
-            or wait_seconds < 0
-            or wait_seconds > _STOP_WAIT_MAX_SECONDS
-        ):
-            print(json.dumps({"ok": False, "detail_code": "invalid_stop_wait"}))
-            return 2
-        _request_stop(paths)
-        if wait_seconds > 0 and not _wait_for_supervisor_stop(paths, wait_seconds):
-            print(json.dumps({"ok": False, "detail_code": "stop_timeout"}, separators=(",", ":")))
-            return 1
+    if args.command == "pause":
+        _request_pause(paths)
         print(json.dumps({"ok": True, "requested": True}, separators=(",", ":")))
         return 0
+    if args.command == "resume":
+        _request_resume(paths)
+        print(json.dumps({"ok": True, "requested": True}, separators=(",", ":")))
+        return 0
+    if args.command == "recover-voice":
+        _request_voice_recovery(paths)
+        print(json.dumps({"ok": True, "requested": True}, separators=(",", ":")))
+        return 0
+    if args.command != "stop":
+        return None
+    wait_seconds = float(args.wait_seconds)
+    if not math.isfinite(wait_seconds) or not 0 <= wait_seconds <= _STOP_WAIT_MAX_SECONDS:
+        print(json.dumps({"ok": False, "detail_code": "invalid_stop_wait"}))
+        return 2
+    _request_stop(paths)
+    if wait_seconds > 0 and not _wait_for_supervisor_stop(paths, wait_seconds):
+        print(json.dumps({"ok": False, "detail_code": "stop_timeout"}, separators=(",", ":")))
+        return 1
+    print(json.dumps({"ok": True, "requested": True}, separators=(",", ":")))
+    return 0
 
+
+def _dispatch_runtime_command(args: argparse.Namespace, paths: BackgroundPaths) -> int | None:
     if args.command == "core":
         asyncio.run(_run_core(paths))
         return 0
@@ -411,6 +479,18 @@ def _dispatch(args: argparse.Namespace, paths: BackgroundPaths) -> int:
         except AlreadyRunningError:
             return 2
         return 0
+    return None
+
+
+def _dispatch(args: argparse.Namespace, paths: BackgroundPaths) -> int:
+    for handler in (
+        _dispatch_startup_command,
+        _dispatch_control_command,
+        _dispatch_runtime_command,
+    ):
+        result = handler(args, paths)
+        if result is not None:
+            return result
     raise AssertionError(f"Unhandled background command: {args.command}")
 
 

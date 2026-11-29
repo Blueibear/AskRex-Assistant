@@ -219,6 +219,49 @@ def test_bad_handler_does_not_break_propagation():
     assert bus.get_metrics()["handler_errors"] == 1
 
 
+def test_private_event_diagnostics_omit_topics_and_handler_error_text(caplog):
+    bus = EventBus()
+    topic = "email.unread.user.private-owner-canary"
+
+    def fail(event: Event) -> None:
+        raise RuntimeError(event.payload["secret"])
+
+    with caplog.at_level("DEBUG", logger="rex.openclaw.event_bus"):
+        bus.subscribe("*", fail)
+        bus.publish(Event(topic, {"secret": "private-payload-canary"}))
+        bus.clear_subscriptions(topic)
+
+    assert bus.get_metrics()["handler_errors"] == 1
+    assert "RuntimeError" in caplog.text
+    assert "private-owner-canary" not in caplog.text
+    assert "private-payload-canary" not in caplog.text
+
+
+def test_subscribe_accepts_both_bound_callback_styles():
+    bus = EventBus()
+    rich_events = []
+    legacy_events = []
+
+    class Subscriber:
+        def rich(self, event):
+            rich_events.append(event)
+
+        def legacy(self, event_type, payload):
+            legacy_events.append((event_type, payload))
+
+    subscriber = Subscriber()
+    bus.subscribe("*", subscriber.rich)
+    remove_legacy = bus.subscribe("*", subscriber.legacy)
+    event = bus.publish("fixture", {"value": 1})
+    assert rich_events == [event]
+    assert legacy_events == [("fixture", {"value": 1})]
+    assert bus.unsubscribe("*", subscriber.rich)
+    remove_legacy()
+    bus.publish("fixture", {})
+    assert rich_events == [event]
+    assert legacy_events == [("fixture", {"value": 1})]
+
+
 def test_event_propagation_is_thread_safe():
     bus = EventBus()
     received: list[Event] = []

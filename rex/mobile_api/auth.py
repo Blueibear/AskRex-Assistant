@@ -112,7 +112,7 @@ def issue_access_token(
         "nbf": now,
         "exp": now + timedelta(seconds=ttl_seconds),
     }
-    return jwt.encode(payload, secret, algorithm=JWT_ALGORITHM)
+    return str(jwt.encode(payload, secret, algorithm=JWT_ALGORITHM))
 
 
 def decode_access_token(token: str, secret: str) -> dict[str, Any]:
@@ -122,7 +122,7 @@ def decode_access_token(token: str, secret: str) -> dict[str, Any]:
         MobileApiError: With ``AUTH_TOKEN_EXPIRED`` or ``AUTH_TOKEN_INVALID``.
     """
     try:
-        return jwt.decode(
+        payload = jwt.decode(
             token,
             secret,
             algorithms=[JWT_ALGORITHM],
@@ -136,6 +136,9 @@ def decode_access_token(token: str, secret: str) -> dict[str, Any]:
         # Covers bad signature, wrong algorithm, wrong issuer/audience,
         # future nbf, and missing required claims.  One non-enumerating error.
         raise MobileApiError(merr.AUTH_TOKEN_INVALID, "Invalid access token.", 401) from exc
+    if not isinstance(payload, dict):
+        raise MobileApiError(merr.AUTH_TOKEN_INVALID, "Invalid access token.", 401)
+    return payload
 
 
 def _bearer_token_from_request() -> str:
@@ -246,6 +249,7 @@ def authenticate_request(
     *,
     allow_revoked_session: bool = False,
     required_scope: str | None = None,
+    require_paired: bool = False,
 ) -> MobilePrincipal:
     """Authenticate the current Flask request and return its live principal."""
     token = _bearer_token_from_request()
@@ -254,6 +258,7 @@ def authenticate_request(
         token,
         allow_revoked_session=allow_revoked_session,
         required_scope=required_scope,
+        require_paired=require_paired,
     )
 
 
@@ -263,6 +268,7 @@ def authenticate_token(
     *,
     allow_revoked_session: bool = False,
     required_scope: str | None = None,
+    require_paired: bool = False,
 ) -> MobilePrincipal:
     """Validate a JWT and resolve current user/session/device/grant state."""
     claims = decode_access_token(token, services.jwt_secret)
@@ -276,6 +282,11 @@ def authenticate_token(
         session_id=str(claims["sid"]),
         allow_revoked_session=allow_revoked_session,
     )
+    if require_paired and not principal.paired:
+        # Bootstrap sessions have no device grant and cannot be used for a
+        # private device capability. Keep this indistinguishable from other
+        # invalid authentication states rather than exposing pairing state.
+        raise MobileApiError(merr.AUTH_TOKEN_INVALID, "Invalid access token.", 401)
     _require_scope(principal, required_scope)
     return principal
 
@@ -321,6 +332,7 @@ def require_mobile_auth(
     *,
     allow_revoked_session: bool = False,
     required_scope: str | None = None,
+    require_paired: bool = False,
 ) -> Any:
     """Decorator: authenticate and attach ``g.mobile_principal``."""
 
@@ -334,6 +346,7 @@ def require_mobile_auth(
                 services,
                 allow_revoked_session=allow_revoked_session,
                 required_scope=required_scope,
+                require_paired=require_paired,
             )
             return fn(*args, **kwargs)
 

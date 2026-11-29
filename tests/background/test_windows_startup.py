@@ -9,21 +9,24 @@ import pytest
 from rex.background import windows_startup
 
 
-def test_create_command_requires_absolute_packaged_paths(tmp_path: Path) -> None:
-    runtime_root = tmp_path / "Ask Rex Data"
-    pythonw = tmp_path / "Ask Rex" / "pythonw.exe"
+def test_create_command_requires_absolute_packaged_paths() -> None:
+    # These assertions exercise scheduler command construction, not the host
+    # temp-directory implementation. Keep their input within the production
+    # action budget so a deep CI checkout cannot hide the intended contract.
+    runtime_root = Path(r"C:\Users\Tester\AppData\Roaming\AskRex")
+    pythonw = Path(r"C:\Program Files\AskRex\pythonw.exe")
     command = windows_startup.build_schtasks_create_command(
         "AskRex Background Runtime",
-        pythonw.resolve(),
-        runtime_root.resolve(),
-        "james",
-        run_as_user="DESKTOP\\james",
+        pythonw,
+        runtime_root,
+        "Tester",
+        run_as_user="DESKTOP\\Tester",
     )
 
     assert command[0].lower().endswith("schtasks.exe")
     assert "/Create" in command
     assert command[command.index("/SC") + 1] == "ONLOGON"
-    assert command[command.index("/RU") + 1] == "DESKTOP\\james"
+    assert command[command.index("/RU") + 1] == "DESKTOP\\Tester"
     assert "/IT" in command
     assert command[command.index("/RL") + 1] == "LIMITED"
     assert "/F" in command
@@ -31,20 +34,20 @@ def test_create_command_requires_absolute_packaged_paths(tmp_path: Path) -> None
 
 def test_create_command_quotes_action_as_data_with_spaces() -> None:
     pythonw = Path(r"C:\Program Files\Ask Rex\pythonw.exe")
-    runtime_root = Path(r"C:\Users\James\Rex Data")
+    runtime_root = Path(r"C:\Users\Tester\Rex Data")
     command = windows_startup.build_schtasks_create_command(
         "AskRex Background Runtime",
         pythonw,
         runtime_root,
-        "james.user",
-        run_as_user="DESKTOP\\James User",
+        "Tester.user",
+        run_as_user="DESKTOP\\Tester User",
     )
 
     action = command[command.index("/TR") + 1]
     assert str(pythonw) in action
     assert "-m rex.background.cli supervisor" in action
     assert str(runtime_root) in action
-    assert "-u james.user" in action
+    assert "-u Tester.user" in action
     assert "-p" in action
     assert "--runtime-root" not in action
     assert command.count("/TR") == 1
@@ -55,8 +58,8 @@ def test_create_command_requires_explicit_authoritative_run_as_principal() -> No
         windows_startup.build_schtasks_create_command(
             "AskRex Background Runtime",
             Path(r"C:\AskRex\pythonw.exe"),
-            Path(r"C:\Users\James\AskRex"),
-            "james",
+            Path(r"C:\Users\Tester\AskRex"),
+            "Tester",
         )
 
 
@@ -78,15 +81,29 @@ def test_create_command_stays_within_schtasks_action_limit_for_production_shaped
     assert len(action) <= windows_startup.SCHTASKS_TASK_ACTION_MAX_CHARS
 
 
+def test_create_command_rejects_an_action_above_schtasks_limit() -> None:
+    pythonw = Path(r"C:\AskRex\pythonw.exe")
+    runtime_root = Path(r"C:\Users\Tester\AppData\Roaming") / ("r" * 240)
+
+    with pytest.raises(ValueError, match="action exceeds"):
+        windows_startup.build_schtasks_create_command(
+            "AskRex Background Runtime",
+            pythonw,
+            runtime_root,
+            "Tester",
+            run_as_user="DESKTOP\\Tester",
+        )
+
+
 def test_supervisor_compact_scheduler_aliases_remain_equivalent(tmp_path: Path) -> None:
     from rex.background import cli as background_cli
 
     root = tmp_path.resolve()
     args = background_cli.create_parser().parse_args(
-        ["supervisor", "-r", str(root), "-u", "james", "-p"]
+        ["supervisor", "-r", str(root), "-u", "Tester", "-p"]
     )
     assert args.runtime_root == str(root)
-    assert args.user == "james"
+    assert args.user == "Tester"
     assert args.packaged is True
 
 
@@ -96,10 +113,10 @@ def test_supervisor_compact_scheduler_aliases_remain_equivalent(tmp_path: Path) 
 )
 def test_create_command_rejects_relative_paths(pythonw: Path, runtime_root: Path) -> None:
     with pytest.raises(ValueError, match="absolute"):
-        windows_startup.build_schtasks_create_command("AskRex", pythonw, runtime_root, "james")
+        windows_startup.build_schtasks_create_command("AskRex", pythonw, runtime_root, "Tester")
 
 
-def test_install_startup_uses_argument_array_without_shell(monkeypatch, tmp_path: Path) -> None:
+def test_install_startup_uses_argument_array_without_shell(monkeypatch) -> None:
     calls: list[tuple[list[str], dict[str, object]]] = []
 
     def fake_run(command, **kwargs):
@@ -108,15 +125,15 @@ def test_install_startup_uses_argument_array_without_shell(monkeypatch, tmp_path
 
     monkeypatch.setattr(windows_startup, "_is_windows", lambda: True)
     monkeypatch.setattr(windows_startup.subprocess, "run", fake_run)
-    pythonw = (tmp_path / "python" / "pythonw.exe").resolve()
-    runtime_root = (tmp_path / "runtime root").resolve()
+    pythonw = Path(r"C:\Program Files\AskRex\pythonw.exe")
+    runtime_root = Path(r"C:\Users\Tester\AppData\Roaming\Ask Rex")
 
     windows_startup.install_startup(
         "AskRex Background Runtime",
         pythonw,
         runtime_root,
-        "james",
-        run_as_user="DESKTOP\\james",
+        "Tester",
+        run_as_user="DESKTOP\\Tester",
     )
 
     assert len(calls) == 1
@@ -127,7 +144,7 @@ def test_install_startup_uses_argument_array_without_shell(monkeypatch, tmp_path
     assert kwargs["timeout"] == windows_startup.SCHTASKS_TIMEOUT_SECONDS
 
 
-def test_install_startup_is_idempotent_repair_via_force(monkeypatch, tmp_path: Path) -> None:
+def test_install_startup_is_idempotent_repair_via_force(monkeypatch) -> None:
     commands: list[list[str]] = []
 
     def fake_run(command, **_kwargs):
@@ -136,16 +153,16 @@ def test_install_startup_is_idempotent_repair_via_force(monkeypatch, tmp_path: P
 
     monkeypatch.setattr(windows_startup, "_is_windows", lambda: True)
     monkeypatch.setattr(windows_startup.subprocess, "run", fake_run)
-    pythonw = (tmp_path / "new install" / "pythonw.exe").resolve()
-    runtime_root = (tmp_path / "user data").resolve()
+    pythonw = Path(r"C:\Program Files\AskRex\pythonw.exe")
+    runtime_root = Path(r"C:\Users\Tester\AppData\Roaming\Ask Rex")
 
     for _ in range(2):
         windows_startup.install_startup(
             "AskRex Background Runtime",
             pythonw,
             runtime_root,
-            "james",
-            run_as_user="DESKTOP\\james",
+            "Tester",
+            run_as_user="DESKTOP\\Tester",
         )
 
     assert len(commands) == 2
@@ -177,12 +194,12 @@ def test_mutating_startup_fails_closed_off_windows(monkeypatch, tmp_path: Path) 
             "AskRex",
             (tmp_path / "pythonw.exe").resolve(),
             tmp_path.resolve(),
-            "james",
-            run_as_user="DESKTOP\\james",
+            "Tester",
+            run_as_user="DESKTOP\\Tester",
         )
 
 
-def test_install_startup_surfaces_scheduler_failure(monkeypatch, tmp_path: Path) -> None:
+def test_install_startup_surfaces_scheduler_failure(monkeypatch) -> None:
     def fake_run(command, **_kwargs):
         return subprocess.CompletedProcess(command, 5, stdout="", stderr="access denied")
 
@@ -192,10 +209,10 @@ def test_install_startup_surfaces_scheduler_failure(monkeypatch, tmp_path: Path)
     with pytest.raises(windows_startup.StartupTaskError, match="create"):
         windows_startup.install_startup(
             "AskRex",
-            (tmp_path / "pythonw.exe").resolve(),
-            tmp_path.resolve(),
-            "james",
-            run_as_user="DESKTOP\\james",
+            Path(r"C:\Program Files\AskRex\pythonw.exe"),
+            Path(r"C:\Users\Tester\AppData\Roaming\AskRex"),
+            "Tester",
+            run_as_user="DESKTOP\\Tester",
         )
 
 
@@ -214,10 +231,11 @@ def test_internal_cli_registers_startup_commands(monkeypatch, tmp_path: Path) ->
 
     recorded: list[tuple[Path, Path, str, str | None]] = []
 
-    def fake_install(_task, pythonw, root, user, *, run_as_user=None):
+    def fake_install(pythonw, root, user, *, run_as_user=None):
         recorded.append((Path(pythonw), Path(root), user, run_as_user))
+        return "AskRex Background Runtime 000000000000"
 
-    monkeypatch.setattr(background_cli, "install_startup", fake_install, raising=False)
+    monkeypatch.setattr(background_cli, "install_scoped_startup", fake_install)
     pythonw = (tmp_path / "python" / "pythonw.exe").resolve()
     root = (tmp_path / "user data").resolve()
     result = background_cli.main(
@@ -228,14 +246,14 @@ def test_internal_cli_registers_startup_commands(monkeypatch, tmp_path: Path) ->
             "--pythonw-path",
             str(pythonw),
             "--user",
-            "james",
+            "Tester",
             "--packaged",
             "--run-as-user",
-            "DESKTOP\\james",
+            "DESKTOP\\Tester",
         ]
     )
     assert result == 0
-    assert recorded == [(pythonw, root, "james", "DESKTOP\\james")]
+    assert recorded == [(pythonw, root, "Tester", "DESKTOP\\Tester")]
 
 
 def test_internal_cli_maps_startup_validation_failure_to_bounded_error(
@@ -246,7 +264,7 @@ def test_internal_cli_maps_startup_validation_failure_to_bounded_error(
     def fail_install(*_args, **_kwargs):
         raise ValueError("private path or principal detail must not escape")
 
-    monkeypatch.setattr(background_cli, "install_startup", fail_install)
+    monkeypatch.setattr(background_cli, "install_scoped_startup", fail_install)
     result = background_cli.main(
         [
             "install-startup",
@@ -255,9 +273,9 @@ def test_internal_cli_maps_startup_validation_failure_to_bounded_error(
             "--pythonw-path",
             str((tmp_path / "pythonw.exe").resolve()),
             "--user",
-            "james",
+            "Tester",
             "--run-as-user",
-            "CONTOSO\\james",
+            "CONTOSO\\Tester",
         ]
     )
     assert result == 1
@@ -266,29 +284,32 @@ def test_internal_cli_maps_startup_validation_failure_to_bounded_error(
     assert "private path" not in output
 
 
-def test_internal_cli_removes_startup_task(monkeypatch, tmp_path: Path) -> None:
+def test_internal_cli_removes_only_its_runtime_root_task(monkeypatch, tmp_path: Path) -> None:
     from rex.background import cli as background_cli
 
-    removed: list[str] = []
+    removed: list[Path] = []
     monkeypatch.setattr(
         background_cli,
-        "remove_startup",
-        lambda task_name: removed.append(task_name),
-        raising=False,
+        "remove_scoped_startup",
+        lambda root: removed.append(Path(root)) or "scoped",
     )
 
-    result = background_cli.main(
-        [
-            "remove-startup",
-            "--runtime-root",
-            str(tmp_path.resolve()),
-            "--task-name",
-            "AskRex Background Runtime",
-        ]
-    )
+    result = background_cli.main(["remove-startup", "--runtime-root", str(tmp_path.resolve())])
 
     assert result == 0
-    assert removed == ["AskRex Background Runtime"]
+    assert removed == [tmp_path.resolve()]
+
+
+def test_internal_cli_refuses_caller_selected_task_names(tmp_path: Path) -> None:
+    from rex.background import cli as background_cli
+
+    for command in ("remove-startup", "install-startup"):
+        argv = [command, "--runtime-root", str(tmp_path.resolve())]
+        if command == "install-startup":
+            argv += ["--pythonw-path", str((tmp_path / "pythonw.exe").resolve()), "--user", "j"]
+        with pytest.raises(SystemExit) as exc:
+            background_cli.main([*argv, "--task-name", "AskRex Background Runtime"])
+        assert exc.value.code == 2
 
 
 def test_packaged_supervisor_cli_sets_canonical_runtime_environment(
@@ -331,7 +352,7 @@ def test_packaged_supervisor_cli_sets_canonical_runtime_environment(
 
     assert (
         background_cli.main(
-            ["supervisor", "--runtime-root", str(root), "--user", "james", "--packaged"]
+            ["supervisor", "--runtime-root", str(root), "--user", "Tester", "--packaged"]
         )
         == 0
     )
@@ -358,7 +379,7 @@ def test_background_main_restores_process_environment(monkeypatch, tmp_path: Pat
     monkeypatch.setattr(background_cli, "_install_stop_signal_handlers", lambda _paths: None)
     assert (
         background_cli.main(
-            ["supervisor", "--runtime-root", str(root), "--user", "james", "--packaged"]
+            ["supervisor", "--runtime-root", str(root), "--user", "Tester", "--packaged"]
         )
         == 0
     )

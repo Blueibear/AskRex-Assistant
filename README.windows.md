@@ -33,10 +33,10 @@ For voice mode, install the ML/audio stack:
 pip install -r requirements-cpu.txt
 ```
 
-For the validated CUDA 12.4 stack:
+For a driver that supports CUDA 13.2:
 
 ```powershell
-pip install -r requirements-gpu-cu124.txt
+pip install -r requirements-gpu.txt
 python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
 

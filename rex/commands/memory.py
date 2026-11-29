@@ -25,8 +25,12 @@ def _cli():
 
 
 def cmd_remember(args: argparse.Namespace) -> int:
-    """Store or display a remembered fact for the active user."""
-    from rex.user_facts import recall_all, store
+    """Store or display a remembered fact for the active user.
+
+    "Remembered" is printed only after the fact is durably committed and read
+    back; any storage failure prints a truthful error and exits 1.
+    """
+    from rex.user_facts import UserFactsUnreadableError, UserFactsWriteError, recall_all, store
 
     user = _resolve_memory_user(args)
     if user is None:
@@ -34,25 +38,48 @@ def cmd_remember(args: argparse.Namespace) -> int:
         return 1
     fact_text: str | None = getattr(args, "fact", None)
 
+    if getattr(args, "recover_damaged", False):
+        from rex.user_facts import quarantine_unreadable_facts
+
+        moved = quarantine_unreadable_facts(user)
+        if moved is None:
+            print("The remembered-facts file is not damaged; nothing was moved.")
+        else:
+            print(f"Moved the damaged facts file aside for recovery: {moved.name}")
+        return 0
+
     if fact_text:
         # Parse free-form text like 'My dog is named Max' into a key-value pair.
         # If --key/--value are given explicitly, use those; otherwise auto-parse.
         key: str | None = getattr(args, "key", None)
         value: str | None = getattr(args, "value", None)
-
-        if key and value:
-            store(user, key, value)
-            print(f"Remembered: {key} = {value} (for user '{user}')")
-        else:
+        explicit = bool(key and value)
+        if not explicit:
             # Auto-generate a key from a hash of the content and store full text.
             import hashlib
 
             key = "fact_" + hashlib.md5(fact_text.encode()).hexdigest()[:8]
-            store(user, key, fact_text)
+            value = fact_text
+        assert key is not None and value is not None
+        try:
+            store(user, key, value)
+        except UserFactsUnreadableError:
+            print(_UNREADABLE_MSG)
+            return 1
+        except UserFactsWriteError:
+            print("Error: The fact was not saved. Nothing was remembered; please try again.")
+            return 1
+        if explicit:
+            print(f"Remembered: {key} = {value} (for user '{user}')")
+        else:
             print(f"Remembered: {fact_text!r} (for user '{user}')")
     else:
         # Display all stored facts.
-        facts = recall_all(user)
+        try:
+            facts = recall_all(user)
+        except UserFactsUnreadableError:
+            print(_UNREADABLE_MSG)
+            return 1
         if not facts:
             print(f"No remembered facts for user '{user}'.")
         else:
@@ -79,6 +106,12 @@ def _resolve_memory_user(args: argparse.Namespace) -> str | None:
         print(f"Error: {exc}")
         return None
 
+
+_UNREADABLE_MSG = (
+    "Error: The remembered-facts file is damaged and was left untouched.\n"
+    "Nothing was changed. Run 'rex remember --recover-damaged' to move it aside "
+    "(its contents are kept) and start fresh."
+)
 
 _NO_USER_MSG = (
     "Error: No active user for memory.\n"
@@ -140,12 +173,16 @@ def cmd_memory(args: argparse.Namespace) -> int:
                 print("Use formats like: 7d, 24h, 30m, 1w, 10s")
                 return 1
 
-        entry = ltm.add_entry(  # type: ignore[assignment]
-            category=category,
-            content=content,
-            expires_in=expires_in,
-            sensitive=args.sensitive,
-        )
+        try:
+            entry = ltm.add_entry(  # type: ignore[assignment]
+                category=category,
+                content=content,
+                expires_in=expires_in,
+                sensitive=args.sensitive,
+            )
+        except OSError:
+            print("Error: Could not save the memory entry.")
+            return 1
 
         print(f"Added memory entry: {entry.entry_id}")  # type: ignore[attr-defined]
         print(f"  Category: {entry.category}")  # type: ignore[attr-defined]
@@ -194,7 +231,12 @@ def cmd_memory(args: argparse.Namespace) -> int:
     if subcommand == "forget":
         ltm = get_long_term_memory(user_id=user_id)
         entry_id = args.entry_id
-        if ltm.forget(entry_id):
+        try:
+            deleted = ltm.forget(entry_id)
+        except OSError:
+            print("Error: Could not delete the memory entry.")
+            return 1
+        if deleted:
             print(f"Deleted memory entry: {entry_id}")
             return 0
         print(f"Error: Entry not found: {entry_id}")
@@ -209,8 +251,12 @@ def cmd_memory(args: argparse.Namespace) -> int:
 
     if subcommand == "retention":
         ltm = get_long_term_memory(user_id=user_id)
-        deleted = ltm.run_retention_policy()
-        print(f"Retention policy deleted {deleted} expired entries.")
+        try:
+            removed = ltm.run_retention_policy()
+        except OSError:
+            print("Error: Could not apply the memory retention policy.")
+            return 1
+        print(f"Retention policy deleted {removed} expired entries.")
         return 0
 
     if subcommand == "stats":
@@ -500,11 +546,19 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     remember_parser.add_argument(
         "--user",
-        default="default",
-        help="User identifier to store the fact for (default: 'default')",
+        default=None,
+        help=(
+            "User identifier to store the fact for (default: the identified user from "
+            "'rex identify' or config; never an automatic 'default' profile)"
+        ),
     )
     remember_parser.add_argument("--key", default=None, help="Explicit key name")
     remember_parser.add_argument("--value", default=None, help="Explicit value (requires --key)")
+    remember_parser.add_argument(
+        "--recover-damaged",
+        action="store_true",
+        help="Move a damaged facts file aside (contents kept) so new facts can be saved",
+    )
     remember_parser.set_defaults(func=_cli().cmd_remember)
 
     # kb

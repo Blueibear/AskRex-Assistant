@@ -7,7 +7,7 @@ import json
 from io import StringIO
 from unittest.mock import patch
 
-from rex.credential_vault import InMemoryCredentialVault
+from rex.credential_vault import CHATGPT_SUBSCRIPTION_INTEGRATION, InMemoryCredentialVault
 
 MODULE_NAME = "rex_credential_vault_bridge"
 REF = "cred_" + "B" * 32
@@ -119,3 +119,29 @@ def test_invalid_json_and_unknown_action_are_secret_free_errors():
     result = _run({"action": "bogus"})
     assert result["ok"] is False
     assert "traceback" not in result
+
+
+def test_generic_bridge_cannot_discover_or_modify_subscription_session():
+    vault = InMemoryCredentialVault(scope="user", user_id="alice")
+    context = {**CONTEXT, "integration": CHATGPT_SUBSCRIPTION_INTEGRATION, "slot": "oauth_session"}
+    vault.set_secret(
+        REF,
+        "synthetic-session",
+        integration=context["integration"],
+        account=context["account"],
+        slot=context["slot"],
+    )
+    with patch("rex.credential_vault.get_credential_vault", return_value=vault):
+        assert _run({"action": "list", **context}) == {"ok": True, "entries": []}
+        for action in ("get", "has", "set", "delete"):
+            result = _run({"action": action, "key": REF, "value": "replacement", **context})
+            assert result == {"ok": False, "error": "Credential vault request is not permitted"}
+    assert (
+        vault.get_secret(
+            REF,
+            integration=context["integration"],
+            account=context["account"],
+            slot=context["slot"],
+        )
+        == "synthetic-session"
+    )

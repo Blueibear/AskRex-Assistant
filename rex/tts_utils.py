@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+import wave
 from importlib.util import find_spec
+from io import BytesIO
 from typing import cast
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
@@ -131,6 +133,25 @@ def chunk_text_for_xtts(text: str, *, max_tokens: int = 300) -> list[str]:
     return chunks
 
 
+def verify_xtts_audio_decoder() -> None:
+    """Decode synthetic reference audio without loading a model or opening a device."""
+    try:
+        import torchaudio
+
+        audio = BytesIO()
+        with wave.open(audio, "wb") as wav:
+            wav.setparams((1, 2, 16_000, 0, "NONE", "not compressed"))
+            wav.writeframes(bytes(32_000))
+        audio.seek(0)
+        samples, rate = torchaudio.load(audio)
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        raise RuntimeError(
+            "XTTS audio decode failed. Install TorchCodec and compatible FFmpeg shared libraries."
+        ) from exc
+    if rate != 16_000 or tuple(samples.shape) != (1, 16_000):
+        raise RuntimeError("XTTS synthetic audio decode returned unexpected samples")
+
+
 def apply_xtts_safe_globals() -> bool:
     """Register XTTS checkpoint classes with torch.serialization.add_safe_globals().
 
@@ -172,7 +193,9 @@ def get_tts_engine(engine: str) -> type:
     """
     if engine == "xtts":
         if find_spec("TTS") is None:
-            raise ImportError("Coqui TTS is not installed. " "Install it with: pip install TTS")
+            raise ImportError(
+                "Coqui XTTS is not installed. Install it with: pip install coqui-tts==0.28.0"
+            )
         apply_xtts_safe_globals()
         from TTS.api import TTS
 

@@ -38,7 +38,7 @@ def _send_desktop(title: str, body: str) -> None:  # pragma: no cover
 
         notification.notify(title=title, message=body, app_name="Rex")
     except Exception as exc:  # noqa: BLE001
-        logger.info("Desktop notification (plyer unavailable): %s — %s | %s", title, body, exc)
+        logger.info("Desktop notification unavailable (%s)", type(exc).__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -102,13 +102,13 @@ class NotificationRouter:
         priority = notification.priority
 
         if priority in ("critical", "high"):
-            _send_desktop(notification.title, notification.body)
             self._store.upsert(notification)
+            _send_desktop(notification.title, notification.body)
 
         elif priority == "medium":
+            self._store.upsert(notification)
             if not self._quiet_hours.should_suppress(notification):
                 _send_desktop(notification.title, notification.body)
-            self._store.upsert(notification)
 
         else:  # low
             # Mark digest-eligible before persisting.

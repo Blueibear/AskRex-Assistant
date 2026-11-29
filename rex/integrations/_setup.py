@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import logging
 
-from rex.calendar_service import get_calendar_service
 from rex.email_service import get_email_service
 from rex.openclaw.event_bus import Event, get_event_bus
+from rex.proactivity.calendar_monitor import run_calendar_monitor
 from rex.scheduler import ScheduledJob, get_scheduler
 
 logger = logging.getLogger(__name__)
@@ -35,8 +35,8 @@ def setup_email_job() -> ScheduledJob:
             from rex.email_accounts import EmailAccountResolver
 
             owners = EmailAccountResolver.load().configured_user_ids()
-        except Exception as e:
-            logger.error(f"Error resolving email owners: {e}", exc_info=True)
+        except Exception as exc:
+            logger.error("Scheduled email owner lookup failed (%s)", type(exc).__name__)
             return
         if not owners:
             logger.debug("No email account owners configured; skipping scheduled email check")
@@ -44,8 +44,8 @@ def setup_email_job() -> ScheduledJob:
 
         try:
             email_service = get_email_service()
-        except Exception as e:
-            logger.debug(f"Email service unavailable for scheduled check: {e}")
+        except Exception as exc:
+            logger.debug("Email service unavailable for scheduled check (%s)", type(exc).__name__)
             return
 
         for owner in owners:
@@ -70,14 +70,9 @@ def setup_email_job() -> ScheduledJob:
                             payload={"count": len(unread_emails), "user_id": owner},
                         )
                     )
-                    logger.info(
-                        f"Published email.unread event with {len(unread_emails)} emails "
-                        f"for user {owner}"
-                    )
-                else:
-                    logger.debug(f"No unread emails found for user {owner}")
-            except Exception as e:
-                logger.error(f"Error checking emails for user {owner}: {e}", exc_info=True)
+                    logger.info("Published scheduled unread email event")
+            except Exception as exc:
+                logger.error("Scheduled unread email check failed (%s)", type(exc).__name__)
 
     scheduler.register_callback("check_email", check_email)
     job = scheduler.add_job(
@@ -94,61 +89,7 @@ def setup_email_job() -> ScheduledJob:
 def setup_calendar_job() -> ScheduledJob:
     """Set up the default calendar sync job."""
     scheduler = get_scheduler()
-    event_bus = get_event_bus()
-
-    def sync_calendar(job: ScheduledJob) -> None:
-        """Sync calendars per configured owner and publish scoped events.
-
-        Each owner is processed in an isolated context: one owner's failure
-        never falls through to another owner's account.  Private event
-        fields are published only on the owner-scoped topic; the shared
-        ``calendar.update`` topic carries a safe envelope (count/user).
-        """
-        logger.info("Running scheduled calendar sync")
-        try:
-            from rex.calendar_accounts import CalendarAccountResolver
-
-            owners = CalendarAccountResolver.load().configured_user_ids()
-        except Exception as e:
-            logger.error(f"Error resolving calendar owners: {e}", exc_info=True)
-            return
-        if not owners:
-            logger.debug("No calendar account owners configured; skipping scheduled sync")
-            return
-
-        try:
-            calendar_service = get_calendar_service()
-        except Exception as e:
-            logger.debug(f"Calendar service unavailable for scheduled sync: {e}")
-            return
-
-        for owner in owners:
-            try:
-                events = calendar_service.get_upcoming_events(days=7, user_id=owner)
-                event_bus.publish(
-                    Event(
-                        event_type=f"calendar.update.user.{owner}",
-                        payload={
-                            "count": len(events),
-                            "user_id": owner,
-                            "events": [e.to_summary() for e in events],
-                        },
-                    )
-                )
-                event_bus.publish(
-                    Event(
-                        event_type="calendar.update",
-                        payload={"count": len(events), "user_id": owner},
-                    )
-                )
-                logger.info(
-                    f"Published calendar.update event with {len(events)} events "
-                    f"for user {owner}"
-                )
-            except Exception as e:
-                logger.error(f"Error syncing calendar for user {owner}: {e}", exc_info=True)
-
-    scheduler.register_callback("sync_calendar", sync_calendar)
+    scheduler.register_callback("sync_calendar", lambda _job: run_calendar_monitor())
     job = scheduler.add_job(
         job_id="calendar_sync",
         name="Sync Calendar",

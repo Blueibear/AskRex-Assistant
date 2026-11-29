@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
+from rex.mobile_api import errors as merr
 from rex.mobile_api.device_proof import (
     canonical_session_transcript,
     canonical_transcript,
@@ -11,6 +14,7 @@ from rex.mobile_api.device_proof import (
     public_key_spki_b64,
     sign_transcript,
 )
+from rex.mobile_api.errors import MobileApiError
 from rex.mobile_api.pairing import PairingError
 from rex.mobile_api.websocket import CLOSE_UNAUTHENTICATED, MobileWebSocketServer
 from tests.mobile_api.conftest import (
@@ -339,6 +343,64 @@ def _ws_auth(token: str) -> str:
             "client": {"platform": "ios", "app_version": "0.1.0", "device_id": "dev-1"},
         }
     )
+
+
+@pytest.mark.parametrize("transport", ["http", "sse", "websocket"])
+def test_chat_withholds_approval_details_if_pairing_retires(
+    client, services, fake_chat_service, transport
+):
+    username = "approval-delivery"
+    create_user(username, "pw-123456")
+    tokens = paired_login_tokens(client, username, "pw-123456")
+    canary = "private-synthetic-approval-action"
+    revoke = False
+
+    def require_approval(*_args, **_kwargs):
+        if revoke:
+            services.pairing_authority.revoke_device(
+                tokens["_paired_device_id"],
+                revoked_by="TEST\\DesktopOwner",
+                reason="test_approval_delivery",
+            )
+        raise MobileApiError(
+            merr.STRONG_AUTH_REQUIRED,
+            "Strong authentication is required.",
+            403,
+            details={"strong_auth": {"action": canary}},
+        )
+
+    def stream(*args, **kwargs):
+        yield "first"
+        require_approval(*args, **kwargs)
+
+    fake_chat_service.generate = require_approval
+    fake_chat_service.stream = stream
+
+    def send():
+        access_token = tokens["access_token"]
+        payload = chat_payload()
+        if transport == "websocket":
+            ws = _FakeWs([_ws_auth(access_token), json.dumps({"type": "chat", **payload})])
+            MobileWebSocketServer(services).handle(ws, "127.0.0.1")
+            return ws.sent, ws.closed[0] if ws.closed else None
+        if transport == "sse":
+            response = client.post(
+                "/mobile/chat/stream", json=payload, headers=auth_header(access_token)
+            )
+            return parse_sse_events(response.data), response.status_code
+        response = client.post("/mobile/chat", json=payload, headers=auth_header(access_token))
+        return [response.get_json()["error"]], response.status_code
+
+    current, _ = send()
+    assert canary in json.dumps(current) and current[-1]["code"] == merr.STRONG_AUTH_REQUIRED
+    revoke = True
+    retired, status = send()
+    assert canary not in json.dumps(retired)
+    if transport == "websocket":
+        assert status == CLOSE_UNAUTHENTICATED
+    else:
+        assert retired[-1]["code"] == merr.AUTH_SESSION_REVOKED
+        assert status == (200 if transport == "sse" else 401)
 
 
 def test_websocket_stops_output_and_closes_after_midstream_revoke(

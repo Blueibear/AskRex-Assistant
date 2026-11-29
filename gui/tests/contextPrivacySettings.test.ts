@@ -46,5 +46,6 @@ describe('Context & Privacy settings (US-123)', () => {
     expect(section).toContain("'set_location_assist'")
     expect(section).toContain("'set_location_share'")
     expect(section).toContain("'set_proactive_assistance'")
+    expect(section).toContain("'set_contextual_daily_limit'")
   })
 })

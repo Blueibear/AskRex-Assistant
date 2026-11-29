@@ -17,6 +17,7 @@ Usage::
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
 import platform
 import subprocess
@@ -54,7 +55,7 @@ def _notify_plyer(title: str, message: str, urgency: Urgency) -> bool:
         notification.notify(title=title, message=message, app_name="Rex")
         return True
     except Exception as exc:  # noqa: BLE001
-        logger.debug("plyer notification failed: %s", exc)
+        logger.debug("plyer notification failed (%s)", type(exc).__name__)
         return False
 
 
@@ -68,6 +69,8 @@ def _notify_windows(title: str, message: str) -> bool:
     try:
         # Use the Windows 10/11 toast notification API via PowerShell
         script = (
+            "$ErrorActionPreference = 'Stop'; "
+            "$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json; "
             "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, "
             "ContentType = WindowsRuntime] | Out-Null; "
             "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, "
@@ -75,20 +78,21 @@ def _notify_windows(title: str, message: str) -> bool:
             "$xml = [Windows.UI.Notifications.ToastNotificationManager]"
             "::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); "
             "$nodes = $xml.GetElementsByTagName('text'); "
-            f"$nodes[0].AppendChild($xml.CreateTextNode('{title}')) | Out-Null; "
-            f"$nodes[1].AppendChild($xml.CreateTextNode('{message}')) | Out-Null; "
+            "$nodes[0].AppendChild($xml.CreateTextNode($payload.title)) | Out-Null; "
+            "$nodes[1].AppendChild($xml.CreateTextNode($payload.message)) | Out-Null; "
             "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); "
             "[Windows.UI.Notifications.ToastNotificationManager]"
             "::CreateToastNotifier('Rex').Show($toast)"
         )
         result = subprocess.run(
-            ["powershell", "-NonInteractive", "-Command", script],
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            input=json.dumps({"title": title, "message": message}).encode("ascii"),
             capture_output=True,
             timeout=10,
         )
         return result.returncode == 0
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Windows toast notification failed: %s", exc)
+        logger.debug("Windows toast notification failed (%s)", type(exc).__name__)
         return False
 
 
@@ -100,17 +104,19 @@ def _notify_macos(title: str, message: str) -> bool:
     if sys.platform != "darwin":
         return False
     try:
-        safe_title = title.replace('"', '\\"')
-        safe_message = message.replace('"', '\\"')
-        script = f'display notification "{safe_message}" with title "{safe_title}"'
+        script = (
+            "on run argv\n"
+            "display notification (item 1 of argv) with title (item 2 of argv)\n"
+            "end run"
+        )
         result = subprocess.run(
-            ["osascript", "-e", script],
+            ["osascript", "-e", script, "--", message, title],
             capture_output=True,
             timeout=10,
         )
         return result.returncode == 0
     except Exception as exc:  # noqa: BLE001
-        logger.debug("macOS osascript notification failed: %s", exc)
+        logger.debug("macOS osascript notification failed (%s)", type(exc).__name__)
         return False
 
 
@@ -124,13 +130,20 @@ def _notify_linux(title: str, message: str, urgency: Urgency) -> bool:
     try:
         libnotify_urgency = _LIBNOTIFY_URGENCY.get(urgency, "normal")
         result = subprocess.run(
-            ["notify-send", f"--urgency={libnotify_urgency}", "--app-name=Rex", title, message],
+            [
+                "notify-send",
+                f"--urgency={libnotify_urgency}",
+                "--app-name=Rex",
+                "--",
+                title,
+                message,
+            ],
             capture_output=True,
             timeout=10,
         )
         return result.returncode == 0
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Linux notify-send notification failed: %s", exc)
+        logger.debug("Linux notify-send notification failed (%s)", type(exc).__name__)
         return False
 
 
@@ -168,11 +181,7 @@ def notify(title: str, message: str, urgency: Urgency = "normal") -> None:
     if _os == "Linux" and _notify_linux(title, message, urgency):
         return
 
-    logger.warning(
-        "Desktop notification system unavailable — could not display: [%s] %s",
-        title,
-        message,
-    )
+    logger.warning("Desktop notification system unavailable")
 
 
 __all__ = ["Urgency", "notify"]

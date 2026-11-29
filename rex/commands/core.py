@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from contextlib import nullcontext
 
 from rex.commands._helpers import _get_version
 
@@ -26,11 +27,20 @@ def _cli():
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    """Run environment diagnostics or the lightweight liveness probe."""
-    from rex.doctor import run_diagnostics, run_healthcheck
+    """Run environment diagnostics, voice diagnosis or the liveness probe."""
+    from rex.doctor import run_diagnostics, run_healthcheck, run_voice_diagnosis
 
+    voice_follow_up = getattr(args, "voice_follow_up", False)
+    if voice_follow_up and not getattr(args, "diagnose_voice", False):
+        print("--voice-follow-up requires --diagnose-voice.", file=sys.stderr)
+        return 2
     if getattr(args, "healthcheck", False):
         return run_healthcheck()
+    if getattr(args, "diagnose_voice", False):
+        if getattr(args, "release_gate", False):
+            print("Use the release gate separately from voice diagnosis.", file=sys.stderr)
+            return 2
+        return run_voice_diagnosis(follow_up=voice_follow_up)
 
     debug = getattr(args, "debug", False)
     return run_diagnostics(
@@ -48,10 +58,13 @@ def cmd_chat(args: argparse.Namespace) -> int:
     from rex.assistant import Assistant
     from rex.logging_utils import configure_logging
     from rex.plugins import load_plugins, shutdown_plugins
+    from rex.runtime.foreground import configured_foreground_activity, track_runtime_foreground
     from rex.runtime.invocation import turn_invocation
     from rex.runtime.status import TurnStatusProjector
     from rex.runtime.turn import TurnSource
     from rex.services import initialize_services
+
+    foreground = configured_foreground_activity()
 
     async def _chat_loop(assistant: Assistant) -> None:
         """Interactive CLI loop for chatting with Rex."""
@@ -73,31 +86,33 @@ def cmd_chat(args: argparse.Namespace) -> int:
 
             status_projector = TurnStatusProjector(show_status)
             try:
-                with turn_invocation(TurnSource.CLI):
+                with (
+                    foreground.track_workers() if foreground is not None else nullcontext(),
+                    turn_invocation(TurnSource.CLI),
+                ):
                     reply = await assistant.generate_reply(
                         user_input,
                         event_observer=status_projector.observe,
                     )
+                    print(f"Rex: {reply}")
             except Exception as exc:
                 print(f"[error] {exc}")
                 continue
-
-            print(f"Rex: {reply}")
 
     async def _run() -> None:
         """Configure logging, load plugins, and run the assistant loop."""
         from rex.identity import resolve_entrypoint_user_id
 
-        configure_logging()
-        initialize_services()
-        plugin_specs = load_plugins()
-        # Deliberate single-user profile selection (issue #303): Assistant no
-        # longer invents an identity when user_id is omitted.
-        assistant = Assistant(
-            history_limit=settings.max_memory_items,
-            plugins=plugin_specs,
-            user_id=resolve_entrypoint_user_id(settings),
-        )
+        with track_runtime_foreground():
+            configure_logging()
+            initialize_services()
+            plugin_specs = load_plugins()
+            # Resolve the configured owner without falling back to a default profile.
+            assistant = Assistant(
+                history_limit=settings.max_memory_items,
+                plugins=plugin_specs,
+                user_id=resolve_entrypoint_user_id(settings),
+            )
         try:
             await _chat_loop(assistant)
         finally:
@@ -220,10 +235,21 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Exit nonzero for errors and actionable warnings",
     )
-    doctor_parser.add_argument(
+    doctor_mode = doctor_parser.add_mutually_exclusive_group()
+    doctor_mode.add_argument(
         "--healthcheck",
         action="store_true",
         help="Run a lightweight core-runtime liveness probe and exit nonzero on failure",
+    )
+    doctor_mode.add_argument(
+        "--diagnose-voice",
+        action="store_true",
+        help="Run read-only voice inventory checks and suggest a follow-up test",
+    )
+    doctor_parser.add_argument(
+        "--voice-follow-up",
+        action="store_true",
+        help="With --diagnose-voice, enter the result of the suggested test",
     )
     doctor_parser.set_defaults(func=_cli().cmd_doctor)
 

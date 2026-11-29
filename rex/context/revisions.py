@@ -12,6 +12,7 @@ from rex.context.cache import ContextCacheVersions
 from rex.identity import validate_user_id
 from rex.runtime.turn import AuthorizationSnapshotRef, TurnScope
 from rex.runtime_paths import memory_dir
+from rex.user_facts import facts_path
 
 if TYPE_CHECKING:
     from rex.capabilities.registry import CapabilityRegistry
@@ -115,21 +116,17 @@ def build_context_cache_versions(
 
     if request.scope is TurnScope.USER:
         assert request.user_id is not None
-        from rex import memory_utils
-
-        user_id = validate_user_id(request.user_id)
-        identity_profile = memory_dir() / user_id / "core.json"
-        legacy_profile = Path(memory_utils.MEMORY_ROOT) / user_id / "core.json"
-        facts_file = Path(memory_utils.MEMORY_ROOT) / f"{user_id}_facts.json"
+        user_id = request.user_id
+        profile = _file_digest(memory_dir() / user_id / "core.json")
         identity_source = {
             "scope": request.scope.value,
             "owner": _stable_digest(user_id),
-            "profile": _file_digest(identity_profile),
+            "profile": profile,
         }
         memory_source = {
             "scope": request.scope.value,
-            "profile": _file_digest(legacy_profile),
-            "facts": _file_digest(facts_file),
+            "profile": profile,
+            "facts": _file_digest(facts_path(user_id)),
         }
 
     if source_policy_revision is not None:

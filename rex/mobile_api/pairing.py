@@ -375,6 +375,10 @@ class PairingAuthority:
             ).fetchone()
             if row is None or row["status"] != PAIRING_PENDING:
                 raise PairingError("Pairing request is not pending approval.")
+            if conn.execute(
+                "SELECT 1 FROM mobile_presence_keys WHERE key_id = ?", (row["key_thumbprint"],)
+            ).fetchone():
+                raise PairingError("An approval key cannot be used for device pairing.")
             existing = conn.execute(
                 """SELECT device_id, user_id, public_key_b64, revoked_at,
                           desktop_cert_fingerprint, server_url, spki_pins_json

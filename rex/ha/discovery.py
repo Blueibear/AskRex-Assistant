@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import json
 import logging
+import ssl
 import time
 from pathlib import Path
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 logger = logging.getLogger(__name__)
 
@@ -77,29 +79,36 @@ def clear_cache() -> None:
 # ---------------------------------------------------------------------------
 
 
+class _RejectRedirect(HTTPRedirectHandler):
+    """Home Assistant inventory is trusted only at the configured endpoint."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl) -> None:
+        return None
+
+
 def _fetch_states(base_url: str, token: str, verify_ssl: bool, timeout: float) -> list[dict]:
-    """Call GET /api/states and return the raw JSON list."""
-    import json
-    import ssl
-    import urllib.error
-    import urllib.request
-
+    """Read a list of states from the configured Home Assistant API."""
     url = base_url.rstrip("/") + "/api/states"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-    }
-    req = urllib.request.Request(url, headers=headers, method="GET")
+    request = Request(url, headers={"Accept": "application/json"}, method="GET")
+    request.add_unredirected_header("Authorization", f"Bearer {token}")
 
-    ssl_ctx: ssl.SSLContext | None = None
+    ssl_context = ssl.create_default_context()
     if not verify_ssl:
-        ssl_ctx = ssl.create_default_context()
-        ssl_ctx.check_hostname = False
-        ssl_ctx.verify_mode = ssl.CERT_NONE
+        ssl_context.check_hostname = False
+        ssl_context.verify_mode = ssl.CERT_NONE
 
-    with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
-        body = resp.read().decode()
-    return json.loads(body)  # type: ignore[no-any-return]
+    opener = build_opener(HTTPSHandler(context=ssl_context), _RejectRedirect())
+    with opener.open(request, timeout=timeout) as response:
+        states = json.load(response)
+    if not isinstance(states, list) or any(
+        not isinstance(state, dict)
+        or not isinstance(state.get("entity_id"), str)
+        or not isinstance(state.get("attributes"), dict)
+        or not isinstance(state.get("state"), str)
+        for state in states
+    ):
+        raise ValueError("Home Assistant returned an invalid state inventory")
+    return states
 
 
 def _parse_entity(raw: dict) -> DeviceInfo:
@@ -120,6 +129,20 @@ def _parse_entity(raw: dict) -> DeviceInfo:
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
+
+def read_devices(
+    base_url: str,
+    token: str,
+    *,
+    verify_ssl: bool = True,
+    timeout: float = 10.0,
+) -> list[DeviceInfo]:
+    """Read current devices, propagating failures and bypassing the discovery cache."""
+    return [
+        _parse_entity(state)
+        for state in _fetch_states(base_url, token, verify_ssl=verify_ssl, timeout=timeout)
+    ]
 
 
 def discover_devices(
@@ -163,12 +186,11 @@ def discover_devices(
         return []
 
     try:
-        raw_states = _fetch_states(base_url, token, verify_ssl=verify_ssl, timeout=timeout)
+        entries = read_devices(base_url, token, verify_ssl=verify_ssl, timeout=timeout)
     except Exception as exc:
-        logger.error("HA discovery: failed to fetch /api/states: %s", exc)
+        logger.error("HA discovery: failed to fetch /api/states (%s)", type(exc).__name__)
         return []
 
-    entries = [_parse_entity(s) for s in raw_states]
     _set_cache(entries)
     logger.info(
         "HA discovery: found %d entities",

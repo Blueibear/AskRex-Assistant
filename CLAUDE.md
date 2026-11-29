@@ -53,6 +53,7 @@ These rules apply to Claude/Codex work today and to any future Rex self-maintena
 - Per-user privacy and context authority is constitutional. Rex, Claude/Codex, generated skills, OpenClaw capabilities, and developer/self-repair agents may not autonomously widen contextual-use, disclosure, uploaded-document audience/scope, `location_assist`, or person-specific `location_share` interpretations. Changes to those boundaries require the appropriate user/data-owner authorization and cannot be self-approved by Rex; household/admin status does not override another user's location grants.
 - Never "fix" a failing maintenance PR by disabling a relevant test, deleting validation, weakening a security rule, or adding a broad ignore unless the story explicitly requires the policy change and the owner approves it.
 - Code mutation must use the canonical policy/execution lifecycle. Checking only `decision.allowed` is insufficient when `decision.requires_approval` is true. Approval must be enforced at the actual mutation/merge/deploy boundary.
+- `rex.github_policy.GitHubAuthority` is mandatory for GitHub writes: `GitHubService` refuses every write without one (`authority_not_configured`; only no-network `mock_mode` is exempt) and sends it with the evaluated grant's own `credential_ref`. Human approval is never a request string or hash: it is a `rex.github_approvals.GitHubApprovalLedger` record bound to user, repository, operation, branch, canonical argument digest, grant credential, and policy revision, expiring within 30 minutes and consumed once by `authorize_mutation()` at the mutation boundary. Agent restrictions come from the trusted `agent_run_context()`, never a caller flag. No production surface issues approvals yet, so human-gated operations remain `require_approval`.
 - Self-maintenance outcomes use the same truthful vocabulary as tools: proposed, attempted, completed, verified, failed, blocked, or rolled_back. A green local command alone does not prove a deployed repair.
 - Preserve an immutable last-known-good version before activating self-modified code. A candidate is not accepted until post-activation health/functional checks pass; failure must roll back.
 - Prefer an existing Rex capability, approved OpenClaw/ClawHub capability, or bounded local skill over modifying Rex core when those options can fully solve the request.
@@ -74,7 +75,15 @@ Current install/runtime compatibility policy:
 - The managed Voice runtime must bundle and isolated-import the supported wake-word stack (`openwakeword`, `scipy`, `onnxruntime`, and `sklearn`) in addition to STT/TTS audio dependencies; package verification must fail closed if any are missing.
 - Developer/operator install path: Python 3.11 and `pip install .`
 - The base install includes `tzdata` so IANA city/timezone tools work on Windows, where `zoneinfo` has no OS timezone database.
-- Full Windows GPU + TTS path: Python 3.11 with `requirements-gpu-cu124.txt`
+- Optional GPU and XTTS path: Python 3.11 and `requirements-gpu.txt` with a compatible CUDA 13.2 driver.
+- CPU, Docker and managed Electron Voice resolve Torch 2.15.0, TorchVision 0.29.2 and TorchAudio 2.11.1. See `docs/DEPENDENCIES.md` for variant and FFmpeg requirements.
+- Transformers policy is `>=5.22.2,<6.0`. The Pipfile lock must be
+  resolver-regenerated before it may claim that policy; do not hand-edit
+  generated hashes or weaken the dependency audit to cover its current stale
+  selection. The supported XTTS package is `coqui-tts==0.28.0`, which imports
+  with Transformers 5 without the removed BeamSearchScorer API. Retain the
+  legacy shim for older optional installations and the dependency audit gate
+  without an ignore for CVE-2026-1839 or PYSEC-2025-217.
 - Do not claim Python 3.12+ support unless the dependency stack has been validated end-to-end and docs, CI, and package metadata are updated together
 
 Entry points:
@@ -96,6 +105,8 @@ Mobile API gateway (issue #323) runs via the CLI, not a console script:
 API: Flask (Flask-CORS, Flask-Limiter, Flask-Sock for the mobile WebSocket)
 
 GUI: React + Electron under `gui/` is the primary packaged interface. `rex.gui_app` is a developer-only Flask API/dashboard and is not spawned by Electron. Archived Tkinter files are unsupported.
+
+`gui/` uses Tailwind CSS 4 with the `@tailwindcss/postcss` plugin. Rely on its base-layer Preflight reset; unlayered universal margin/padding resets override utility spacing and break the rendered layout. Its stylesheet `src/styles/index.css` imports `tailwindcss` and loads `tailwind.config.ts` through `@config`; the Inter font CSS is imported by `src/renderer/src/main.tsx` so Vite emits packaged font assets. Dependency upgrades must preserve npm audit, typecheck, GUI tests, build, and a real Electron visual/packaged-font smoke check before release.
 
 - `gui/src/pages/SettingsPage.tsx` is a thin Settings category/router facade. Section implementations, controllers, and helpers belong under `gui/src/pages/settings/`; keep each settings module below 1,000 lines and preserve the structural regression in `gui/tests/settingsSections.test.ts`.
 
@@ -132,6 +143,7 @@ Search providers:
 Home Assistant safety:
 
 - `lock`, `cover`, `alarm_control_panel`, broad `script.*`, and broad `scene.*` mutations are sensitive and must use the canonical short-lived confirmation-token gate before dispatch. The first unconfirmed call must have no side effect. Keep `automation`, `python_script`, `shell_command`, `update`, and unknown domains fail-closed unless a later reviewed policy explicitly changes them.
+- Legacy `HABridge` transcript parsing, `/ha/script`, and model-emitted `[[ha:...]]` syntax must never be an execution bypass. All transcript-origin mutations route through `HAMutationService`; sensitive chat/voice actions require an action-bound short-lived token plus an explicit immediate-next-turn `confirm`; any intervening turn clears the pending confirmation. Model-emitted HA tags are untrusted text and are stripped/suppressed rather than executed. The shared-secret `/ha/script` route may report that confirmation is required but must not expose the confirmation token or dispatch a sensitive script. Negated, interrogative, or fuzzy/substring-only legacy matches must not dispatch a mutation.
 
 ### Consumer installation and always-on household voice
 
@@ -158,6 +170,8 @@ The final consumer voice/runtime contract is `docs/architecture/end-user-install
 - `PRD-production-readiness.md` is the single authoritative tracker for the current integrated production-readiness/Rex 2.0 work. For remaining work, follow its dated `Integrated execution order` rather than raw story file position. Planned Rex 2.0 contracts are not implemented behavior until their individual story is merged and verified.
 
 - `rex.runtime` is the canonical interface-agnostic turn contract layer. `TurnContext` owns immutable validated identity/scope, origin/response mode, monotonic timing/deadline, and authorization snapshot references; `TurnEventStream` owns ordered correlated events and exactly one terminal outcome; `TurnEngine` preserves wrapped return/exception behavior while emitting those events. `Assistant.generate_reply()` and `Assistant.stream_reply()` now share the same TurnEngine-backed routing/cache/context/action/verification/response/history pipeline. Streaming is delivery-only: it releases sentence chunks only after the final response has passed result handling and ResponseBuilder checks. Supported CLI, Electron text/quick-action, canonical voice, authenticated mobile, developer Flask/API, Telegram, Twilio telephony, and MQTT adapters stamp trusted source provenance through `rex.runtime.invocation.turn_invocation`; direct library calls remain `TurnSource.ASSISTANT`. Mobile device provenance may only use the authenticated principal's paired device ID, never renderer/request-supplied authority. Interface adapters remain transport/authentication shells and must not call `LanguageModel` directly.
+
+- `rex.agents` owns only the versioned `AgentDefinition` configuration contract, fail-closed lifecycle transitions, and atomic owner-scoped records beneath `user_data_dir(<owner>)/agents/`. Definitions reject raw secret-bearing fields and do not execute models, tools, MCP transports, credentials, memory, or TurnEngine work. Only a later canonical Agent Runtime may consume an active definition.
 
 - Every `TurnContext` owns exactly one idempotent `TurnCancellation`. `TurnEngine.cancel_turn()` is identity-bound to the validated owner and emits one canonical `cancelled` terminal outcome. Blocking/async model, retrieval, tool/OpenClaw, response-delivery, and TTS boundaries must observe the current turn cancellation and discard stale output. Cancellation is never rollback: once a mutation may have been dispatched, its canonical outcome remains `attempted_unverified` until independent verification proves otherwise.
 - `rex.runtime.status` is the sole canonical progressive-status projection. It derives `thinking`, `checking`, `acting`, `verifying`, `speaking`, `done`, `error`, and `cancelled` only from ordered canonical `TurnEvent` records; interface adapters may change presentation but may not invent activity state or business logic. Status wire payloads are content-free (`turn_id`, `sequence`, `status`, `terminal`) and must never include transcript/prompt/memory/credentials/private tool results or user identity. Electron must track concurrent active statuses by turn ID so one terminal event cannot clear another live turn.
@@ -196,7 +210,7 @@ The final consumer voice/runtime contract is `docs/architecture/end-user-install
 Never commit secrets.
 
 Desktop secrets (API keys, tokens, passwords) belong in the OS-backed credential
-vault (`rex.credential_vault`, Windows DPAPI), not in plaintext `.env` or JSON.
+vault (`rex.credential_vault`: Windows DPAPI, macOS Keychain), not in plaintext `.env` or JSON.
 Plaintext environment/config reads are disabled by default. Unpackaged
 operator and CI runs may explicitly opt in with
 `REX_ALLOW_PLAINTEXT_CREDENTIAL_FALLBACK=1`; packaged Electron strips and
@@ -212,6 +226,8 @@ Electron AI-provider selection uses `models.llm_provider` in this file as the ca
 Electron autonomy mode uses `models.autonomy_mode` as its only persisted authority. The single user-facing control belongs under Settings > AI; do not reintroduce `autonomyMode` in System settings or persist duplicate AI/System GUI copies. Legacy duplicate values migrate conservatively, with the more restrictive mode winning when no valid runtime value exists.
 
 Electron local-model discovery is user-initiated main-process IPC over the provider endpoint already stored in canonical runtime config. The renderer may request only the supported discovery kind (`ollama` or `lmstudio`), not an arbitrary fetch URL. Ollama discovery uses configured `ollama.base_url`; LM Studio remains Rex's existing OpenAI-compatible runtime path and discovery uses configured `openai.base_url`. Keep loading, error, successful-empty, and discovered-model states distinct, and never present placeholder/example model names as discovered availability.
+
+First-run setup has no persisted household config to read an endpoint from, so its pre-auth `rex:discoverSetupAiModels` preview IPC (registered by `registerSetupPreviewHandlers()`, never identity-bound) accepts the discovery kind plus the endpoint the wizard already collected, and shares the same bounded `discoverAiModelsAtEndpoint()` validation/parsing core as the post-setup Settings path. Selecting LM Studio in setup requires an explicit discovered-or-typed model; setup must never silently persist the unrelated official-OpenAI default model for a local LM Studio endpoint (TEST-001).
 
 Core config, `.env`, profiles, and persistent data paths must resolve
 through `rex.runtime_paths`, not the process working directory. Electron must
@@ -252,20 +268,17 @@ application archive, or packaged resources.
 
 #### Credential vault (S4)
 
-`rex/credential_vault.py` is the Windows DPAPI-backed credential vault.
-Values are encrypted at rest (`win32crypt.CryptProtectData`/`CryptUnprotectData`
-via `pywin32`); config files only ever hold the vault *key*, never a secret
-value.
+`rex/credential_vault.py` is the OS-backed desktop credential authority.
+Windows uses DPAPI (`win32crypt.CryptProtectData`/`CryptUnprotectData` via
+`pywin32`); macOS uses the native Keychain through the `keyring` macOS backend.
+Config files only ever hold the vault *key*, never a secret value.
 
 - Two scopes, mirroring the household/private data split above:
   `scope="household"` (installation-wide secrets â€” OpenAI/HA/search keys;
   default, matches pre-vault global behavior) and `scope="user"` + a
   validated `user_id` (bound to one Rex profile, e.g. a personal email
-  account `credential_ref`). Each scope encrypts with different DPAPI
-  entropy, so one Rex user cannot decrypt another's entries even when both
-  share one Windows login.
-- Storage: `<household_data_dir()>/credentials/vault.json` or
-  `<user_data_dir(user_id)>/credentials/vault.json` (via `rex.runtime_paths`).
+  account `credential_ref`). Windows binds each entry to scope/owner/context with DPAPI entropy. macOS stores the same validated scope/owner/integration/account/slot metadata inside the Keychain item so copied or swapped references fail closed.
+- Storage: Windows uses `<household_data_dir()>/credentials/vault.json` or `<user_data_dir(user_id)>/credentials/vault.json`. macOS stores secret payloads in Keychain and keeps only an opaque-reference `keychain-index.json` under the corresponding runtime-data credentials directory.
 - `CredentialManager` (`rex/credentials.py`) is vault-only by default. In
   explicit unpackaged legacy/operator mode, process environment and legacy
   config may override the vault. `set_token(..., persist=True)` always writes
@@ -276,9 +289,7 @@ value.
 - Electron never performs vault cryptography. `bridge/rex_credential_vault_bridge.py`
   is the only path Electron uses to reach it (stdin/stdout JSON, like every
   other bridge); `gui/src/main/credentialVault.ts` wraps that bridge call.
-- Non-Windows dev/CI: `get_credential_vault()` raises `VaultUnavailableError`
-  (no implicit fallback). `InMemoryCredentialVault` exists only for tests â€”
-  never selected by a production code path.
+- Backend selection is fail-closed: Windows uses DPAPI; macOS requires the native `keyring.backends.macOS` Keychain backend; unsupported platforms such as Linux raise `VaultUnavailableError` unless a later reviewed OS-backed backend is added. `InMemoryCredentialVault` exists only for tests and is never selected by a production code path.
 - One-time migration of existing plaintext `.env` / `config/credentials.json`
   secrets: `scripts/migrate_credentials_to_vault.py` (dry-run by default; <!-- pragma: allowlist secret -->
   `--apply` verifies the vault write and opaque-reference registry before
@@ -362,7 +373,7 @@ Bridge compatibility wrappers (17) â€” exec canonical `bridge/<name>.py` in
 - `gui/src/pages/settings/integrations/` owns the Settings > Integrations controller and focused UI components; keep OpenClaw token handling renderer-blind and route all secret persistence through the main-process vault helpers.
 - `gui/src/types/settingsRouting.ts` is the shared parser for Settings deep links such as `#/settings?section=integrations`; invalid or missing sections fail safely to General.
 - Installed Electron artifact smoke may override Electron `userData` only when `ASKREX_ARTIFACT_SMOKE=1` and `ASKREX_ARTIFACT_SMOKE_RUNTIME_ROOT` is set; the PowerShell harness must point Python `ASKREX_RUNTIME_DIR` and Electron userData at the same isolated temp runtime root.
-- rex/credential_vault.py â€” Windows DPAPI-backed credential vault (S4); see "Credential vault (S4)" above
+- rex/credential_vault.py â€” OS-backed credential vault (Windows DPAPI, macOS Keychain) (S4); see "Credential vault (S4)" above
 - rex/email_backends/
 - rex/calendar_backends/
 - rex/messaging_backends/
@@ -371,7 +382,8 @@ Bridge compatibility wrappers (17) â€” exec canonical `bridge/<name>.py` in
 - rex/identity.py
 - rex/voice_identity/
 - rex/computers/
-- rex/mobile_api/ â€” authenticated mobile API gateway (issue #323): injectable Flask app factory (`app.py`), typed config helpers, idempotent `users.db` migrations (`db.py`), per-device sessions + rotating hashed refresh tokens (`sessions.py`), short-lived access JWTs + request principal (`auth.py`), structured mobile errors (`errors.py`), truthful runtime-aware capabilities (`capabilities.py`), cross-transport `(user_id, message_id)` chat idempotency (`idempotency.py`, `mobile_message_requests` table), canonical Assistant adapter (`chat.py` â€” explicit `active_user_id`, never direct `LanguageModel` calls), canonical snake_case streaming events (`events.py`), first-frame-auth WebSocket protocol via Flask-Sock (`websocket.py`, close codes 4401/4403/4408/4429), STT/TTS adapters reusing the existing Whisper and XTTS/edge-tts/pyttsx3 stacks (`voice.py`), routes under `rex/mobile_api/routes/` (`chat.py`: POST /mobile/chat + SSE /mobile/chat/stream; `voice.py`: /mobile/voice/upload + /mobile/tts/playback). Home Assistant/notifications/approvals/tasks/workflows/audit/settings remain explicit 501 scaffolds with false capabilities; `live_voice` stays false. Cross-repo wire contract fixtures live in `tests/mobile_api/contract_vectors.json` (identical copy in the AskRex mobile repo).
+- rex/speech/ — provider-neutral SpeechRouter (S35). `contracts.py` holds the only STT/TTS provider protocols; `policy.py` owns Automatic/Prefer Local/Local Only/Prefer Cloud/Custom ordered-fallback resolution; `router.py` is the single provider-resolution layer shared by the desktop voice loop (`desktop_adapter.py`) and the authenticated mobile gateway (`mobile_adapter.py`); `providers/` adapts the existing Whisper/XTTS/edge-tts/pyttsx3 stack (`native.py`) and the external VoiceStudio HTTP service (`voicestudio.py`); `aliases.py` is the only place AskRex voice identities (`majel`, `james`, `cole`) map to provider voice IDs; `normalize.py` translates legacy speech failures into recoverable provider errors at the wrapper boundary. STT and TTS route independently of each other and of `models.llm_provider`. `speech.enabled` is false by default (unchanged native path, the rollback). Cloud fallback is never silent: a non-local provider requires explicit `allow_cloud`, and Local Only must fail truthfully rather than reach a cloud provider. Providers recognize or synthesize speech only — they never decide identity, authorization, confirmation, action success, or verification, and never bypass TurnEngine. The requested voice is resolved per attempted provider and every result reports the provider that actually produced the audio. Canonical mobile-gateway contract: `docs/voice/S35_MOBILE_GATEWAY_SPEECH_CONTRACT.md`.
+- rex/mobile_api/ â€” authenticated mobile API gateway (issue #323): injectable Flask app factory (`app.py`), typed config helpers, idempotent `users.db` migrations (`db.py`), per-device sessions + rotating hashed refresh tokens (`sessions.py`), short-lived access JWTs + request principal (`auth.py`), structured mobile errors (`errors.py`), truthful runtime-aware capabilities (`capabilities.py`), cross-transport `(user_id, message_id)` chat idempotency (`idempotency.py`, `mobile_message_requests` table), canonical Assistant adapter (`chat.py` â€” explicit `active_user_id`, never direct `LanguageModel` calls), canonical snake_case streaming events (`events.py`), first-frame-auth WebSocket protocol via Flask-Sock (`websocket.py`, close codes 4401/4403/4408/4429), STT/TTS adapters reusing the existing Whisper and XTTS/edge-tts/pyttsx3 stacks (`voice.py`), routes under `rex/mobile_api/routes/` (`chat.py`: POST /mobile/chat + SSE /mobile/chat/stream; `voice.py`: /mobile/voice/upload + /mobile/tts/playback; `attachments.py`: POST /mobile/attachments), private short-lived per-conversation attachment storage with content-sniffed validation and retryable expiry cleanup (`attachments.py` module, US-086 slice, truthful `attachments` capability). The public Home Assistant flag stays false while full mobile availability is gated. Paired Home inventory checks live provider availability and uses a retryable 503 for provider failures. Home commands require exact-action approval and real readback. Paired management routes expose notifications, reminders, scheduled tasks, workflow draft titles, Home command outcomes and assistance preferences under their respective read grants. Waiting reviews require both tasks.read and explicit approvals.read. The Inbox approvals route returns paginated, owner-scoped pending draft reviews under approvals.read. Mobile workflow and approval management routes are read-only. `live_voice` stays false. Cross-repo wire contract fixtures live in `tests/mobile_api/contract_vectors.json` (backend-owned, current combined revision `2026-11-25.combined.12` (paired Inbox approvals), built on `2026-11-25.combined.11` (paired waiting reviews), built on `2026-11-22.combined.4` (strong-auth v2 signed by a separately enrolled presence key, presence enrollment v1, session `presence`), built on `2026-11-21.combined.3`, which adds gateway-captured strong-auth and Home command responses to `2026-11-21.combined.2` (`http.limits`); built on `2026-11-20.combined.1`: 323.7 session/pairing/attachment/strong-auth additions plus the published S35 speech section `2026-09-16.s35.1`; byte-identical copies at mobile `tests/contract/` and `tests/mobile_api/`). Its `captured_responses` section is generated from the real gateway and verified by `tests/mobile_api/test_contract_vectors.py`; mobile parses it with its production parsers. Check and sync with `python scripts/check_speech_contract_vectors.py [--update-captured] [--mobile-repo PATH [--sync]]`. A voice turn is the conversational `completed`, never an action status.
 
 ### Assistant architecture
 
@@ -420,11 +432,7 @@ CPU ML:
 
 pip install -r requirements-cpu.txt
 
-GPU CUDA 12.4:
-
-pip install -r requirements-gpu-cu124.txt
-
-GPU alternative:
+GPU CUDA 13.2:
 
 pip install -r requirements-gpu.txt
 
@@ -716,6 +724,8 @@ Add a short rule here that would have prevented the mistake.
 - Vault (`rex.credential_vault`) failures fail closed. Read paths return an absent credential only when the vault is unavailable; corrupt schema, metadata, scope, account, slot, owner, or reference data raises. Plaintext config/environment is consulted only when explicit legacy mode is enabled outside packaged Electron. Write paths propagate vault, readback, registry, and mirror failures so the GUI cannot report false success.
 - An Electron `ipcMain.handle` callback returning `{ ok: true, someList: buildX() }` where `buildX()` is `async` is a silent bug, not a type error: TypeScript happily infers the handler's return type around a nested `Promise`, but the renderer receives an unresolved promise instead of the array. `tsc --noEmit` will not catch this â€” grep every call site of a function you just made `async` and confirm each one added `await`, don't rely on the type checker alone.
 
+- Always-on Voice Agent diagnostics are content-free infrastructure evidence. Never log raw transcripts, generated replies/tool payloads, voice-resolved user IDs, endpoint addresses/paths, credentials, private memory, or raw exception/traceback text. Log bounded event/stage metadata, character counts, and `type(exc).__name__`-style error codes instead; keep sanitized actionable user guidance in the user-facing result/state rather than the background log.
+
 ## OpenClaw Migration Status
 
 Rex integrates with OpenClaw over HTTP (not as a Python package). Key facts:
@@ -784,7 +794,26 @@ The first two files are the product sources of truth. The architecture file is t
 - Mobile authorization is the intersection of the immutable device grant and live Rex user permissions. Home scopes require `ha_control` or `admin`; approval responses require `admin`. Permission metadata or capability tags must never widen authority.
 - Device revocation and grant supersession revoke all bound sessions and refresh families. Existing device keys cannot be reassigned across Rex users.
 - Pairing key possession is not strong authentication. Never stamp `strong_auth_at` during pairing/session activation.
-- S8 (`rex/mobile_api/strong_auth.py`, `routes/strong_auth.py`, `routes/home.py`): high/critical mobile actions require a short-lived P-256 device assertion bound to the exact canonical action hash, authenticated session/user, paired device, immutable grant/version, desktop ID, server-owned risk level, scope, nonce, and expiry. Verification issues a second short-lived approval ID that is consumed atomically once at the actual execution boundary. A recent biometric timestamp, client risk label, or reused approval never authorizes another action. Home Assistant mobile commands return `verified`, `attempted_unverified`, `denied`, or `failed` truthfully; approval consumption does not imply the action succeeded. Physical Face ID/passcode and iPhone integration remain mobile-repo/hardware gates.
+- S8 (`rex/mobile_api/strong_auth.py`, `routes/strong_auth.py`, `routes/home.py`, `presence.py`): strong-auth v2 verifies only a separately enrolled presence key (Secure Enclave key whose use requires user presence; enrolled with dual-key proof and approved on the desktop bridge), never the prompt-free pairing key; devices without an active presence key get `PRESENCE_ENROLLMENT_REQUIRED`, rotation/revocation/legacy v1 rows fail closed, and no setting may re-enable v1. High/critical mobile actions require a short-lived P-256 presence-key assertion bound to the exact canonical action hash, authenticated session/user, paired device, immutable grant/version, desktop ID, server-owned risk level, scope, nonce, and expiry. Verification issues a second short-lived approval ID that is consumed atomically once at the actual execution boundary. A recent biometric timestamp, client risk label, or reused approval never authorizes another action. Home Assistant mobile commands return `verified`, `attempted_unverified`, `denied`, or `failed` truthfully; approval consumption does not imply the action succeeded. Physical Face ID/passcode and iPhone integration remain mobile-repo/hardware gates.
 - S7 (`rex/mobile_api/tls.py`): any non-loopback mobile API bind always requires usable TLS; `mobile_api.require_tls` only opts a *loopback* bind into TLS for local testing and cannot weaken the non-loopback boundary. `MobileApiServices.build()` provisions or reuses one long-lived self-signed P-256 certificate under `<household_data_dir>/mobile_tls/` and fails closed with `MobileTlsConfigurationError` when material cannot be generated or loaded. The advertised HTTPS URL, SHA-256 certificate fingerprint, and SPKI pins are included in every pairing QR payload, signed by pairing proof transcript v2, returned by approved `/mobile/pairing/status`, and persisted immutably on device/grant records. `create_mobile_app()` independently refuses a TLS-required injected service container without material, and a TLS-owned app rejects plaintext requests with `TLS_REQUIRED`. `POST /mobile/auth/activate-device` fails closed (`PAIRING_INVALID`) when the current gateway-owned transport binding differs from the approved device/grant binding (rotated/reset certificate, changed endpoint, or a pre-S7 unbound legacy device). Loopback-only development remains unaffected unless explicitly opted into TLS. Actual client-side pin validation and physical LAN/phone hardware validation live in the separate mobile repo and are not implemented or exercised here.
 - US-088 public-ingress rule: `askrex.app` may front only the dedicated `rex.mobile_api` contract through an explicit path allowlist and loopback-only origin; never proxy `rex.gui_app`, `/api/*`, the computer agent, TTS service, OpenClaw tool server, secrets, or arbitrary localhost services. Current S7 self-signed LAN pinning must not be bypassed for a tunnel: public pairing stays disabled until a versioned `https://askrex.app` WebPKI transport-binding mode, trusted-proxy handling, deployment-appropriate rate limiting, and public-topology tests exist. OpenClaw remains optional and cannot widen mobile authority. See `docs/mobile/MOBILE_API_THREAT_MODEL.md`, `docs/mobile/EXTERNAL_SURFACE_CLASSIFICATION.md`, and `docs/mobile/ASKREX_APP_GATEWAY.md`.
 - See `docs/mobile/DEVICE_PAIRING.md`, `docs/mobile/STRONG_AUTH.md`, `docs/mobile/MOBILE_API_SETUP_WINDOWS.md`, `tests/mobile_api/test_pairing.py`, `tests/mobile_api/test_grant_enforcement.py`, `tests/mobile_api/test_strong_auth.py`, `tests/mobile_api/test_home_strong_auth.py`, `tests/mobile_api/test_tls.py`, and `tests/mobile_api/test_transport_binding.py`.
+
+## Cross-Instance Coordination
+
+AskRex desktop/backend, mobile, and live testing share an external coordination directory at:
+
+`<operator-provided coordination directory>`
+
+Before each work cycle, before starting a cross-repo contract change, and at the end of each task/commit/checkpoint:
+
+1. Read `PROTOCOL.md`.
+2. Run `scripts\check-coordination.ps1 -Role backend`.
+3. Read new files in `mailbox\backend\`.
+4. Review open issues owned by `backend` or `both`.
+5. Send cross-repo API/schema/identity changes to `mailbox\mobile\` before mobile depends on them.
+6. Send live UI/hardware retest requests to `mailbox\testing\`.
+
+Do not edit the mobile repository to resolve a mobile-owned issue unless the owner explicitly reassigns that work. Do not modify the protected live-test worktree.
+
+Development may mark a live-test issue `fixed-needs-retest`, but only the testing role may mark it `verified` after the real UI/device path is retested. Never place credentials, private conversation content, or secrets in coordination files.

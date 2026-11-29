@@ -15,7 +15,10 @@ $localAppData = Join-Path $testRoot 'LocalAppData'
 $appData = Join-Path $testRoot 'AppData'
 $runtimeRoot = Join-Path $appData 'rex-gui'
 $lifecycleRuntimeRoot = Join-Path $testRoot 'Lifecycle Runtime With Spaces'
-$backgroundTaskName = 'AskRex Background Runtime'
+# Resolved from the installed runtime after installation. The smoke only ever
+# queries or removes its own runtime-root scoped task, never the shared legacy
+# name or another installation's task.
+$script:backgroundTaskName = $null
 $smokeOutput = Join-Path $testRoot 'smoke.json'
 $script:smokePhase = 'initializing'
 
@@ -74,12 +77,28 @@ function Stop-InstalledProcesses([string]$RootPath) {
     }
 }
 
+function Resolve-SmokeBackgroundTaskName([string]$RuntimePython, [string]$RuntimeRoot) {
+    $output = & $RuntimePython -I -m rex.background.cli startup-task-name --runtime-root $RuntimeRoot 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $output) {
+        throw 'Could not resolve the scoped AskRex background startup task name.'
+    }
+    $payload = ($output | Select-Object -Last 1) | ConvertFrom-Json
+    $name = [string]$payload.task_name
+    if (-not $payload.ok -or $name -notmatch '^AskRex Background Runtime [0-9a-f]{12}$') {
+        throw 'Installed runtime returned an unexpected startup task name.'
+    }
+    $script:backgroundTaskName = $name
+}
+
 function Get-BackgroundStartupTaskState {
+    if (-not $script:backgroundTaskName) {
+        throw 'Scoped AskRex background startup task name is unresolved.'
+    }
     try {
         $service = New-Object -ComObject 'Schedule.Service'
         $service.Connect()
         $folder = $service.GetFolder('\')
-        $null = $folder.GetTask($backgroundTaskName)
+        $null = $folder.GetTask($script:backgroundTaskName)
         return 'present'
     } catch {
         if (($_.Exception.HResult -band 0xFFFF) -eq 2) {
@@ -102,14 +121,15 @@ function Assert-BackgroundStartupTaskAbsent {
 }
 
 function Remove-SmokeBackgroundStartupTask {
+    if (-not $script:backgroundTaskName) { return }
     $schtasks = Join-Path $env:SystemRoot 'System32\schtasks.exe'
     try {
-        & $schtasks /End /TN $backgroundTaskName *> $null
+        & $schtasks /End /TN $script:backgroundTaskName *> $null
     } catch {
         Write-Verbose "Background task end cleanup skipped: $($_.Exception.Message)"
     }
     try {
-        & $schtasks /Delete /TN $backgroundTaskName /F *> $null
+        & $schtasks /Delete /TN $script:backgroundTaskName /F *> $null
     } catch {
         Write-Verbose "Background task delete cleanup skipped: $($_.Exception.Message)"
     }
@@ -377,8 +397,10 @@ try {
     $env:LOCALAPPDATA = $localAppData
     $env:APPDATA = $appData
     $env:ASKREX_RUNTIME_DIR = $runtimeRoot
-    & $runtimePython -I -c "from rex.auth import create_user; from rex.identity import set_session_user; from rex.permissions import bootstrap_admin_if_first_user; u=create_user('artifact-smoke-user','artifact-smoke-password'); bootstrap_admin_if_first_user(str(u['id'])); set_session_user('artifact-ci-user')"
+    $bootstrapResult = & $runtimePython -I -c "from rex.auth import create_user; from rex.identity import set_session_user; from rex.permissions import bootstrap_admin_if_first_user; u=create_user('artifact-smoke-user','artifact-smoke-password'); bootstrap_admin_if_first_user(str(u['id'])); set_session_user(str(u['id'])); print(u['id'])"
     if ($LASTEXITCODE -ne 0) { throw 'Managed runtime could not bootstrap setup state and establish the smoke identity.' }
+    $expectedUserId = @($bootstrapResult | Select-Object -Last 1)[0].Trim()
+    Resolve-SmokeBackgroundTaskName $runtimePython $runtimeRoot
 
     Set-SmokePhase 'identity-bridge'
     $identityPayload = '{"action":"resolve_electron_session"}'
@@ -407,12 +429,13 @@ try {
         throw "Read-only identity bridge returned no JSON: $($identityResult.Stdout) $($identityResult.Stderr)"
     }
     $identity = $identityJson | ConvertFrom-Json
-    if (-not $identity.ok -or $identity.user_id -ne 'artifact-ci-user') {
-        throw 'Read-only identity bridge returned an unexpected result.'
+    if (-not $identity.ok -or $identity.user_id -ne $expectedUserId) {
+        throw "Read-only identity bridge returned an unexpected result: $identityJson"
     }
 
     Set-SmokePhase 'electron-ipc-smoke'
     $env:ASKREX_ARTIFACT_SMOKE = '1'
+    $env:ASKREX_ARTIFACT_SMOKE_FORCE_BACKGROUND = '1'
     $env:ASKREX_ARTIFACT_SMOKE_RUNTIME_ROOT = $runtimeRoot
     $env:ASKREX_ARTIFACT_SMOKE_OUTPUT = $smokeOutput
     $env:PATH = Join-Path $env:SystemRoot 'System32'
@@ -481,6 +504,7 @@ try {
 } finally {
     Remove-SmokeBackgroundStartupTask
     Remove-Item Env:ASKREX_ARTIFACT_SMOKE -ErrorAction SilentlyContinue
+    Remove-Item Env:ASKREX_ARTIFACT_SMOKE_FORCE_BACKGROUND -ErrorAction SilentlyContinue
     Remove-Item Env:ASKREX_ARTIFACT_SMOKE_OUTPUT -ErrorAction SilentlyContinue
     Remove-Item Env:ASKREX_ARTIFACT_SMOKE_RUNTIME_ROOT -ErrorAction SilentlyContinue
     Remove-Item Env:ASKREX_RUNTIME_DIR -ErrorAction SilentlyContinue

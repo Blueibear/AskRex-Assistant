@@ -65,11 +65,14 @@ def test_web_search_execution_uses_same_runtime_config_as_selection() -> None:
 
     config = SimpleNamespace(search_providers="duckduckgo", tool_timeout_seconds=10)
     dispatcher = ToolDispatcher(get_default_registry(), config=config)
-    with patch("plugins.web_search.search_web", return_value="verified") as search:
+    # FCT-01: providers return structured records, never formatted strings.
+    record = {"url": "https://example.test/news", "title": "News", "snippet": "verified"}
+    with patch("plugins.web_search.search_web", return_value=record) as search:
         result = dispatcher.dispatch("web_search", {"transcript": "latest news"})
 
     assert result.success is True
-    assert result.output == "verified"
+    assert result.output.excerpt == "verified"
+    assert result.output.locator == "https://example.test/news"
     search.assert_called_once_with("latest news", config=config)
 
 

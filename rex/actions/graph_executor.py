@@ -10,6 +10,7 @@ from typing import Any
 
 from rex.actions.graph import ActionGraph, ActionNode
 from rex.actions.lifecycle import (
+    ActionCorrelation,
     ActionLifecycle,
     ActionLifecycleSnapshot,
     ActionState,
@@ -84,9 +85,11 @@ class ActionGraphExecutor:
                 break
 
             self._block_failed_descendants(graph, pending, records)
-            pending = [node for node in pending if node.action_id not in records]
-            if not pending:
-                break
+            remaining = [node for node in pending if node.action_id not in records]
+            if len(remaining) < len(pending):
+                # A descendant can appear before the newly blocked dependency.
+                pending = remaining
+                continue
 
             ready = self._ready_nodes(graph, pending, records)
             if not ready:
@@ -243,11 +246,25 @@ class ActionGraphExecutor:
         except Exception as exc:
             return self._failed_record(graph, node, str(exc))
 
-        lifecycle = result.lifecycle or lifecycle_from_legacy_status(
-            result.status,
-            action_id=node.action_id,
-            plan_id=graph.plan_id,
-        )
+        lifecycle = result.lifecycle
+        if lifecycle is None:
+            evidence_invalid = str(result.status or "").strip().lower() == "verified"
+        else:
+            evidence_invalid = lifecycle.correlation != ActionCorrelation.create(
+                node.action_id, plan_id=graph.plan_id
+            )
+        if evidence_invalid:
+            return ActionExecutionRecord(
+                node=node,
+                lifecycle=lifecycle_from_legacy_status(
+                    "unverified", action_id=node.action_id, plan_id=graph.plan_id
+                ),
+                blocked_reason="Tool result lacks matching action evidence",
+            )
+        if lifecycle is None:
+            lifecycle = lifecycle_from_legacy_status(
+                result.status, action_id=node.action_id, plan_id=graph.plan_id
+            )
         if lifecycle.state is ActionState.COMPLETED and (
             node.operation is ToolOperation.MUTATION or node.verification_required
         ):

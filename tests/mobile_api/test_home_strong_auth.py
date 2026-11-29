@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from rex.mobile_api.device_proof import sign_transcript
 from rex.mobile_api.strong_auth import StrongAuthChallenge, canonical_strong_auth_transcript
-from tests.mobile_api.conftest import auth_header, create_user, paired_login_tokens
+from tests.mobile_api.conftest import auth_header, create_user, paired_presence_tokens
 
 
 def _action(*, domain: str = "light", service: str = "turn_off") -> dict:
@@ -31,6 +31,9 @@ def _challenge(body: dict) -> StrongAuthChallenge:
         grant_id=body["grant_id"],
         grant_version=body["grant_version"],
         expires_at=body["expires_at"],
+        presence_key_id=body.get("presence_key_id"),
+        presence_enrollment_version=body.get("presence_enrollment_version"),
+        presence_policy_version=body.get("presence_policy_version"),
     )
 
 
@@ -48,7 +51,7 @@ def _approval(client, tokens: dict, action: dict) -> tuple[dict[str, str], str]:
         json={
             "challenge_id": challenge.challenge_id,
             "signature": sign_transcript(
-                tokens["_private_key"],
+                tokens["_presence_key"],
                 canonical_strong_auth_transcript(challenge),
             ),
         },
@@ -64,7 +67,7 @@ def _command_payload(action: dict, approval_id: str) -> dict:
 
 def test_home_command_consumes_exact_approval_before_verified_dispatch(client):
     create_user("james", "correct-horse", admin=True)
-    tokens = paired_login_tokens(
+    tokens = paired_presence_tokens(
         client,
         "james",
         "correct-horse",
@@ -103,7 +106,7 @@ def test_home_command_consumes_exact_approval_before_verified_dispatch(client):
 
 def test_changed_home_action_does_not_dispatch_or_consume_exact_approval(client):
     create_user("james", "correct-horse", admin=True)
-    tokens = paired_login_tokens(
+    tokens = paired_presence_tokens(
         client,
         "james",
         "correct-horse",
@@ -139,7 +142,7 @@ def test_changed_home_action_does_not_dispatch_or_consume_exact_approval(client)
 
 def test_sensitive_home_action_uses_internal_confirmation_without_exposing_token(client):
     create_user("james", "correct-horse", admin=True)
-    tokens = paired_login_tokens(
+    tokens = paired_presence_tokens(
         client,
         "james",
         "correct-horse",
@@ -179,11 +182,11 @@ def test_sensitive_home_action_uses_internal_confirmation_without_exposing_token
 
 def test_attempted_but_unverified_home_action_returns_202_truthfully(client):
     create_user("james", "correct-horse", admin=True)
-    tokens = paired_login_tokens(
+    tokens = paired_presence_tokens(
         client,
         "james",
         "correct-horse",
-        scopes=["chat.send", "home.control"],
+        scopes=["chat.send", "home.control", "audit.read"],
     )
     action = _action()
     headers, approval_id = _approval(client, tokens, action)
@@ -203,11 +206,16 @@ def test_attempted_but_unverified_home_action_returns_202_truthfully(client):
     body = response.get_json()
     assert body["result"]["status"] == "attempted_unverified"
     assert body["result"]["success"] is False
+    history = client.get("/mobile/audit-log", headers=headers)
+    assert history.status_code == 200
+    assert [entry["outcome"] for entry in history.get_json()["entries"]] == ["attempted_unverified"]
+    assert action["entity_id"].encode() not in history.data
+    assert result["detail"].encode() not in history.data
 
 
 def test_home_command_requires_live_user_permission_even_with_device_scope(client):
     create_user("james", "correct-horse")
-    tokens = paired_login_tokens(
+    tokens = paired_presence_tokens(
         client,
         "james",
         "correct-horse",

@@ -7,7 +7,7 @@
 #   pip install -r requirements-cpu.txt
 #
 # GPU CUDA 12.4 (RTX 3060 / Windows 11):
-#   pip install -r requirements-gpu-cu124.txt
+#   pip install -r requirements-gpu.txt
 #
 # Dev tooling:
 #   pip install -e ".[dev]"

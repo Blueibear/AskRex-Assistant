@@ -4,22 +4,26 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import tempfile
-import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from rex.file_transactions import (
+    DEFAULT_LOCK_TIMEOUT_SECONDS,
+    atomic_write_text,
+    file_transaction,
+    is_redirected_path,
+    lock_path_for,
+)
 from rex.identity import validate_user_id
 from rex.runtime_paths import household_data_path, user_data_path
 
 _SCHEMA_VERSION = 1
 _SOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,199}$")
-_PARTITION_LOCKS_GUARD = threading.Lock()
-_PARTITION_LOCKS: dict[Path, threading.RLock] = {}
 
 
 class ContextSourceType(StrEnum):
@@ -30,6 +34,12 @@ class ContextSourceType(StrEnum):
     LOCATION = "location"
     MEMORY = "memory"
     CAPABILITY = "capability"
+
+
+STRUCTURED_MEMORY_SOURCE_ID = "memory:long_term_memory"
+PROCEDURAL_MEMORY_SOURCE_ID = "memory:procedural_memory"
+DREAMING_SOURCE_ID = "memory:dreaming"
+COMMUTE_DESTINATION_CONSENT_PREFIX = "location:commute_destination:"
 
 
 class AudienceScope(StrEnum):
@@ -53,14 +63,20 @@ def _validate_source_id(source_id: str) -> str:
     return source_id
 
 
-def _partition_lock(path: Path) -> threading.RLock:
-    resolved = path.resolve(strict=False)
-    with _PARTITION_LOCKS_GUARD:
-        lock = _PARTITION_LOCKS.get(resolved)
-        if lock is None:
-            lock = threading.RLock()
-            _PARTITION_LOCKS[resolved] = lock
-        return lock
+def _check_partition_path(path: Path) -> None:
+    if any(
+        is_redirected_path(item)
+        for item in (path.parent.parent, path.parent, path, lock_path_for(path))
+    ):
+        raise ValueError("Context source policy store uses a redirected path")
+
+
+@contextmanager
+def _partition_lock(path: Path, *, timeout: float = DEFAULT_LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
+    _check_partition_path(path)
+    with file_transaction(path, timeout=timeout):
+        _check_partition_path(path)
+        yield
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,30 +169,6 @@ def _policy_from_dict(payload: object) -> ContextSourcePolicy:
     )
 
 
-def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            temporary = Path(handle.name)
-            json.dump(payload, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        temporary = None
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-
 class ContextSourcePolicyStore:
     """Persist contextual-use policy separately from source contents."""
 
@@ -206,10 +198,12 @@ class ContextSourcePolicyStore:
         self, partition_user_id: str | None
     ) -> tuple[int, tuple[ContextSourcePolicy, ...]]:
         path = self._path(partition_user_id)
+        _check_partition_path(path)
         if not path.exists():
             return 0, ()
         try:
             payload: Any = json.loads(path.read_text(encoding="utf-8"))
+            _check_partition_path(path)
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError("Context source policy store is unreadable") from exc
         if (
@@ -253,7 +247,12 @@ class ContextSourcePolicyStore:
             "revision": revision,
             "policies": [_policy_to_dict(policy) for policy in policies],
         }
-        _atomic_write(self._path(partition_user_id), payload)
+        path = self._path(partition_user_id)
+        atomic_write_text(
+            path,
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            before_replace=lambda: _check_partition_path(path),
+        )
 
     def _remove_stale_copy(
         self,
@@ -319,7 +318,11 @@ class ContextSourcePolicyStore:
         audience, enabled, disclosure = _default_policy_values(
             source_type,
             audience_scope,
-            context_enabled,
+            (
+                False
+                if source_id == DREAMING_SOURCE_ID and context_enabled is None
+                else context_enabled
+            ),
             disclosure_policy,
         )
         return self.put(
@@ -347,6 +350,110 @@ class ContextSourcePolicyStore:
         if policy is not None:
             return policy
         return self._get_from_partition(source_id, None)
+
+    def get_dreaming_consent(self, owner_user_id: str) -> ContextSourcePolicy | None:
+        """Return only the owner's active, private consent for the offline rehearsal."""
+        return self._get_private_consent(
+            owner_user_id, DREAMING_SOURCE_ID, ContextSourceType.MEMORY, DisclosurePolicy.OWNER_ONLY
+        )
+
+    def get_commute_destination_consent(
+        self, owner_user_id: str, source_id: str
+    ) -> ContextSourcePolicy | None:
+        """Read the exact provider configuration grant from the owner's partition."""
+        if not _validate_source_id(source_id).startswith(COMMUTE_DESTINATION_CONSENT_PREFIX):
+            raise ValueError("Invalid commute destination consent ID")
+        return self._get_private_consent(
+            owner_user_id, source_id, ContextSourceType.LOCATION, DisclosurePolicy.EXPLICIT_GRANT
+        )
+
+    def _get_private_consent(
+        self,
+        owner_user_id: str,
+        source_id: str,
+        source_type: ContextSourceType,
+        disclosure: DisclosurePolicy,
+    ) -> ContextSourcePolicy | None:
+        policy = self._get_from_partition(
+            _validate_source_id(source_id), validate_user_id(owner_user_id)
+        )
+        if (
+            policy is not None
+            and policy.source_type is source_type
+            and policy.disclosure_policy is disclosure
+            and policy.context_enabled
+        ):
+            return policy
+        return None
+
+    def set_dreaming_consent(self, owner_user_id: str, enabled: bool) -> bool:
+        """Update the private partition without consulting or modifying shared policy."""
+        return self._set_private_consent(
+            owner_user_id,
+            DREAMING_SOURCE_ID,
+            ContextSourceType.MEMORY,
+            DisclosurePolicy.OWNER_ONLY,
+            enabled,
+        )
+
+    def set_commute_destination_consent(
+        self, owner_user_id: str, source_id: str, enabled: bool
+    ) -> bool:
+        """Save and read back an exact commute consent in the private partition."""
+        if not _validate_source_id(source_id).startswith(COMMUTE_DESTINATION_CONSENT_PREFIX):
+            raise ValueError("Invalid commute destination consent ID")
+        return self._set_private_consent(
+            owner_user_id,
+            source_id,
+            ContextSourceType.LOCATION,
+            DisclosurePolicy.EXPLICIT_GRANT,
+            enabled,
+        )
+
+    def _set_private_consent(
+        self,
+        owner_user_id: str,
+        source_id: str,
+        source_type: ContextSourceType,
+        disclosure: DisclosurePolicy,
+        enabled: bool,
+    ) -> bool:
+        owner = validate_user_id(owner_user_id)
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be boolean")
+        with _partition_lock(self._path(owner)):
+            revision, policies = self._read_partition(owner)
+            current = next((item for item in policies if item.source_id == source_id), None)
+            if current is not None and (
+                current.source_type is not source_type
+                or current.disclosure_policy is not disclosure
+            ):
+                raise ValueError("Private consent is unavailable")
+            if enabled == (current is not None and current.context_enabled):
+                return enabled
+            policy = ContextSourcePolicy(
+                source_id=source_id,
+                source_type=source_type,
+                owner_user_id=owner,
+                audience_scope=AudienceScope.PRIVATE,
+                context_enabled=enabled,
+                disclosure_policy=disclosure,
+                policy_revision=revision + 1,
+            )
+            updated = tuple(item for item in policies if item.source_id != source_id) + (policy,)
+            self._write_partition(
+                owner, revision + 1, tuple(sorted(updated, key=lambda item: item.source_id))
+            )
+            if self._get_from_partition(source_id, owner) != policy:
+                raise ValueError("Could not verify private consent")
+            return enabled
+
+    @contextmanager
+    def hold_dreaming_consent(self, owner_user_id: str) -> Iterator[ContextSourcePolicy | None]:
+        """Order publication against a concurrent consent change without waiting."""
+        owner = validate_user_id(owner_user_id)
+        with _partition_lock(self._path(owner), timeout=0):
+            yield self.get_dreaming_consent(owner)
 
     def list_for_user(self, user_id: str) -> tuple[ContextSourcePolicy, ...]:
         """Return content-free private and household policy metadata visible to one user."""

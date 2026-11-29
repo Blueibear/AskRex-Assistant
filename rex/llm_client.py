@@ -8,11 +8,12 @@ import sys
 import threading
 import types as _types
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 from importlib.util import find_spec
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
+from rex.agents.invocation import current_agent_invocation
 from rex.assistant_errors import ConfigurationError
 from rex.config import OPENROUTER_DEFAULT_BASE_URL, AppConfig, load_config
 from rex.logging_utils import get_logger
@@ -189,6 +190,7 @@ class TransformersStrategy:
         manager.warm(component_name)
         self._warm_manager = manager
         self._warm_component_name = component_name
+        self._model_name = model_name
 
     def _runtime(self) -> _TransformersRuntime:
         return cast(_TransformersRuntime, self._warm_manager.get(self._warm_component_name))
@@ -205,6 +207,14 @@ class TransformersStrategy:
     def tokenizer(self) -> Any:
         return self._runtime().tokenizer
 
+    def loaded_tokenizer(self) -> Any | None:
+        """The tokenizer if the model is already resident; never loads it (IR-04)."""
+        runtime = self._warm_manager.peek(self._warm_component_name)
+        return getattr(runtime, "tokenizer", None) if runtime is not None else None
+
+    def resident_state(self) -> Literal["cold", "busy", "ready"]:
+        return self._warm_manager.resident_state(self._warm_component_name)
+
     def generate(
         self,
         prompt: str,
@@ -213,8 +223,33 @@ class TransformersStrategy:
         messages: list[dict[str, Any]] | None = None,
         **kwargs: Any,
     ) -> str:
-        with self._warm_manager.acquire(self._warm_component_name) as value:
+        agent = current_agent_invocation()
+        if agent is None:
+            lease = self._warm_manager.acquire(self._warm_component_name)
+        else:
+            agent.require_model(self.name, self._model_name)
+            resident = self._warm_manager.try_acquire_resident(self._warm_component_name)
+            if resident is None:
+                raise PermissionError("the agent's local model is cold or busy")
+            lease = resident
+        with lease as value:
             runtime = cast(_TransformersRuntime, value)
+            if agent is not None:
+                agent.check_model_input(prompt)
+                window = getattr(runtime.tokenizer, "model_max_length", None)
+                model_config = getattr(getattr(runtime.pipeline, "model", None), "config", None)
+                positions = getattr(model_config, "max_position_embeddings", None)
+                limits = [
+                    value
+                    for value in (window, positions)
+                    if type(value) is int and 0 < value < 10**9
+                ]
+                if not limits:
+                    raise PermissionError("agent model context window is unavailable")
+                input_tokens = len(runtime.tokenizer.encode(prompt, add_special_tokens=True))
+                requested = min(config.max_new_tokens, min(limits) - input_tokens)
+                max_new_tokens = agent.reserve_model_tokens(input_tokens, requested)
+                config = replace(config, max_new_tokens=max_new_tokens)
             torch = runtime.torch
             torch.manual_seed(config.seed)
             if torch.cuda.is_available():
@@ -237,6 +272,8 @@ class TransformersStrategy:
 
             outputs = runtime.pipeline(prompt, **generate_kwargs)
             text = outputs[0]["generated_text"]
+            if agent is not None:
+                agent.check_current()
             return text[len(prompt) :].strip() or "(silence)"
 
 
@@ -705,8 +742,12 @@ class LanguageModel:
 
         strategy_cls = _STRATEGIES.get(self.provider)
         if strategy_cls is None:
-            logger.warning("Unknown LLM provider '%s'. Falling back to echo mode.", self.provider)
-            return cast(LLMStrategy, EchoStrategy(model_name))
+            supported = ", ".join(
+                sorted({*list(_STRATEGIES), "anthropic", "ollama", "openai", "openrouter"})
+            )
+            raise ConfigurationError(
+                f"Unknown LLM provider '{self.provider}'. Supported providers: {supported}."
+            )
 
         if strategy_cls is TransformersStrategy and not (
             TORCH_AVAILABLE and TRANSFORMERS_AVAILABLE
@@ -719,10 +760,9 @@ class LanguageModel:
         try:
             return cast(LLMStrategy, strategy_cls(model_name))
         except Exception as exc:
-            logger.warning(
-                "LLM backend init failed (%s). Falling back to echo. (%s)", self.provider, exc
-            )
-            return cast(LLMStrategy, EchoStrategy(model_name))
+            raise ConfigurationError(
+                f"Failed to initialize LLM provider '{self.provider}'."
+            ) from exc
 
     def set_request_model(self, model_name: str) -> contextvars.Token[str | None]:
         """Set a model override for the current request context only."""
@@ -738,6 +778,55 @@ class LanguageModel:
         if request_model is None:
             return self.model_name
         return request_model.get() or self.model_name
+
+    def _cached_strategy_for_request(self) -> Any | None:
+        """The request's strategy only if it already exists; never initializes one."""
+        model_name = self.active_model_name()
+        strategy_cache = getattr(self, "_strategy_cache", None)
+        if strategy_cache is not None and model_name in strategy_cache:
+            return strategy_cache[model_name]
+        if model_name == getattr(self, "model_name", None):
+            return getattr(self, "strategy", None)
+        return None
+
+    def loaded_tokenizer_for_request(self) -> Any | None:
+        """The selected model's real tokenizer when it is already loaded (IR-04).
+
+        Budgeting must never trigger a model load, so an unloaded or remote
+        model returns None and the conservative estimate is used.
+        """
+        strategy = self._cached_strategy_for_request()
+        loaded = getattr(strategy, "loaded_tokenizer", None)
+        if not callable(loaded):
+            return None
+        try:
+            return loaded()
+        except Exception:  # noqa: BLE001 - budgeting falls back to the estimate
+            return None
+
+    def agent_model_resident_state(self) -> Literal["cold", "busy", "ready"]:
+        """Inspect the same cached Transformers strategy used by agent generation."""
+        strategy = self._cached_strategy_for_request()
+        if type(strategy) is not TransformersStrategy:
+            return "cold"
+        return strategy.resident_state()
+
+    def request_tool_schemas(self) -> list[Any]:
+        """Native tool definitions that accompany this request's provider call.
+
+        OpenAI-compatible strategies attach ``self._tools`` to every call. When
+        the request's strategy is not created yet, the schemas are counted
+        anyway (a conservative overcount rather than a blind spot).
+        """
+        if current_agent_invocation() is not None:
+            return []
+        tools = list(getattr(self, "_tools", None) or [])
+        if not tools:
+            return []
+        strategy = self._cached_strategy_for_request()
+        if strategy is not None and not hasattr(strategy, "tools"):
+            return []
+        return tools
 
     def _strategy_for_request(self) -> LLMStrategy:
         model_name = self.active_model_name()
@@ -766,7 +855,7 @@ class LanguageModel:
             if not api_key:
                 raise ConfigurationError("Missing OpenRouter API key.")
         elif not api_key and base_url:
-            api_key = "local"
+            api_key = "local"  # pragma: allowlist secret
         if not api_key:
             raise ConfigurationError("Missing OpenAI API key.")
         if not OPENAI_AVAILABLE:
@@ -868,6 +957,14 @@ class LanguageModel:
 
         if not prompt_text.strip():
             raise ValueError("Prompt must not be empty.")
+
+        agent = current_agent_invocation()
+        if agent is not None:
+            agent.require_model(self.provider, self.active_model_name())
+            local = self._cached_strategy_for_request()
+            if type(local) is not TransformersStrategy:
+                raise PermissionError("the agent's local model is unavailable")
+            return local.generate(prompt_text, config or self.generation)
 
         strategy = self._strategy_for_request()
 
@@ -990,6 +1087,14 @@ class LanguageModel:
         messages: Sequence[dict[str, Any]] | None = None,
         config: GenerationConfig | None = None,
     ) -> Iterator[str]:
+        agent = current_agent_invocation()
+        if agent is not None:
+
+            def agent_reply() -> Iterator[str]:
+                agent.check_current()
+                yield self.generate(prompt, messages=messages, config=config)
+
+            return agent_reply()
         generation_config = config or self.generation
         if messages is not None:
             prompt_text = self._format_messages(messages)

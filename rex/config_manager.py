@@ -12,11 +12,11 @@ import copy
 import json
 import os
 import shutil
-import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from rex.file_transactions import atomic_write_text, file_transaction
 from rex.logging_utils import get_logger
 from rex.runtime_paths import config_path as resolve_config_path
 from rex.runtime_paths import env_path as resolve_env_path
@@ -273,14 +273,16 @@ def load_config(path: str | Path | None = None) -> Dict[str, Any]:
         - If invalid JSON, renames to .invalid.<timestamp>.json and recreates defaults
     """
     config_path = resolve_config_path(path)
+    with file_transaction(config_path):
+        return _load_config_locked(config_path)
 
-    # Ensure config directory exists
-    config_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # If file doesn't exist, create it with defaults
+def _load_config_locked(config_path: Path) -> Dict[str, Any]:
+    # Keep existence checks, reads and repair under the same cross-process
+    # lock as saves. Windows readers can otherwise block file replacement.
     if not config_path.exists():
         logger.info(f"Config file not found, creating default: {config_path}")
-        save_config(copy.deepcopy(DEFAULT_CONFIG), path)
+        _save_config_locked(copy.deepcopy(DEFAULT_CONFIG), config_path)
         return copy.deepcopy(DEFAULT_CONFIG)
 
     # Try to load existing config
@@ -305,7 +307,7 @@ def load_config(path: str | Path | None = None) -> Dict[str, Any]:
             f"Backed up to {backup_path} and recreating with defaults."
         )
 
-        save_config(copy.deepcopy(DEFAULT_CONFIG), path)
+        _save_config_locked(copy.deepcopy(DEFAULT_CONFIG), config_path)
         return copy.deepcopy(DEFAULT_CONFIG)
 
     except Exception as exc:
@@ -327,37 +329,19 @@ def save_config(config: Dict[str, Any], path: str | Path | None = None) -> None:
         - Newline at end of file
     """
     config_path = resolve_config_path(path)
+    with file_transaction(config_path):
+        _save_config_locked(config, config_path)
 
-    # Ensure config directory exists
-    config_path.parent.mkdir(parents=True, exist_ok=True)
 
+def _save_config_locked(config: Dict[str, Any], config_path: Path) -> None:
     _normalize_wake_word_config(config)
-
-    temp_path: Optional[Path] = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(config_path.parent),
-            delete=False,
-        ) as f:
-            temp_path = Path(f.name)
-            json.dump(config, f, indent=2, sort_keys=True, ensure_ascii=False)
-            f.write("\n")  # Newline at EOF
-            f.flush()
-            os.fsync(f.fileno())
-
-        os.replace(temp_path, config_path)
+        document = json.dumps(config, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        atomic_write_text(config_path, document)
         logger.info(f"Saved config to {config_path}")
     except Exception as exc:
         logger.error(f"Failed to save config to {config_path}: {exc}")
         raise
-    finally:
-        if temp_path and temp_path.exists():
-            try:
-                temp_path.unlink()
-            except OSError:
-                pass
 
 
 def _deep_merge(base: Dict[str, Any], overlay: Dict[str, Any]) -> Dict[str, Any]:

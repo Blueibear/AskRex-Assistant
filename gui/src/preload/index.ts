@@ -10,6 +10,11 @@ import type {
   Task,
   TaskInput,
   TaskRun,
+  WorkflowStepPreview,
+  WorkflowReviewDecision,
+  WorkflowReviewPage,
+  WorkflowLightRun,
+  WorkflowLightSchedule,
   CalendarEvent,
   CalendarEventInput,
   Reminder,
@@ -66,7 +71,8 @@ function makeSendChatStream(
   onToken: (token: string) => void,
   cancel?: ChatStreamCancelHandle,
   onStatus?: (status: ChatStreamStatus) => void,
-  onRecovery?: (recovery: ChatRecoveryPlan) => void
+  onRecovery?: (recovery: ChatRecoveryPlan) => void,
+  conversationId?: string
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const streamId = `${Date.now()}-${Math.random()}`
@@ -128,7 +134,7 @@ function makeSendChatStream(
     }
     if (typeof cancel?.onAbort === 'function') cancel.onAbort(abortHandler)
 
-    ipcRenderer.invoke('rex:startChatStream', { message, streamId }).catch((err: unknown) => {
+    ipcRenderer.invoke('rex:startChatStream', { message, streamId, conversationId }).catch((err: unknown) => {
       cleanup()
       reject(err)
     })
@@ -222,6 +228,7 @@ function stopVoice(): Promise<void> {
 
 const rexAPI = {
   sendChat: (message: string) => ipcRenderer.invoke('rex:sendChat', message),
+  conversation: (action: string, payload?: Record<string, unknown>) => ipcRenderer.invoke('rex:conversation', action, payload),
   sendChatStream: makeSendChatStream,
   getStatus: () => ipcRenderer.invoke('rex:getStatus'),
   onStatusChange: (cb: (status: string) => void): (() => void) => {
@@ -253,6 +260,76 @@ const rexAPI = {
   },
   getSettings: (section: string): Promise<Settings> =>
     ipcRenderer.invoke('rex:getSettings', section),
+  listAgentWorkspaces: () => ipcRenderer.invoke('rex:listAgentWorkspaces'),
+  listAgentRuns: (id, agent, scope) => ipcRenderer.invoke('rex:listAgentRuns', id, agent, scope),
+  cancelAgentRunHistory: (id) => ipcRenderer.invoke('rex:cancelAgentRunHistory', id),
+  createFirstAgentWorkspace: (requestId) => ipcRenderer.invoke('rex:createFirstAgentWorkspace', requestId),
+  createAgentDraft: (scope, requestId, name, purpose, instructions) =>
+    ipcRenderer.invoke('rex:createAgentDraft', scope, requestId, name, purpose, instructions),
+  setAgentDraftModel: (agentId, scope, revision, requestId) =>
+    ipcRenderer.invoke('rex:setAgentDraftModel', agentId, scope, revision, requestId),
+  renameAgentDraft: (agentId, scope, revision, requestId, name) =>
+    ipcRenderer.invoke('rex:renameAgentDraft', agentId, scope, revision, requestId, name),
+  getAgentDraftText: (agentId, scope, revision, requestId) =>
+    ipcRenderer.invoke('rex:getAgentDraftText', agentId, scope, revision, requestId),
+  setAgentDraftText: (agentId, scope, revision, requestId, field, text) =>
+    ipcRenderer.invoke('rex:setAgentDraftText', agentId, scope, revision, requestId, field, text),
+  setAgentDraftWallLimit: (agentId, scope, revision, requestId, seconds) =>
+    ipcRenderer.invoke('rex:setAgentDraftWallLimit', agentId, scope, revision, requestId, seconds),
+  setAgentDraftToolLimit: (agentId, scope, revision, requestId, toolCalls) =>
+    ipcRenderer.invoke('rex:setAgentDraftToolLimit', agentId, scope, revision, requestId, toolCalls),
+  setAgentDraftInputTokenLimit: (agentId, scope, revision, requestId, tokens) =>
+    ipcRenderer.invoke('rex:setAgentDraftInputTokenLimit', agentId, scope, revision, requestId, tokens),
+  setAgentDraftOutputTokenLimit: (agentId, scope, revision, requestId, tokens) =>
+    ipcRenderer.invoke('rex:setAgentDraftOutputTokenLimit', agentId, scope, revision, requestId, tokens),
+  setAgentDraftReadRetryLimit: (agentId, scope, revision, requestId, retries) =>
+    ipcRenderer.invoke('rex:setAgentDraftReadRetryLimit', agentId, scope, revision, requestId, retries),
+  setAgentDraftPrivateMemory: (agentId, scope, revision, requestId, allowed) =>
+    ipcRenderer.invoke('rex:setAgentDraftPrivateMemory', agentId, scope, revision, requestId, allowed),
+  setAgentDraftClock: (agentId, scope, revision, requestId, allowed) =>
+    ipcRenderer.invoke('rex:setAgentDraftClock', agentId, scope, revision, requestId, allowed),
+  archiveAgentDraft: (agentId, scope, revision, requestId) =>
+    ipcRenderer.invoke('rex:archiveAgentDraft', agentId, scope, revision, requestId),
+  inspectAgentDraftReferences: (agentId, scope, revision, requestId) =>
+    ipcRenderer.invoke('rex:inspectAgentDraftReferences', agentId, scope, revision, requestId),
+  removeAgentDraftCapability: (agentId, scope, revision, requestId, capabilityId) =>
+    ipcRenderer.invoke('rex:removeAgentDraftCapability', agentId, scope, revision, requestId, capabilityId),
+  validateAgentDraft: (agentId, scope, revision, requestId) =>
+    ipcRenderer.invoke('rex:validateAgentDraft', agentId, scope, revision, requestId),
+  approveAgentDraft: (agentId, scope, revision, requestId) =>
+    ipcRenderer.invoke('rex:approveAgentDraft', agentId, scope, revision, requestId),
+  activateAgentDraft: (agentId, scope, revision, requestId) =>
+    ipcRenderer.invoke('rex:activateAgentDraft', agentId, scope, revision, requestId),
+  resumeAgent: (agentId, scope, revision, requestId) =>
+    ipcRenderer.invoke('rex:resumeAgent', agentId, scope, revision, requestId),
+  reapproveAgent: (agentId, scope, revision, requestId) =>
+    ipcRenderer.invoke('rex:reapproveAgent', agentId, scope, revision, requestId),
+  restrictAgent: (agentId, scope, revision, requestId, restriction) =>
+    ipcRenderer.invoke('rex:restrictAgent', agentId, scope, revision, requestId, restriction),
+  cancelAgentDraftConfirmation: (requestId) => ipcRenderer.invoke('rex:cancelAgentDraftConfirmation', requestId),
+  runDesktopAgent: (id, agent, workspace, text) => ipcRenderer.invoke('rex:runDesktopAgent', id, agent, workspace, text),
+  reviewDesktopSuggestions: (id) => ipcRenderer.invoke('rex:reviewDesktopSuggestions', id),
+  cancelDesktopSuggestionReview: (id) => ipcRenderer.invoke('rex:cancelDesktopSuggestionReview', id),
+  cancelDesktopAgent: (id) => ipcRenderer.invoke('rex:cancelDesktopAgent', id),
+  listMcpDrafts: (scope: string) => ipcRenderer.invoke('rex:listMcpDrafts', scope),
+  reviewMcpCatalog: (scope: string, serverId: string, visit: number, requestId: number) =>
+    ipcRenderer.invoke('rex:reviewMcpCatalog', scope, serverId, visit, requestId),
+  replaceMcpEndpoint: (scope: string, serverId: string, visit: number, requestId: number, endpoint: string) =>
+    ipcRenderer.invoke('rex:replaceMcpEndpoint', scope, serverId, visit, requestId, endpoint),
+  createMcpDraft: (scope: string, serverId: string, visit: number, requestId: number, endpoint: string) =>
+    ipcRenderer.invoke('rex:createMcpDraft', scope, serverId, visit, requestId, endpoint),
+  cancelMcpDraftOperation: (requestId: number) => ipcRenderer.invoke('rex:cancelMcpDraftOperation', requestId),
+  setAgentWorkspaceAccess: (scope, allowed) => ipcRenderer.invoke('rex:setAgentWorkspaceAccess', scope, allowed),
+  registerAgentMonitor: (agentId, resume) => ipcRenderer.invoke('rex:registerAgentMonitor', agentId, resume),
+  getAgentNote: (agentId, scope, requestId) => ipcRenderer.invoke('rex:getAgentNote', agentId, scope, requestId),
+  setAgentNote: (agentId, scope, note, revision, requestId) =>
+    ipcRenderer.invoke('rex:setAgentNote', agentId, scope, note, revision, requestId),
+  getScheduledMonitoring: () => ipcRenderer.invoke('rex:getScheduledMonitoring'),
+  setScheduledMonitoring: (allowed) => ipcRenderer.invoke('rex:setScheduledMonitoring', allowed),
+  getCalendarConsent: () => ipcRenderer.invoke('rex:getCalendarConsent'),
+  setCalendarConsent: (kind, allowed, requestId) => ipcRenderer.invoke('rex:setCalendarConsent', kind, allowed, requestId),
+  chatGptPlan: (action, requestId, accountId, modelSlug, text) => ipcRenderer.invoke('rex:chatGptPlan', action, requestId, accountId, modelSlug, text),
+  cancelChatGptPlan: (requestId) => ipcRenderer.invoke('rex:cancelChatGptPlan', requestId),
   getContextPrivacy: (): Promise<ContextPrivacyResponse> =>
     ipcRenderer.invoke('rex:getContextPrivacy'),
   updateContextPrivacy: (
@@ -270,6 +347,20 @@ const rexAPI = {
   stopVoice,
   getTasks: (): Promise<Task[]> => ipcRenderer.invoke('rex:getTasks'),
   saveTask: (task: TaskInput): Promise<Task> => ipcRenderer.invoke('rex:saveTask', task),
+  saveWorkflowDraft: (title: string, plannedStep: string): Promise<void> =>
+    ipcRenderer.invoke('rex:saveWorkflowDraft', title, plannedStep),
+  saveLightPowerDraft: (title: string, entityId: string, power: 'on' | 'off'): Promise<WorkflowStepPreview> =>
+    ipcRenderer.invoke('rex:saveLightPowerDraft', title, entityId, power),
+  requestWorkflowReview: (workflowId: string, stepId: string, digest: string): Promise<void> =>
+    ipcRenderer.invoke('rex:requestWorkflowReview', workflowId, stepId, digest),
+  listWorkflowReviews: (after: string, approved?: boolean): Promise<WorkflowReviewPage> =>
+    ipcRenderer.invoke('rex:listWorkflowReviews', after, approved),
+  confirmWorkflowReview: (approvalId: string, digest: string): Promise<WorkflowReviewDecision> =>
+    ipcRenderer.invoke('rex:confirmWorkflowReview', approvalId, digest),
+  runApprovedWorkflow: (approvalId: string, digest: string): Promise<WorkflowLightRun> =>
+    ipcRenderer.invoke('rex:runApprovedWorkflow', approvalId, digest),
+  scheduleApprovedWorkflow: (approvalId: string, digest: string): Promise<WorkflowLightSchedule> =>
+    ipcRenderer.invoke('rex:scheduleApprovedWorkflow', approvalId, digest),
   deleteTask: (taskId: string): Promise<void> => ipcRenderer.invoke('rex:deleteTask', taskId),
   setTaskEnabled: (taskId: string, enabled: boolean): Promise<Task> =>
     ipcRenderer.invoke('rex:setTaskEnabled', taskId, enabled),
@@ -391,6 +482,8 @@ const rexAPI = {
     userId: string
   ): Promise<{ ok: boolean; deleted?: boolean; error?: string }> =>
     ipcRenderer.invoke('rex:deleteVoiceEnrollment', userId),
+  beginMicrophoneCapture: () => ipcRenderer.invoke('rex:beginMicrophoneCapture'),
+  endMicrophoneCapture: (id: string) => ipcRenderer.invoke('rex:endMicrophoneCapture', id),
   sendChatAudio: (
     audioBase64: string
   ): Promise<{ ok: boolean; transcript?: string; error?: string }> =>
@@ -491,6 +584,11 @@ const rexAPI = {
     deviceIndex: number
   ): Promise<SetupAudioTestResponse> =>
     ipcRenderer.invoke('rex:testSetupAudioDevice', kind, deviceIndex),
+  discoverSetupAiModels: (
+    provider: ModelDiscoveryProvider,
+    endpoint: string
+  ): Promise<ModelDiscoveryResponse> =>
+    ipcRenderer.invoke('rex:discoverSetupAiModels', provider, endpoint),
   completeSetup: (payload: SetupCompletePayload): Promise<SetupCompleteResponse> =>
     ipcRenderer.invoke('rex:completeSetup', payload),
   createPairingChallenge: (scopes: string[]): Promise<PairingResponse> =>
@@ -505,6 +603,10 @@ const rexAPI = {
     ipcRenderer.invoke('rex:listPairedDevices'),
   revokePairedDevice: (deviceId: string): Promise<PairingResponse> =>
     ipcRenderer.invoke('rex:revokePairedDevice', deviceId),
+  approvePresenceEnrollment: (enrollmentId: string): Promise<PairingResponse> =>
+    ipcRenderer.invoke('rex:approvePresenceEnrollment', enrollmentId),
+  denyPresenceEnrollment: (enrollmentId: string): Promise<PairingResponse> =>
+    ipcRenderer.invoke('rex:denyPresenceEnrollment', enrollmentId),
   getProfile: (): Promise<ProfileOperationResponse> =>
     ipcRenderer.invoke('rex:getProfile'),
   updateProfilePreferences: (preferences: Record<string, unknown>): Promise<ProfileOperationResponse> =>

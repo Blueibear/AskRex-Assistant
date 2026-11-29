@@ -249,6 +249,11 @@ def build_auth_blueprint(services: MobileApiServices, limiter: Any) -> Blueprint
                 "desktop_id": principal.desktop_id,
                 "scopes": sorted(principal.scopes),
                 "strong_auth_at": principal.strong_auth_at,
+                # Key-bound presence enrollment state for this device: status,
+                # key thumbprint and versions only, never key material.
+                "presence": services.presence_authority.status_for_device(
+                    principal.paired_device_id if principal.paired else None
+                ),
                 "user": musers.build_user_projection(
                     services.db_path, principal.user_id, principal.username
                 ),

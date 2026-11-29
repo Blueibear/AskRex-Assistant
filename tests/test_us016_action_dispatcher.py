@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 from rex.actions.dispatcher import ActionDispatcher, ActionResult
 from rex.context.builder import ContextPackage
 from rex.intent.router import IntentResult
+from rex.response.builder import ResponseBuilder
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -108,6 +109,8 @@ def test_skill_training_returns_early():
     assert result.success is True
     assert result.response == "Skill created."
     assert "skill_training" in result.actions_taken
+    assert result.requires_evidence is False
+    assert ResponseBuilder().build(result, _make_context()).text == "Skill created."
     trainer.handle_if_training_request.assert_called_once()
 
 
@@ -142,6 +145,8 @@ def test_skill_invocation_returns_early():
 
     assert result.response == "Skill executed."
     assert "skill_invocation" in result.actions_taken
+    assert result.requires_evidence is False
+    assert ResponseBuilder().build(result, _make_context()).text == "Skill executed."
 
 
 def test_skill_invocation_no_match_proceeds():
@@ -170,6 +175,8 @@ def test_shopping_list_returns_early():
 
     assert result.response == "Added milk to your list."
     assert "shopping_list" in result.actions_taken
+    assert result.requires_evidence is False
+    assert ResponseBuilder().build(result, _make_context()).text == "Added milk to your list."
 
 
 def test_shopping_list_no_match_proceeds():
@@ -214,6 +221,8 @@ def test_device_state_returns_early():
 
     assert result.response == "The lights are on."
     assert "device_state" in result.actions_taken
+    assert result.requires_evidence is False
+    assert ResponseBuilder().build(result, _make_context()).text == "The lights are on."
 
 
 # ---------------------------------------------------------------------------
@@ -274,8 +283,9 @@ def test_llm_called_when_no_handler_matches():
         ad.dispatch(_unhandled_intent(), _make_context(), "what is the weather", user_id="default")
     )
 
-    assert result.response == "The weather is sunny."
-    llm.generate.assert_called_once()
+    assert "couldn't verify current weather" in result.response.lower()
+    assert "won't guess" in result.response.lower()
+    llm.generate.assert_not_called()
 
 
 def test_llm_uses_context_messages():

@@ -335,6 +335,13 @@ python rex_loop.py
 
 Wake word → STT → LLM → TTS. Wake-word reliability still requires tuning.
 
+On Windows, run `rex doctor --diagnose-voice` to check microphone and speaker
+availability and the local speech-to-text package. It reports observations,
+possible causes and one follow-up test without recording or playing audio.
+Add `--voice-follow-up` to report the outcome of the suggested test and see
+the next step for that diagnosis.
+An end-to-end voice check requires a separate voice turn.
+
 ### Common Commands
 
 After activating the virtual environment:

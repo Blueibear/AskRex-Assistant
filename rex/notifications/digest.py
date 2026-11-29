@@ -50,7 +50,7 @@ def _send_desktop(title: str, body: str) -> None:  # pragma: no cover
 
         notification.notify(title=title, message=body, app_name="Rex")
     except Exception as exc:  # noqa: BLE001
-        logger.info("Desktop notification (plyer unavailable): %s — %s | %s", title, body, exc)
+        logger.info("Desktop digest notification unavailable (%s)", type(exc).__name__)
 
 
 # ---------------------------------------------------------------------------

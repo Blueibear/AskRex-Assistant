@@ -152,7 +152,7 @@ class TestImapSmtpBackend:
             smtp_host="smtp.example.com",
             smtp_port=587,
             username="user@example.com",
-            password="secret",
+            password="secret",  # pragma: allowlist secret -- fake credential fixture
             use_starttls=True,
             imap_client_factory=imap_mock,
             smtp_client_factory=smtp_mock,
@@ -214,6 +214,40 @@ class TestImapSmtpBackend:
         assert env.from_addr == "sender@example.com"
         assert env.subject == "Test Subject"
         assert "unread" in env.labels
+
+    @pytest.mark.parametrize(
+        ("parts", "expected"),
+        [
+            ([(rb"1 (FLAGS (\Flagged) BODY[HEADER] {200}", DEFAULT_RAW_HEADERS), b")"], 0.8),
+            ([(b"1 (BODY[HEADER] {200}", DEFAULT_RAW_HEADERS), rb" FLAGS (\fLaGgEd))"], 0.8),
+            ([(rb"1 (FLAGS (\Flagged \Seen) BODY[HEADER] {200}", DEFAULT_RAW_HEADERS)], None),
+            ([(rb"1 (FLAGS (\Flagged \Deleted) BODY[HEADER] {200}", DEFAULT_RAW_HEADERS)], None),
+            (
+                [(b"1 (BODY[HEADER] {200}", DEFAULT_RAW_HEADERS), rb"2 (FLAGS (\Flagged))"],
+                0.5,
+            ),
+            (
+                [
+                    (
+                        rb"1 (FLAGS (custom-flagged) BODY[HEADER] {200}",
+                        b"X-Priority: 1\r\nImportance: high\r\n" + DEFAULT_RAW_HEADERS,
+                    )
+                ],
+                0.5,
+            ),
+        ],
+    )
+    def test_unread_importance_comes_from_the_mailbox_flag(self, parts, expected):
+        from rex.email_service import EmailService
+
+        mock_imap = FakeIMAP4SSL(fetch_result=("OK", parts))
+        backend = self._make_backend(imap_mock=lambda: mock_imap)
+        assert backend.connect()
+
+        envelopes = backend.fetch_unread()
+        scores = [EmailService._envelope_to_summary(env).importance_score for env in envelopes]
+        assert scores == ([] if expected is None else [expected])
+        assert mock_imap.fetch_calls == [(b"1", "(UID FLAGS BODY.PEEK[HEADER])")]
 
     def test_send_success(self):
         mock_smtp = FakeSMTP()
@@ -285,6 +319,26 @@ class TestImapSmtpBackend:
         assert backend.is_connected is True
         backend.disconnect()
         assert backend.is_connected is False
+        assert mock_imap.close_calls == 0
+        assert mock_imap.logout_calls == 1
+
+    @pytest.mark.parametrize(
+        ("metadata", "expected"),
+        [
+            (rb"1 (UID 20 FLAGS (\Flagged) BODY[HEADER] {200}", True),
+            (rb"1 (FLAGS (\Flagged UID 20) BODY[HEADER] {200}", False),
+            (rb"1 (UID 20 UID 4294967296 FLAGS (\Flagged) BODY[HEADER] {200}", False),
+        ],
+    )
+    def test_notice_key_requires_exact_server_uid_attributes(self, metadata, expected):
+        mock_imap = FakeIMAP4SSL(
+            fetch_result=("OK", [(metadata, DEFAULT_RAW_HEADERS)]),
+            uid_validity=b"12",
+        )
+        backend = self._make_backend(imap_mock=lambda: mock_imap)
+        assert backend.connect()
+        [message] = backend.fetch_unread()
+        assert bool(message.notice_key) is expected
 
 
 # ---------------------------------------------------------------------------
@@ -351,7 +405,7 @@ def _make_imap_backend(fake_conn):
         host="imap.example.com",
         port=993,
         username="user@example.com",
-        password="secret",
+        password="secret",  # pragma: allowlist secret -- fake credential fixture
         imap_factory=lambda: fake_conn,
     )
 
@@ -477,7 +531,7 @@ def _make_smtp_backend(smtp_fake, timeout_on_connect=False):
         host="imap.example.com",
         port=993,
         username="user@example.com",
-        password="secret",
+        password="secret",  # pragma: allowlist secret -- fake credential fixture
         smtp_host="smtp.example.com",
         smtp_port=587,
         use_starttls=True,
@@ -563,7 +617,7 @@ class TestIMAPSMTPBackend:
             host="imap.example.com",
             port=993,
             username="user@example.com",
-            password="secret",
+            password="secret",  # pragma: allowlist secret -- fake credential fixture
             smtp_host="smtp.example.com",
             smtp_port=587,
             use_starttls=True,

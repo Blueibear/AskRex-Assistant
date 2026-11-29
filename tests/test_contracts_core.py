@@ -243,21 +243,30 @@ class TestRedactSensitiveKeys:
 
     def test_redacts_password(self):
         """Should redact 'password' key."""
-        data = {"password": "hunter2", "username": "admin"}
+        data = {
+            "password": "hunter2",  # pragma: allowlist secret -- redaction fixture
+            "username": "admin",
+        }
         result = redact_sensitive_keys(data)
         assert result["password"] == "[REDACTED]"
         assert result["username"] == "admin"
 
     def test_redacts_api_key(self):
         """Should redact 'api_key' key."""
-        data = {"api_key": "sk-xxx", "endpoint": "https://api.example.com"}
+        data = {
+            "api_key": "sk-xxx",  # pragma: allowlist secret -- redaction fixture
+            "endpoint": "https://api.example.com",
+        }
         result = redact_sensitive_keys(data)
         assert result["api_key"] == "[REDACTED]"
         assert result["endpoint"] == "https://api.example.com"
 
     def test_redacts_secret(self):
         """Should redact keys containing 'secret'."""
-        data = {"client_secret": "secret123", "client_id": "abc"}
+        data = {
+            "client_secret": "secret123",  # pragma: allowlist secret -- redaction fixture
+            "client_id": "abc",
+        }  # pragma: allowlist secret -- redaction fixture
         result = redact_sensitive_keys(data)
         assert result["client_secret"] == "[REDACTED]"
         assert result["client_id"] == "abc"
@@ -272,7 +281,7 @@ class TestRedactSensitiveKeys:
         """Should redact sensitive keys in nested dictionaries."""
         data = {
             "config": {
-                "api_key": "secret",
+                "api_key": "secret",  # pragma: allowlist secret -- redaction fixture
                 "timeout": 30,
             },
             "name": "test",
@@ -301,7 +310,7 @@ class TestRedactSensitiveKeys:
             "level1": {
                 "level2": {
                     "level3": {
-                        "password": "deep_secret",
+                        "password": "deep_secret",  # pragma: allowlist secret -- redaction fixture
                         "value": 42,
                     }
                 }
@@ -313,7 +322,11 @@ class TestRedactSensitiveKeys:
 
     def test_case_insensitive_redaction(self):
         """Should redact keys regardless of case."""
-        data = {"API_KEY": "secret", "Password": "hunter2", "TOKEN": "abc"}
+        data = {
+            "API_KEY": "secret",  # pragma: allowlist secret -- redaction fixture
+            "Password": "hunter2",  # pragma: allowlist secret
+            "TOKEN": "abc",
+        }
         result = redact_sensitive_keys(data)
         assert result["API_KEY"] == "[REDACTED]"
         assert result["Password"] == "[REDACTED]"
@@ -321,15 +334,15 @@ class TestRedactSensitiveKeys:
 
     def test_custom_redacted_value(self):
         """Should support custom redaction placeholder."""
-        data = {"password": "secret"}
+        data = {"password": "secret"}  # pragma: allowlist secret
         result = redact_sensitive_keys(data, redacted_value="***")
         assert result["password"] == "***"
 
     def test_does_not_modify_original(self):
         """Should not modify the original data structure."""
-        data = {"password": "secret", "nested": {"token": "abc"}}
+        data = {"password": "secret", "nested": {"token": "abc"}}  # pragma: allowlist secret
         result = redact_sensitive_keys(data)
-        assert data["password"] == "secret"
+        assert data["password"] == "secret"  # pragma: allowlist secret -- fixture
         assert data["nested"]["token"] == "abc"
         assert result["password"] == "[REDACTED]"
 

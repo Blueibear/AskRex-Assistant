@@ -12,6 +12,7 @@ from rex.procedural_memory import (
     ProcedureStatus,
 )
 from rex.tools.execution import ToolOperation, ToolRisk
+from tests.procedure_fixtures import seed_verified_procedure
 
 
 def _definition() -> ProcedureDefinition:
@@ -29,7 +30,8 @@ def _definition() -> ProcedureDefinition:
 
 
 def _learn(memory: ProceduralMemory, owner: str, action_id: str):
-    return memory.learn_from_verified_outcome(
+    return seed_verified_procedure(
+        memory,
         lifecycle_from_legacy_status("verified", action_id=action_id),
         _definition(),
         owner_id=owner,
@@ -92,7 +94,8 @@ def test_other_user_cannot_manage_private_procedure(tmp_path) -> None:
 
 def test_household_procedure_is_explicit_and_visible_to_validated_users(tmp_path) -> None:
     memory = ProceduralMemory(base_dir=tmp_path)
-    learned = memory.learn_from_verified_outcome(
+    learned = seed_verified_procedure(
+        memory,
         lifecycle_from_legacy_status("verified", action_id="shared-action"),
         _definition(),
         owner_id="james",
@@ -111,7 +114,8 @@ def test_household_procedure_is_explicit_and_visible_to_validated_users(tmp_path
 
 def test_household_write_controls_stay_with_owner(tmp_path) -> None:
     memory = ProceduralMemory(base_dir=tmp_path)
-    learned = memory.learn_from_verified_outcome(
+    learned = seed_verified_procedure(
+        memory,
         lifecycle_from_legacy_status("verified", action_id="shared-action"),
         _definition(),
         owner_id="james",
@@ -130,7 +134,8 @@ def test_invalid_identity_fails_closed(tmp_path) -> None:
     with pytest.raises(ValueError):
         memory.list(requester_user_id="../other")
     with pytest.raises(ValueError):
-        memory.learn_from_verified_outcome(
+        seed_verified_procedure(
+            memory,
             lifecycle_from_legacy_status("verified", action_id="action"),
             _definition(),
             owner_id="../other",

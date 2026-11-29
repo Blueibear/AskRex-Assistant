@@ -19,9 +19,10 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from io import StringIO
 from pathlib import Path
+from threading import Thread
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -38,6 +39,41 @@ def mem(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(memory_module, "_working_memories", {})
     monkeypatch.setattr(memory_module, "_long_term_memories", {})
     return memory_module
+
+
+def test_memory_diagnostics_omit_private_identifiers_and_paths(mem, monkeypatch, caplog):
+    caplog.set_level("DEBUG", logger="rex.memory")
+    owner = "fixture-private-owner"
+    record_id = "fixture-private-record"
+    category = "fixture-private-category"
+    directory = mem._DATA_DIR / ".fixture-private-directory"
+    directory.mkdir(parents=True)
+    working = mem.WorkingMemory(user_id=owner)
+    working.add_entry("fixture-private-note")
+    long_term = mem.LongTermMemory(user_id=owner)
+    long_term.add_entry(category, {"text": "fixture-private-note"}, entry_id=record_id)
+    assert long_term.forget(record_id)
+    long_term.compact()
+    assert mem.list_memory_user_ids() == [owner]
+
+    def unreadable(path, **_kwargs):
+        raise PermissionError(13, "fixture-private-error", str(path))
+
+    monkeypatch.setattr(mem, "open", unreadable, raising=False)
+    assert len(mem.WorkingMemory(user_id=owner)) == 0
+    assert len(mem.LongTermMemory(user_id=owner)) == 0
+    assert "Failed to load working memory" in caplog.text
+    assert "Failed to load long-term memory" in caplog.text
+    for private in (
+        owner,
+        record_id,
+        category,
+        directory.name,
+        "fixture-private-note",
+        "fixture-private-error",
+        str(mem._DATA_DIR),
+    ):
+        assert private not in caplog.text
 
 
 def _write_legacy_files(mem) -> None:
@@ -162,9 +198,7 @@ class TestLongTermMemoryIsolation:
     def test_retention_is_per_user(self, mem) -> None:
         alice = mem.get_long_term_memory(user_id="alice")
         bob = mem.get_long_term_memory(user_id="bob")
-        past = datetime.now(UTC) - timedelta(days=1)
-        expired = mem.MemoryEntry(category="temp", content={"stale": True}, expires_at=past)
-        alice._entries[expired.entry_id] = expired
+        alice.add_entry(category="temp", content={"stale": True}, expires_in=timedelta(days=-1))
         bob.add_entry(category="keep", content={"fresh": True})
 
         assert bob.run_retention_policy() == 0
@@ -386,6 +420,94 @@ class TestConvenienceFunctions:
 
 
 class TestLegacyMigration:
+    @pytest.fixture
+    def split_roots(self, mem, monkeypatch, tmp_path):
+        legacy = tmp_path / "legacy"
+        users = tmp_path / "users"
+        monkeypatch.setattr(mem, "_DATA_DIR", legacy)
+        monkeypatch.setattr(mem, "_INITIAL_DATA_DIR", legacy)
+        monkeypatch.setattr(mem, "users_data_dir", lambda: users)
+        monkeypatch.setattr(mem, "user_data_dir", lambda owner: users / owner)
+        return legacy, users
+
+    def test_named_migration_ignores_unrelated_files_and_recovers_per_snapshot(
+        self, mem, split_roots
+    ) -> None:
+        legacy, users = split_roots
+        source = legacy / "alice"
+        source.mkdir(parents=True)
+        working = mem.WorkingMemory(storage_path=source / "working_memory.json")
+        working.add_entry("legacy working note")
+        long_term = mem.LongTermMemory(storage_path=source / "long_term_memory.json")
+        long_term.add_entry("facts", {"value": "legacy fact"}, entry_id="legacy-fact")
+        (source / "unrelated.txt").write_text("private source", encoding="utf-8")
+
+        first = mem.WorkingMemory(user_id="alice")
+        first.add_entry("new working note")
+        target = users / "alice" / "memory"
+        assert not (target / "unrelated.txt").exists()
+        assert not (target / "long_term_memory.json").exists()
+        assert mem.LongTermMemory(user_id="alice").get_entry("legacy-fact") is not None
+        assert mem.WorkingMemory(user_id="alice").get_recent() == [
+            "legacy working note",
+            "new working note",
+        ]
+        assert working.get_recent() == ["legacy working note"]
+        assert long_term.get_entry("legacy-fact") is not None
+
+    def test_named_migration_rejects_a_redirected_source(
+        self, mem, split_roots, monkeypatch
+    ) -> None:
+        legacy, users = split_roots
+        source = legacy / "alice" / "working_memory.json"
+        mem.WorkingMemory(storage_path=source).add_entry("untrusted source")
+        is_redirected = mem.is_redirected_path
+        monkeypatch.setattr(
+            mem, "is_redirected_path", lambda path: path == source or is_redirected(path)
+        )
+        with pytest.raises(ValueError, match="invalid private memory path"):
+            mem.WorkingMemory(user_id="alice")
+        assert not (users / "alice" / "memory" / source.name).exists()
+        assert source.is_file()
+
+    @pytest.mark.parametrize("redirected", ["source", "target", "target-lock", "staged"])
+    def test_named_migration_checks_paths_after_flushing_staged_copy(
+        self, mem, split_roots, monkeypatch, redirected
+    ) -> None:
+        from rex.file_transactions import lock_path_for
+
+        legacy, users = split_roots
+        source = legacy / "alice" / "working_memory.json"
+        target = users / "alice" / "memory" / source.name
+        mem.WorkingMemory(storage_path=source).add_entry("synthetic legacy note")
+        original = source.read_bytes()
+        fsync = mem.os.fsync
+        flushed = False
+
+        def mark_flushed(fd):
+            nonlocal flushed
+            fsync(fd)
+            flushed = True
+
+        def is_redirected_path(path):
+            if not flushed:
+                return False
+            if redirected == "staged":
+                return path.parent == target.parent and path.suffix == ".tmp"
+            return (
+                path
+                == {"source": source, "target": target, "target-lock": lock_path_for(target)}[
+                    redirected
+                ]
+            )
+
+        monkeypatch.setattr(mem.os, "fsync", mark_flushed)
+        monkeypatch.setattr(mem, "is_redirected_path", is_redirected_path)
+        with pytest.raises(ValueError, match="invalid private memory path"):
+            mem.WorkingMemory(user_id="alice")
+        assert source.read_bytes() == original
+        assert not target.exists()
+
     def test_legacy_files_migrate_only_for_explicit_default(self, mem) -> None:
         _write_legacy_files(mem)
 
@@ -461,6 +583,32 @@ class TestLegacyMigration:
         # Recovery: once copying works again, migration completes.
         ltm = mem.get_long_term_memory(user_id="default")
         assert ltm.get_entry("mem_legacy000001") is not None
+
+    def test_migration_locks_the_canonical_snapshot_during_copy(self, mem, monkeypatch) -> None:
+        from rex.file_transactions import FileLockTimeoutError
+
+        _write_legacy_files(mem)
+        canonical = mem._DATA_DIR / "default" / "working_memory.json"
+        copyfile = mem.shutil.copyfile
+        writer_admitted: list[bool] = []
+
+        def probe_writer() -> None:
+            try:
+                with mem.file_transaction(canonical, timeout=0):
+                    writer_admitted.append(True)
+            except FileLockTimeoutError:
+                writer_admitted.append(False)
+
+        def blocking_copy(source, destination):
+            writer = Thread(target=probe_writer)
+            writer.start()
+            writer.join(timeout=5)
+            assert not writer.is_alive()
+            return copyfile(source, destination)
+
+        monkeypatch.setattr(mem.shutil, "copyfile", blocking_copy)
+        assert mem.WorkingMemory(user_id="default").get_recent() == ["legacy shared note"]
+        assert writer_admitted == [False]
 
 
 # =============================================================================
@@ -549,18 +697,29 @@ class TestCliOwnership:
         self, mem, capsys: pytest.CaptureFixture[str]
     ) -> None:
         alice = mem.get_long_term_memory(user_id="alice")
-        past = datetime.now(UTC) - timedelta(days=1)
-        expired = mem.MemoryEntry(category="temp", content={"stale": True}, expires_at=past)
-        alice._entries[expired.entry_id] = expired
+        expired = alice.add_entry(
+            category="temp", content={"stale": True}, expires_in=timedelta(days=-1)
+        )
 
         args = self._args(memory_command="retention", user="bob")
         assert self._cmd()(args) == 0
         assert "deleted 0" in capsys.readouterr().out
-        assert expired.entry_id in alice._entries
+        assert expired in alice.search(include_expired=True)
 
         args = self._args(memory_command="retention", user="alice")
         assert self._cmd()(args) == 0
         assert "deleted 1" in capsys.readouterr().out
+
+    def test_retention_reports_an_unreadable_store_without_modifying_it(self, mem, capsys):
+        memory = mem.get_long_term_memory(user_id="alice")
+        memory.storage_path.parent.mkdir(parents=True)
+        unreadable = b"{synthetic unrecognized store"
+        memory.storage_path.write_bytes(unreadable)
+
+        args = self._args(memory_command="retention", user="alice")
+        assert self._cmd()(args) == 1
+        assert capsys.readouterr().out == "Error: Could not apply the memory retention policy.\n"
+        assert memory.storage_path.read_bytes() == unreadable
 
     def test_stats_are_scoped_to_requesting_user(
         self, mem, capsys: pytest.CaptureFixture[str]
@@ -684,16 +843,13 @@ class TestScheduledCleanup:
     @staticmethod
     def _seed_expired(mem, user_id: str, count: int) -> None:
         ltm = mem.get_long_term_memory(user_id=user_id)
-        past = datetime.now(UTC) - timedelta(days=1)
         for i in range(count):
-            entry = mem.MemoryEntry(
+            ltm.add_entry(
                 entry_id=f"exp_{user_id}_{i}",
                 category="temp",
                 content={"i": i},
-                expires_at=past,
+                expires_in=timedelta(days=-1),
             )
-            ltm._entries[entry.entry_id] = entry
-        ltm._save()
 
     def test_cleanup_compacts_each_user_store_independently(self, mem) -> None:
         self._seed_expired(mem, "alice", 2)

@@ -13,12 +13,14 @@ REQUIRED_BRIDGES = {
     "rex_chat_bridge.py",
     "rex_chat_stream_bridge.py",
     "rex_credential_vault_bridge.py",
+    "rex_desktop_agent_bridge.py",
     "rex_email_bridge.py",
     "rex_file_extract_bridge.py",
     "rex_ha_mutation_bridge.py",
     "rex_history_bridge.py",
     "rex_identity_bridge.py",
     "rex_memories_bridge.py",
+    "rex_microphone_foreground_bridge.py",
     "rex_pairing_bridge.py",
     "rex_reminders_bridge.py",
     "rex_shopping_list_bridge.py",
@@ -59,6 +61,8 @@ REQUIRED_VOICE_DIST_INFO_PREFIXES = (
     "sounddevice-",
     "soundfile-",
     "torch-",
+    "torchvision-",
+    "torchaudio-",
     "openai_whisper-",
     "imageio_ffmpeg-",
     "openwakeword-",
@@ -72,6 +76,8 @@ REQUIRED_RUNTIME_IMPORTS = (
     "sounddevice",
     "soundfile",
     "torch",
+    "torchvision",
+    "torchaudio",
     "whisper",
     "imageio_ffmpeg",
     "openwakeword",
@@ -104,10 +110,12 @@ def probe_managed_runtime(python_exe: Path) -> list[str]:
             check=False,
             capture_output=True,
             text=True,
-            timeout=60.0,
+            timeout=180.0,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return ["managed runtime import probe could not execute"]
+    except subprocess.TimeoutExpired as exc:
+        return [f"managed runtime import probe timed out after {exc.timeout}s"]
+    except OSError as exc:
+        return [f"managed runtime import probe could not execute: {exc}"]
 
     if result.returncode == 0:
         return []
@@ -161,6 +169,16 @@ def verify(resources: Path, *, runtime_probe: RuntimeProbe | None = None) -> lis
             errors.append(f"forbidden personal-data path: {path.relative_to(resources)}")
 
     site_packages = resources / "python" / "Lib" / "site-packages"
+    distribution_names: set[str] = set()
+    duplicate_names: set[str] = set()
+    for path in site_packages.glob("*.dist-info"):
+        name, _, _ = path.name.removesuffix(".dist-info").rpartition("-")
+        name = name.casefold().replace("_", "-")
+        if name in distribution_names:
+            duplicate_names.add(name)
+        distribution_names.add(name)
+    for name in sorted(duplicate_names):
+        errors.append(f"managed runtime contains multiple versions of dependency: {name}")
     if (site_packages / "flask").exists() or list(site_packages.glob("Flask-*.dist-info")):
         errors.append("Flask is present in the Electron runtime")
     if not (site_packages / "rex").is_dir():

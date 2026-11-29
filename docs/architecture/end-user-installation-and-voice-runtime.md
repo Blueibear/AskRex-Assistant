@@ -90,6 +90,10 @@ The product must provide clear controls for:
 
 The system must never hide an audio failure behind a healthy-looking status. A missing microphone may degrade voice input while leaving text/mobile interaction available. A disconnected Home Assistant instance may degrade smart-home control while leaving ordinary conversation available.
 
+### Startup task identity
+
+Each runtime root owns one Windows logon task named `AskRex Background Runtime <12 hex>`, where the suffix is derived from the normalized runtime root (`python -m rex.background.cli startup-task-name --runtime-root <root>` prints it). Callers cannot choose a task name, so a review build, test profile or artifact smoke cannot overwrite or delete an installed runtime's task. Enabling and disabling background voice only touches the current root's task. The pre-scoping shared name `AskRex Background Runtime` is retired only when its registered supervisor action targets the same runtime root; the uninstaller removes only tasks whose action launches its own installed `pythonw.exe` and fails closed when it cannot confirm removal. Tasks with unparseable or foreign actions are never touched. Artifacts built before this change still use the shared name, so review launchers keep refusing to start while it exists.
+
 ## Multi-room discovery and pairing
 
 Additional room endpoints must pair to one authoritative Rex Core through an authenticated, revocable local trust relationship. Pairing must not grant broader user or household permissions than the authenticated user already has.

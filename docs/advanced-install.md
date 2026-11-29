@@ -7,7 +7,7 @@ Electron desktop app.
 Current compatibility policy:
 
 - Supported Python version: `>=3.11,<3.12`
-- Best validated Windows path: Python 3.11 plus `requirements-gpu-cu124.txt`
+- Windows GPU profile: Python 3.11, `requirements-gpu.txt` and a CUDA 13.2-capable NVIDIA driver
 - Python 3.12+ is not currently supported by the full ML/TTS dependency stack
 
 ## Manual Install: macOS / Linux
@@ -78,14 +78,7 @@ pip uninstall -y torch torchvision torchaudio
 pip install -r requirements-cpu.txt
 ```
 
-CUDA 12.4:
-
-```bash
-pip uninstall -y torch torchvision torchaudio
-pip install -r requirements-gpu-cu124.txt
-```
-
-CUDA 11.8:
+CUDA 13.2:
 
 ```bash
 pip uninstall -y torch torchvision torchaudio

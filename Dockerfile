@@ -21,9 +21,9 @@ COPY pyproject.toml setup.py* ./
 COPY rex/ ./rex/
 
 # Install Python dependencies (CPU-only by default)
-# Using torch 2.7.1 to avoid known DoS vulnerabilities in 2.6.0
-RUN pip install --no-cache-dir --upgrade pip>=25.3 setuptools>=78.1.1 wheel && \
-    pip install --no-cache-dir torch==2.7.1 torchvision==0.22.1 torchaudio==2.7.1 \
+# Select the CPU wheels before installing the application.
+RUN pip install --no-cache-dir --upgrade 'pip>=25.3' 'setuptools>=84.1.0' wheel && \
+    pip install --no-cache-dir torch==2.15.0 torchvision==0.29.2 torchaudio==2.11.1 \
         --index-url https://download.pytorch.org/whl/cpu && \
     pip install --no-cache-dir -e .
 

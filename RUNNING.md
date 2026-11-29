@@ -100,8 +100,8 @@ Voice mode requires the ML/audio dependency stack:
 
 ```bash
 pip install -r requirements-cpu.txt
-# or, for validated Windows CUDA 12.4:
-pip install -r requirements-gpu-cu124.txt
+# or, for a compatible CUDA 13.2 driver:
+pip install -r requirements-gpu.txt
 ```
 
 In the Electron app, Hold to Talk is the supported path: record, STT, streamed response, TTS, selected-output playback, cancel/barge-in, replay, device-loss fallback, and repeated turns. Wake-word mode is beta until hardware reliability is proven.

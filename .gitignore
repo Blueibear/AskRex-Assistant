@@ -35,6 +35,7 @@ test-audit-*.txt
 *.log
 *.bak
 *.tmp
+/tmp*/
 logs/
 !logs/.gitkeep
 
@@ -50,6 +51,7 @@ venv.bak/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+pytest-of-*/
 .ruff_cache/
 .mypy_cache/
 .dmypy.json
@@ -192,3 +194,6 @@ bridge/data/
 # Canonical AskRex runtime data
 data/household/
 data/users/
+
+# Local dependency resolver cache
+/.uv-compile-cache/

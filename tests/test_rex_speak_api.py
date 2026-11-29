@@ -149,6 +149,39 @@ def test_unauthorized_requests_return_401(monkeypatch, tmp_path):
 
 
 @pytest.mark.integration
+def test_accepted_speech_request_tracks_foreground(monkeypatch, tmp_path):
+    from rex.runtime import foreground
+    from rex.runtime.foreground import ForegroundActivity
+
+    app, module = _load_app(monkeypatch, tmp_path)
+    monkeypatch.setenv("ASKREX_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("ASKREX_TRACK_FOREGROUND", "1")
+    activity = ForegroundActivity(tmp_path / "background")
+    idle = activity.capture_idle()
+    assert idle is not None
+    observed = []
+
+    def generate(*args):
+        observed.append(activity.capture_idle() is None)
+        return b"fixture"
+
+    def unavailable():
+        raise OSError("fixture private path")
+
+    monkeypatch.setattr(module, "generate_speech", generate)
+    with app.test_client() as client:
+        assert client.post("/speak", json={"text": "Hello"}).status_code == 401
+        assert not observed and idle()
+        response = client.post("/speak", json={"text": "Hello"}, headers={"X-API-Key": "secret"})
+        assert response.status_code == 200 and response.data == b"fixture"
+        monkeypatch.setattr(foreground, "track_runtime_foreground", unavailable)
+        response = client.post("/speak", json={"text": "Hello"}, headers={"X-API-Key": "secret"})
+        assert response.status_code == 503 and b"fixture private path" not in response.data
+    assert observed == [True]
+    assert not idle() and activity.capture_idle() is not None
+
+
+@pytest.mark.integration
 def test_speak_requires_api_key(monkeypatch, tmp_path):
     app, module = _load_app(monkeypatch, tmp_path)
 

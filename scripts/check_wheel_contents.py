@@ -78,6 +78,7 @@ REQUIRED_ENTRIES: list[tuple[str, str, str]] = [
     ("bridge/rex_file_extract_bridge.py", "Electron desktop app", "file-extract bridge"),
     ("bridge/rex_history_bridge.py", "Electron desktop app", "history bridge"),
     ("bridge/rex_memories_bridge.py", "Electron desktop app", "memories bridge"),
+    ("bridge/rex_microphone_foreground_bridge.py", "Electron desktop app", "microphone foreground bridge"),
     ("bridge/rex_quick_actions_bridge.py", "Electron desktop app", "quick-actions bridge"),
     ("bridge/rex_reminders_bridge.py", "Electron desktop app", "reminders bridge"),
     ("bridge/rex_setup_bridge.py", "Electron desktop app", "setup bridge"),

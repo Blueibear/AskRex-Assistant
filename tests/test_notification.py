@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -15,6 +15,8 @@ from rex.notification import (
     get_notifier,
     set_notifier,
 )
+from rex.notifications.models import NotificationStore
+from rex.openclaw.event_bus import Event
 
 
 @pytest.fixture
@@ -29,6 +31,13 @@ def temp_notification_path(tmp_path):
 def notifier(temp_notification_path):
     """Create a Notifier instance with temporary storage."""
     return Notifier(storage_path=temp_notification_path)
+
+
+@pytest.fixture
+def event_inbox(tmp_path, monkeypatch):
+    household = tmp_path / "household"
+    monkeypatch.setenv("ASKREX_HOUSEHOLD_DATA_DIR", str(household))
+    return NotificationStore(owner_user_id="fixture-owner")
 
 
 def test_notification_request_model():
@@ -180,6 +189,75 @@ def test_notifier_digest_persistence(temp_notification_path):
     assert len(data["email"]["notifications"]) == 1
 
 
+def test_digest_writers_and_readers_refresh_the_shared_queue(temp_notification_path):
+    resident = Notifier(storage_path=temp_notification_path)
+    manual = Notifier(storage_path=temp_notification_path)
+
+    def queued(owner: str) -> NotificationRequest:
+        return NotificationRequest(
+            priority="digest",
+            title=owner,
+            body="Synthetic update",
+            channel_preferences=["email"],
+            metadata={"email_user_id": owner, "to_email": "test@example.invalid"},
+        )
+
+    resident.send(queued("first-owner"))
+    manual.send(queued("other-owner"))
+    assert resident.list_digests(owner_user_id="other-owner")["email"][0]["title"] == "other-owner"
+    with patch.object(manual, "_dispatch_to_channel") as dispatch:
+        assert manual.flush_digests(owner_user_id="first-owner") == 1
+        assert "first-owner" in dispatch.call_args.args[1].body
+        assert "other-owner" not in dispatch.call_args.args[1].body
+    assert resident.list_digests(owner_user_id="first-owner") == {}
+    assert "email" in resident.list_digests(owner_user_id="other-owner")
+
+
+def test_corrupt_digest_storage_is_preserved(notifier):
+    damaged = b'{"email":'
+    notifier.digest_file.write_bytes(damaged)
+    queued = NotificationRequest(priority="digest", title="Update", body="Synthetic")
+    with patch.object(notifier, "_dispatch_to_channel") as dispatch:
+        with pytest.raises(OSError):
+            notifier.flush_digests()
+        dispatch.assert_not_called()
+    with pytest.raises(OSError):
+        notifier.list_digests(owner_user_id="fixture-owner")
+    with pytest.raises(OSError):
+        notifier.send(queued)
+    assert notifier.digest_file.read_bytes() == damaged
+    assert not notifier._is_duplicate(queued)
+
+
+def test_digest_retains_failed_email_and_unsupported_private_routes(notifier):
+    for channel in ["email", "ha_tts", "dashboard", "sms"]:
+        notifier.send(
+            NotificationRequest(
+                priority="digest",
+                title=channel,
+                body="Synthetic private update",
+                channel_preferences=[channel],
+                metadata={"email_user_id": "fixture-owner", "to_email": "test@example.invalid"},
+            )
+        )
+    with patch.object(notifier, "_dispatch_to_channel", side_effect=OSError) as dispatch:
+        assert notifier.flush_digests(owner_user_id="fixture-owner") == 0
+    dispatch.assert_called_once()
+    assert dispatch.call_args.args[0] == "email"
+    assert set(
+        Notifier(storage_path=notifier.storage_path).list_digests(owner_user_id="fixture-owner")
+    ) == {"email", "ha_tts", "dashboard", "sms"}
+    with patch.object(notifier, "_dispatch_to_channel") as dispatch:
+        assert notifier.flush_digests() == 1
+    dispatch.assert_called_once()
+    assert dispatch.call_args.args[0] == "email"
+    assert set(notifier.list_digests(owner_user_id="fixture-owner")) == {
+        "ha_tts",
+        "dashboard",
+        "sms",
+    }
+
+
 def test_notifier_flush_digests(notifier):
     """Test flushing digest queues."""
     # Queue some digest notifications
@@ -189,6 +267,7 @@ def test_notifier_flush_digests(notifier):
             title=f"Update {i}",
             body=f"Body {i}",
             channel_preferences=["email"],
+            metadata={"to_email": "owner@example.invalid", "email_user_id": "fixture-owner"},
         )
         notifier.send(notif)
 
@@ -215,6 +294,7 @@ def test_notifier_flush_specific_channel(notifier):
             title="Test",
             body="Test",
             channel_preferences=[channel],
+            metadata={"to_email": "owner@example.invalid", "email_user_id": "fixture-owner"},
         )
         notifier.send(notif)
 
@@ -234,10 +314,11 @@ def test_notifier_list_digests(notifier):
         title="Test Digest",
         body="Test body",
         channel_preferences=["email"],
+        metadata={"user_id": "fixture-owner"},
     )
     notifier.send(notif)
 
-    digests = notifier.list_digests()
+    digests = notifier.list_digests(owner_user_id="fixture-owner")
 
     assert "email" in digests
     assert len(digests["email"]) == 1
@@ -285,10 +366,12 @@ def test_notifier_event_subscription():
         assert event_types == ["*"]
 
 
-def test_notifier_email_unread_handler(notifier):
+def test_notifier_email_unread_handler(notifier, event_inbox):
     """Test handling email.unread events."""
     event = MagicMock()
+    event.event_type = "email.unread.user.fixture-owner"
     event.payload = {
+        "user_id": "fixture-owner",
         "emails": [
             {
                 "id": "email_1",
@@ -296,23 +379,24 @@ def test_notifier_email_unread_handler(notifier):
                 "subject": "Urgent Request",
                 "importance_score": 0.9,
             }
-        ]
+        ],
     }
 
-    with patch.object(notifier, "send") as mock_send:
-        notifier._on_email_unread(event)
+    notifier._on_any_event(event)
+    (notice,) = event_inbox.get_unread()
+    assert notice.priority == "high"
+    assert notice.title == "High Importance Email"
+    assert notice.body == "Urgent Request"
+    assert notice.channel == "inbox"
+    assert notice.delivered_at is None
 
-        # Should create an urgent notification
-        mock_send.assert_called_once()
-        sent_notif = mock_send.call_args[0][0]
-        assert sent_notif.priority == "urgent"
-        assert "High Importance Email" in sent_notif.title
 
-
-def test_notifier_email_unread_handler_low_importance(notifier):
+def test_notifier_email_unread_handler_low_importance(notifier, event_inbox):
     """Test email handler ignores low importance emails."""
     event = MagicMock()
+    event.event_type = "email.unread.user.fixture-owner"
     event.payload = {
+        "user_id": "fixture-owner",
         "emails": [
             {
                 "id": "email_2",
@@ -320,42 +404,110 @@ def test_notifier_email_unread_handler_low_importance(notifier):
                 "subject": "Weekly Update",
                 "importance_score": 0.3,
             }
-        ]
+        ],
     }
 
-    with patch.object(notifier, "send") as mock_send:
-        notifier._on_email_unread(event)
-
-        # Should not send notification for low importance
-        mock_send.assert_not_called()
+    notifier._on_any_event(event)
+    assert event_inbox.get_unread() == []
 
 
-def test_notifier_calendar_update_handler(notifier):
+def test_notifier_calendar_update_handler(notifier, event_inbox):
     """Test handling calendar.update events."""
-    from datetime import timedelta
-
-    now = datetime.now(UTC)
-    soon = now + timedelta(minutes=10)
+    soon = datetime.now(UTC) + timedelta(minutes=10)
 
     event = MagicMock()
+    event.event_type = "calendar.update.user.fixture-owner"
     event.payload = {
+        "user_id": "fixture-owner",
         "events": [
             {
                 "event_id": "evt_1",
                 "title": "Team Meeting",
                 "start_time": soon.isoformat(),
             }
-        ]
+        ],
     }
 
-    with patch.object(notifier, "send") as mock_send:
-        notifier._on_calendar_update(event)
+    notifier._on_any_event(event)
+    (notice,) = event_inbox.get_unread()
+    assert notice.priority == "medium"
+    assert notice.title == "Upcoming Calendar Event"
+    assert notice.body == f"Team Meeting starts at {soon:%H:%M} UTC."
+    assert notice.delivered_at is None
 
-        # Should create a notification for upcoming event
-        mock_send.assert_called_once()
-        sent_notif = mock_send.call_args[0][0]
-        assert sent_notif.priority == "normal"
-        assert "Upcoming Calendar Event" in sent_notif.title
+
+def test_event_inbox_replays_scope_to_account_and_calendar_occurrence(
+    notifier, event_inbox, monkeypatch
+):
+    now = datetime(2026, 11, 26, 18, tzinfo=UTC)
+    monkeypatch.setattr("rex.notification._utc_now", lambda: now)
+    for account in ("first", "second", "first"):
+        notifier._on_any_event(
+            Event(
+                "email.unread.user.fixture-owner",
+                {
+                    "user_id": "fixture-owner",
+                    "account_id": account,
+                    "messages": [
+                        None,
+                        {"id": "bad-score", "importance_score": "1"},
+                        {"importance_score": 0.9, "subject": "Missing ID"},
+                        {"id": "shared-id", "importance_score": 0.9, "subject": account},
+                    ],
+                },
+            )
+        )
+
+    first_start = now + timedelta(minutes=5)
+    second_start = now + timedelta(minutes=10)
+    events = [
+        {"event_id": "recurring", "start_time": start, "title": "Meeting"}
+        for start in (
+            first_start.isoformat(),
+            "2026-11-26T13:05:00-05:00",
+            second_start.isoformat(),
+            (now + timedelta(minutes=25)).isoformat(),
+            first_start.replace(tzinfo=None).isoformat(),
+        )
+    ]
+    notifier._on_any_event(
+        Event(
+            "calendar.upcoming.user.fixture-owner", {"user_id": "fixture-owner", "events": events}
+        )
+    )
+    rows = event_inbox.get_unread()
+    assert {row.body for row in rows if row.source == "email"} == {"first", "second"}
+    assert {row.body for row in rows if row.source == "calendar"} == {
+        "Meeting starts at 18:05 UTC.",
+        "Meeting starts at 18:10 UTC.",
+    }
+    assert len(rows) == 4
+
+
+@pytest.mark.parametrize("topic", ["email.unread", "calendar.update", "calendar.upcoming"])
+def test_events_with_missing_or_conflicting_owner_are_not_notified(
+    notifier, event_inbox, topic, caplog
+):
+    payload = {
+        "emails": [{"id": "mail-id", "importance_score": 1, "subject": "private-fixture-content"}],
+        "events": [
+            {
+                "event_id": "calendar-id",
+                "title": "private-fixture-content",
+                "start_time": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+            }
+        ],
+    }
+    for label, owner in [
+        (topic, "fixture-owner"),
+        (f"{topic}.user.fixture-owner", None),
+        (f"{topic}.user.fixture-owner", "another-owner"),
+        (f"{topic}.user.con", "con"),
+    ]:
+        notifier._on_any_event(Event(event_type=label, payload={**payload, "user_id": owner}))
+    assert event_inbox.get_unread() == []
+    assert "private-fixture-content" not in caplog.text
+    assert "another-owner" not in caplog.text
 
 
 def test_global_notifier():

@@ -21,27 +21,69 @@ Supported APIs (both):
     scheduler.update_job(job_id, **updates)
 
 Persistence:
-- Defaults to: data/scheduler/jobs.json
+- Defaults to: scheduler/jobs.json in the canonical runtime data directory
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
 import threading
 import time
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from rex.file_transactions import (
+    FileLockTimeoutError,
+    atomic_write_text,
+    file_transaction,
+    holds_file_transaction,
+)
+from rex.identity import validate_user_id
+from rex.runtime_paths import data_dir
 
 logger = logging.getLogger(__name__)
 
 # Handler signature used by both styles:
 # We pass the job object itself to the callback.
 JobCallback = Callable[["ScheduledJob"], None]
+_DEFERRED_RECHECK = timedelta(minutes=1)
+AGENT_MONITOR_CALLBACK = "owner_agent_monitor"
+SCHEDULED_LIGHT_CALLBACK = "owner_scheduled_light"
+_OWNER_CALLBACKS = {AGENT_MONITOR_CALLBACK, SCHEDULED_LIGHT_CALLBACK}
+CALENDAR_MONITOR_JOB_ID = "resident_calendar_monitor"
+DREAMING_JOB_ID = "resident_memory_dreaming"
+_RESIDENT_CALLBACKS = {CALENDAR_MONITOR_JOB_ID, DREAMING_JOB_ID}
+_LIGHT_OCCURRENCE_WINDOW = timedelta(minutes=1)
+
+
+class ScheduledJobDeferred(Exception):
+    """The callback confirmed that it did not start the occurrence."""
+
+
+class ScheduledJobInterrupted(Exception):
+    """The occurrence must advance, but its result is unavailable."""
+
+
+class MonitorScheduleConflict(ValueError):
+    """A general scheduler edit would change an owner-approved monitor binding."""
+
+
+class SchedulerStorageError(OSError):
+    """The scheduler could not load or persist managed jobs."""
+
+    def __init__(self, *, reading: bool = False) -> None:
+        super().__init__(
+            "Could not read scheduled jobs." if reading else "Could not save scheduled jobs."
+        )
 
 
 @dataclass
@@ -51,6 +93,7 @@ class SchedulerMetrics:
     total_runs: int = 0
     successful_runs: int = 0
     failed_runs: int = 0
+    interrupted_runs: int = 0
     last_run_at: datetime | None = None
     last_failure_at: datetime | None = None
 
@@ -98,6 +141,101 @@ def _calculate_next_run(schedule: str, from_time: datetime | None = None) -> dat
     return base + timedelta(seconds=seconds)
 
 
+@dataclass(frozen=True, slots=True)
+class AgentMonitorBinding:
+    owner_user_id: str
+    agent_id: str
+    workspace_scope: str
+    definition_digest: str
+
+    def __post_init__(self) -> None:
+        from rex.agents.definition import _require_identifier, validate_workspace_scope
+
+        validate_user_id(self.owner_user_id)
+        _require_identifier(self.agent_id, "agent_id")
+        validate_workspace_scope(self.workspace_scope)
+        digest = self.definition_digest
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)
+        ):
+            raise ValueError("invalid monitor definition digest")
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledLightBinding:
+    approval_id: str
+    step_digest: str
+    first_run: datetime
+    interval_seconds: int
+    connection_digest: str | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.approval_id, str)
+            or re.fullmatch(r"apr_[0-9a-f]{32}", self.approval_id) is None
+            or not isinstance(self.step_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", self.step_digest) is None
+            or not isinstance(self.first_run, datetime)
+            or self.first_run.utcoffset() is None
+            or type(self.interval_seconds) is not int
+            or not 3600 <= self.interval_seconds <= 86400
+            or (
+                self.connection_digest is not None
+                and (
+                    not isinstance(self.connection_digest, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", self.connection_digest) is None
+                )
+            )
+        ):
+            raise ValueError("A valid reviewed step and hourly or slower schedule are required")
+        object.__setattr__(self, "first_run", self.first_run.astimezone(UTC))
+
+    def digest(self) -> str:
+        fields: list[str | int] = [
+            "scheduled-light/v1",
+            self.approval_id,
+            self.step_digest,
+            self.first_run.isoformat(),
+            self.interval_seconds,
+        ]
+        if self.connection_digest is not None:
+            fields[0] = "scheduled-light/v2"
+            fields.append(self.connection_digest)
+        payload = json.dumps(
+            fields,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+    def includes(self, due_at: datetime) -> bool:
+        interval = timedelta(seconds=self.interval_seconds)
+        return due_at >= self.first_run and (due_at - self.first_run) % interval == timedelta()
+
+    def next_after(self, now: datetime) -> datetime:
+        interval = timedelta(seconds=self.interval_seconds)
+        return self.first_run + interval * ((now - self.first_run) // interval + 1)
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledLightRegistration:
+    owner_user_id: str
+    grant_id: str
+    binding: ScheduledLightBinding
+
+    def __post_init__(self) -> None:
+        validate_user_id(self.owner_user_id)
+        if not isinstance(self.grant_id, str) or not re.fullmatch(
+            r"ugrant-[0-9a-f]{24}", self.grant_id
+        ):
+            raise ValueError("invalid scheduled light grant")
+
+    @property
+    def job_id(self) -> str:
+        return f"light-{self.grant_id}"
+
+
 @dataclass
 class ScheduledJob:
     """
@@ -131,8 +269,38 @@ class ScheduledJob:
 
     # Extra
     metadata: dict[str, Any] = field(default_factory=dict)
+    deferred_until: datetime | None = None
+    last_interrupted_at: datetime | None = None
+    agent_monitor: AgentMonitorBinding | None = None
+    _generation: str | None = field(default=None, repr=False)
+    _dispatch_claimed: bool = field(default=False, repr=False)
+    scheduled_light: ScheduledLightRegistration | None = None
 
     # ---------- Legacy compatibility aliases ----------
+
+    @property
+    def owner_user_id(self) -> str | None:
+        if self.agent_monitor is not None:
+            return self.agent_monitor.owner_user_id
+        if self.scheduled_light is not None:
+            return self.scheduled_light.owner_user_id
+        owner = self.metadata.get("owner_user_id")
+        return owner if isinstance(owner, str) and owner else None
+
+    def _matches_due_scope(self, *, agent_monitors_only: bool, owner_automation_only: bool) -> bool:
+        return (not agent_monitors_only or self.agent_monitor is not None) and (
+            not owner_automation_only
+            or self.callback_name in _OWNER_CALLBACKS
+            or self._is_resident_maintenance()
+        )
+
+    def _is_resident_maintenance(self) -> bool:
+        return (
+            self.job_id in _RESIDENT_CALLBACKS
+            and self.callback_name == self.job_id
+            and self.owner_user_id is None
+            and self.workflow_id is None
+        )
 
     @property
     def interval_seconds(self) -> int:
@@ -154,7 +322,7 @@ class ScheduledJob:
     # ---------- Serialization ----------
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        record = {
             "job_id": self.job_id,
             "name": self.name,
             "schedule": self.schedule,
@@ -170,6 +338,36 @@ class ScheduledJob:
             "workflow_id": self.workflow_id,
             "metadata": self.metadata or {},
         }
+        if self.deferred_until is not None:
+            record["deferred_until"] = self.deferred_until.isoformat()
+        if self._generation is not None:
+            record["generation"] = self._generation
+        if self._dispatch_claimed:
+            record["dispatch_claimed"] = True
+        if self.last_interrupted_at is not None:
+            record["last_interrupted_at"] = _ensure_tz(self.last_interrupted_at).isoformat()
+        if self.agent_monitor is not None:
+            binding = self.agent_monitor
+            record["agent_monitor"] = {
+                "owner_user_id": binding.owner_user_id,
+                "agent_id": binding.agent_id,
+                "workspace_scope": binding.workspace_scope,
+                "definition_digest": binding.definition_digest,
+            }
+        if self.scheduled_light is not None:
+            registration = self.scheduled_light
+            light_record = {
+                "owner_user_id": registration.owner_user_id,
+                "grant_id": registration.grant_id,
+                "approval_id": registration.binding.approval_id,
+                "step_digest": registration.binding.step_digest,
+                "first_run": registration.binding.first_run.isoformat(),
+                "interval_seconds": registration.binding.interval_seconds,
+            }
+            if registration.binding.connection_digest is not None:
+                light_record["connection_digest"] = registration.binding.connection_digest
+            record["scheduled_light"] = light_record
+        return record
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ScheduledJob:
@@ -200,15 +398,72 @@ class ScheduledJob:
         if not callback_name:
             if handler_name:
                 callback_name = str(handler_name)
+        if callback_name is not None and not isinstance(callback_name, str):
+            raise ValueError("invalid scheduled callback")
+        raw_binding = data.get("agent_monitor")
+        binding = AgentMonitorBinding(**raw_binding) if raw_binding is not None else None
+        if (callback_name == AGENT_MONITOR_CALLBACK) != (binding is not None):
+            raise ValueError("invalid scheduled monitor binding")
 
         # Parse times
         next_run = _parse_dt(data.get("next_run")) or _parse_dt(next_run_at)
         last_run = _parse_dt(data.get("last_run_at"))
         last_scheduled_run = _parse_dt(data.get("last_scheduled_run"))
 
+        scheduled_light = None
+        raw_light = data.get("scheduled_light")
+        if (callback_name == SCHEDULED_LIGHT_CALLBACK) != (raw_light is not None):
+            raise ValueError("invalid scheduled light binding")
+        if raw_light is not None:
+            legacy_fields = {
+                "owner_user_id",
+                "grant_id",
+                "approval_id",
+                "step_digest",
+                "first_run",
+                "interval_seconds",
+            }
+            if (
+                not isinstance(raw_light, dict)
+                or set(raw_light) not in (legacy_fields, legacy_fields | {"connection_digest"})
+                or ("connection_digest" in raw_light and raw_light["connection_digest"] is None)
+                or (first_run := _parse_dt(raw_light["first_run"])) is None
+            ):
+                raise ValueError("invalid scheduled light binding")
+            light = ScheduledLightBinding(
+                raw_light["approval_id"],
+                raw_light["step_digest"],
+                first_run,
+                raw_light["interval_seconds"],
+                raw_light.get("connection_digest"),
+            )
+            scheduled_light = ScheduledLightRegistration(
+                raw_light["owner_user_id"], raw_light["grant_id"], light
+            )
+            if (
+                job_id != scheduled_light.job_id
+                or schedule != _schedule_from_interval(light.interval_seconds)
+                or (stored_next := _parse_dt(data.get("next_run"))) is None
+                or stored_next.utcoffset() is None
+                or not light.includes(stored_next)
+                or type(data.get("enabled")) is not bool
+                or data.get("workflow_id") is not None
+                or data.get("max_runs") is not None
+                or not data.get("generation")
+            ):
+                raise ValueError("invalid scheduled light occurrence")
+
         # If next_run missing, compute it
         if next_run is None:
             next_run = _calculate_next_run(schedule)
+        if binding is not None and (
+            _parse_dt(data.get("next_run")) is None
+            or next_run.utcoffset() is None
+            or type(data.get("enabled")) is not bool
+            or data.get("workflow_id") is not None
+            or not data.get("generation")
+        ):
+            raise ValueError("invalid scheduled monitor occurrence")
 
         return cls(
             job_id=str(job_id),
@@ -223,11 +478,54 @@ class ScheduledJob:
             callback_name=callback_name,
             workflow_id=data.get("workflow_id"),
             metadata=metadata,
+            deferred_until=_parse_dt(data.get("deferred_until")),
+            last_interrupted_at=_parse_dt(data.get("last_interrupted_at")),
+            agent_monitor=binding,
+            _generation=data.get("generation"),
+            _dispatch_claimed=data.get("dispatch_claimed", False),
+            scheduled_light=scheduled_light,
         )
 
 
 # Backwards-compatible export name used in older code
 JobDefinition = ScheduledJob
+
+
+def task_schedule_statuses(
+    owner: str, jobs: Sequence[ScheduledJob]
+) -> Iterator[tuple[ScheduledJob, bool]]:
+    """Project owned schedule rows against current consent and reviewed drafts."""
+    from rex.proactivity.unattended import UnattendedAuthority
+    from rex.workflow import Workflow
+
+    consent = None
+    for job in jobs:
+        if job.owner_user_id != owner:
+            continue
+        registration = job.scheduled_light
+        enabled = job.enabled
+        if enabled and registration is not None:
+            binding = registration.binding
+            if binding.connection_digest is None:
+                enabled = False
+            else:
+                if consent is None:
+                    consent = UnattendedAuthority().scheduled_light_consent_deadlines(owner)
+                expiry = consent.get((registration.grant_id, binding.digest()))
+                enabled = expiry is not None and job.next_run < expiry
+                if enabled:
+                    try:
+                        Workflow.load_approved_single_step(
+                            binding.approval_id, binding.step_digest, actor_user_id=owner
+                        )
+                    except ValueError:
+                        enabled = False
+        yield job, enabled
+
+
+def scheduler_jobs_path() -> Path:
+    """Locate the shared scheduler store independently of the process directory."""
+    return data_dir() / "scheduler" / "jobs.json"
 
 
 class Scheduler:
@@ -238,9 +536,8 @@ class Scheduler:
     - Manually: call run_due_jobs() periodically.
     - Background: call start() to run due jobs in a daemon thread.
 
-    Note: Workflow triggering is stubbed. If a job has workflow_id but no callback,
-    it will log and return success, leaving actual workflow integration to the
-    workflow runner layer.
+    Execution requires a registered callback. Jobs without a handler retain
+    their pending occurrence with a short recheck delay.
     """
 
     def __init__(
@@ -253,7 +550,7 @@ class Scheduler:
     ) -> None:
         if jobs_file is None and storage_path is not None:
             jobs_file = storage_path
-        self.jobs_file = jobs_file or Path("data/scheduler/jobs.json")
+        self.jobs_file = jobs_file if jobs_file is not None else scheduler_jobs_path()
         self.jobs_file.parent.mkdir(parents=True, exist_ok=True)
 
         self._now = now_func or _utc_now
@@ -261,62 +558,123 @@ class Scheduler:
 
         self._lock = threading.RLock()
         self._jobs: dict[str, ScheduledJob] = {}
+        self._stored_rows: dict[str, dict[str, Any]] = {}
+        self._snapshot: str | None = None
         self._callbacks: dict[str, JobCallback] = {}
+        self._admit_scheduled_light: Callable[[ScheduledJob], bool] | None = None
         self._metrics = SchedulerMetrics()
 
         self._running = False
         self._thread: threading.Thread | None = None
 
-        self._load_jobs()
+        if self.jobs_file.exists():
+            with self.store_transaction(reading=True):
+                pass
 
     # -------------------------
     # Persistence
     # -------------------------
 
-    def _load_jobs(self) -> None:
-        if not self.jobs_file.exists():
-            return
-        try:
-            raw = json.loads(self.jobs_file.read_text(encoding="utf-8"))
-        except Exception as e:
-            logger.error("Failed to read jobs file %s: %s", self.jobs_file, e)
-            return
-
-        # Accept either:
-        # - legacy: {"jobs": [ ... ]}
-        # - newer:  [ ... ]
-        items: list[dict[str, Any]]
-        if isinstance(raw, dict) and isinstance(raw.get("jobs"), list):
-            items = raw["jobs"]
-        elif isinstance(raw, list):
-            items = raw
-        else:
-            items = []
-
-        loaded = 0
+    @contextmanager
+    def store_transaction(self, *, reading: bool = False) -> Iterator[None]:
+        """Hold the shared store lock for a read or a read-check-write operation."""
         with self._lock:
-            self._jobs.clear()
+            try:
+                with file_transaction(self.jobs_file):
+                    self._refresh_jobs()
+                    yield
+            except SchedulerStorageError:
+                raise
+            except OSError as exc:
+                logger.error("Could not access the scheduler store (%s)", type(exc).__name__)
+                raise SchedulerStorageError(reading=reading) from None
+
+    def _refresh_jobs(self) -> None:
+        try:
+            try:
+                snapshot = self.jobs_file.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                snapshot = "[]"
+            if snapshot == self._snapshot:
+                return
+            raw = json.loads(snapshot)
+            # Accept both the legacy object wrapper and the current array.
+            items = raw.get("jobs") if isinstance(raw, dict) else raw
+            if not isinstance(items, list):
+                raise ValueError("invalid scheduler snapshot")
+            jobs: dict[str, ScheduledJob] = {}
+            rows: dict[str, dict[str, Any]] = {}
             for item in items:
                 if not isinstance(item, dict):
-                    continue
+                    raise ValueError("invalid scheduled job")
+                schedule = item.get("schedule")
+                if schedule is not None and not isinstance(schedule, str):
+                    raise ValueError("invalid scheduled job")
+                generation = item.get("generation")
+                if generation is not None and not isinstance(generation, str):
+                    raise ValueError("invalid scheduled job")
+                if not isinstance(item.get("dispatch_claimed", False), bool):
+                    raise ValueError("invalid scheduler claim")
                 job = ScheduledJob.from_dict(item)
-                # Ensure next_run is sane
-                if job.next_run is None:
-                    job.next_run = _calculate_next_run(job.schedule, from_time=self._now())
-                self._jobs[job.job_id] = job
-                loaded += 1
+                if job.job_id in jobs:
+                    raise ValueError("duplicate scheduled job")
+                jobs[job.job_id] = job
+                rows[job.job_id] = item
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            logger.error("Could not load scheduler state (%s)", type(exc).__name__)
+            raise SchedulerStorageError(reading=True) from None
+        for job_id, job in jobs.items():
+            local = self._jobs.get(job_id)
+            if local is not None and local._generation == job._generation:
+                # Preserve local references and only apply changes committed by another writer.
+                if rows[job_id] != self._stored_rows.get(job_id):
+                    vars(local).update(vars(job))
+                jobs[job_id] = local
+        self._jobs = jobs
+        self._stored_rows = rows
+        self._snapshot = snapshot
 
-        logger.info("Loaded %d job(s) from %s", loaded, self.jobs_file)
+    def _write_jobs(self) -> None:
+        rows = {job_id: job.to_dict() for job_id, job in self._jobs.items()}
+        snapshot = json.dumps(list(rows.values()), indent=2)
+        atomic_write_text(self.jobs_file, snapshot)
+        self._stored_rows = deepcopy(rows)
+        self._snapshot = snapshot
 
-    def _save_jobs(self) -> None:
-        with self._lock:
-            payload = [job.to_dict() for job in self._jobs.values()]
-
+    def _save_jobs(self) -> bool:
         try:
-            self.jobs_file.parent.mkdir(parents=True, exist_ok=True)
-            self.jobs_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        except Exception as e:
-            logger.error("Failed to save jobs to %s: %s", self.jobs_file, e)
+            with self.store_transaction():
+                self._write_jobs()
+        except Exception as exc:
+            # Dispatch may already have happened. Keep the settled state in
+            # memory so a write failure does not immediately run it again.
+            logger.error("Could not persist scheduler state (%s)", type(exc).__name__)
+            return False
+        return True
+
+    @contextmanager
+    def _edit_job(self, job_id: str) -> Iterator[ScheduledJob | None]:
+        with self.store_transaction():
+            original = self._jobs.get(job_id)
+            # Keep the original object for any in-flight callback using it.
+            original_fields = vars(original).copy() if original is not None else {}
+            try:
+                yield original
+                if original is not None or job_id in self._jobs:
+                    try:
+                        self._write_jobs()
+                    except Exception as exc:
+                        logger.error(
+                            "Could not persist scheduled job edit (%s)", type(exc).__name__
+                        )
+                        raise SchedulerStorageError() from None
+            except BaseException:
+                if original is None:
+                    self._jobs.pop(job_id, None)
+                else:
+                    vars(original).update(original_fields)
+                    self._jobs[job_id] = original
+                raise
 
     # -------------------------
     # Registration
@@ -331,6 +689,13 @@ class Scheduler:
             self._callbacks[str(name)] = callback
             logger.debug("Registered scheduler callback: %s", name)
 
+    def register_scheduled_light_callback(
+        self, callback: JobCallback, *, check_admission: Callable[[ScheduledJob], bool]
+    ) -> None:
+        with self._lock:
+            self.register_callback(SCHEDULED_LIGHT_CALLBACK, callback)
+            self._admit_scheduled_light = check_admission
+
     @property
     def callbacks(self) -> dict[str, JobCallback]:
         """Expose registered callbacks for compatibility with older tests."""
@@ -340,17 +705,209 @@ class Scheduler:
         """Compatibility wrapper for test suites expecting this method."""
         return _calculate_next_run(schedule, from_time=from_time)
 
+    def _job_now(self, job: ScheduledJob) -> datetime:
+        now = self._now()
+        return now.astimezone(UTC) if job.callback_name in _OWNER_CALLBACKS else _ensure_tz(now)
+
+    def _next_occurrence(self, job: ScheduledJob, now: datetime) -> datetime:
+        after = max(now, job.next_run)
+        if job.scheduled_light is not None:
+            return job.scheduled_light.binding.next_after(after)
+        return _calculate_next_run(job.schedule, from_time=after)
+
+    def monitor_clock(self) -> datetime:
+        return self._now().astimezone(UTC)
+
     def update_next_run(self, job_id: str) -> None:
         """Recalculate and update a job's next_run based on its schedule."""
-        job = self._jobs.get(job_id)
-        if job is None:
-            return
-        job.next_run = _calculate_next_run(job.schedule, from_time=self._now())
-        self._save_jobs()
+        with self._edit_job(job_id) as job:
+            if job is not None:
+                if job.callback_name in _OWNER_CALLBACKS:
+                    raise MonitorScheduleConflict("bound schedules require owner registration")
+                next_run = _calculate_next_run(job.schedule, from_time=self._now())
+                if job.next_run != next_run:
+                    job._dispatch_claimed = False
+                job.next_run = next_run
 
     # -------------------------
     # CRUD
     # -------------------------
+
+    def add_agent_monitor(
+        self,
+        binding: AgentMonitorBinding,
+        *,
+        name: str,
+        interval_seconds: int,
+        check_registration: Callable[[], bool],
+        confirmed_pause: tuple[str, str] | None = None,
+    ) -> ScheduledJob | None:
+        """Persist a Core binding only while its registration authority is current."""
+        if type(interval_seconds) is not int or not 60 <= interval_seconds <= 86400:
+            raise ValueError("monitor interval must be between 60 and 86400 seconds")
+        schedule = _schedule_from_interval(interval_seconds)
+        job_id = str(uuid.uuid4()) if confirmed_pause is None else confirmed_pause[0]
+        with self._edit_job(job_id) as collision:
+            if confirmed_pause is not None:
+                if (
+                    collision is None
+                    or collision.agent_monitor != binding
+                    or collision.schedule != schedule
+                    or self.monitor_pause_revision(collision) != confirmed_pause[1]
+                    or not check_registration()
+                ):
+                    return None
+                # Resume the same schedule with a new occurrence. A callback
+                # from before the pause cannot settle or claim this generation.
+                job = replace(
+                    collision,
+                    enabled=True,
+                    next_run=max(
+                        _calculate_next_run(schedule, from_time=self.monitor_clock()),
+                        collision.next_run + timedelta(microseconds=1),
+                    ),
+                    deferred_until=None,
+                    _generation=uuid.uuid4().hex,
+                    _dispatch_claimed=False,
+                )
+                self._jobs[job_id] = job
+                return job
+            if collision is not None:
+                raise MonitorScheduleConflict("monitor job identity already exists")
+            if not check_registration():
+                return None
+            for existing in self._jobs.values():
+                prior = existing.agent_monitor
+                if prior is None or (prior.owner_user_id, prior.agent_id) != (
+                    binding.owner_user_id,
+                    binding.agent_id,
+                ):
+                    continue
+                if prior == binding and existing.enabled and existing.schedule == schedule:
+                    return existing
+                raise MonitorScheduleConflict(
+                    "remove the existing monitor schedule before registering"
+                )
+            job = ScheduledJob(
+                job_id=job_id,
+                name=name,
+                schedule=schedule,
+                next_run=_calculate_next_run(schedule, from_time=self.monitor_clock()),
+                callback_name=AGENT_MONITOR_CALLBACK,
+                agent_monitor=binding,
+                _generation=uuid.uuid4().hex,
+            )
+            self._jobs[job_id] = job
+        return job
+
+    @staticmethod
+    def monitor_pause_revision(job: ScheduledJob) -> str | None:
+        """Identify the exact paused scheduler record approved for resumption."""
+        if (
+            job.agent_monitor is None
+            or job.enabled
+            or (job.max_runs is not None and job.run_count >= job.max_runs)
+        ):
+            return None
+        record = json.dumps(job.to_dict(), sort_keys=True, ensure_ascii=True)
+        return hashlib.sha256(record.encode("ascii")).hexdigest()
+
+    def monitor_occurrence_is_current(self, occurrence: ScheduledJob) -> bool:
+        """Check the persisted scheduler claim using the stable callback snapshot."""
+        with self.store_transaction(reading=True):
+            job = self._jobs.get(occurrence.job_id)
+            return bool(
+                job is not None
+                and job.enabled
+                and job._dispatch_claimed
+                and job._generation == occurrence._generation
+                and job.agent_monitor is not None
+                and job.agent_monitor == occurrence.agent_monitor
+                and job.next_run == occurrence.next_run
+                and job.schedule == occurrence.schedule
+                and (job.max_runs is None or job.run_count < job.max_runs)
+            )
+
+    def resident_occurrence_is_current(self, occurrence: ScheduledJob) -> bool:
+        """Check a resident callback without waiting under another store's lock."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            with file_transaction(self.jobs_file, timeout=0):
+                self._refresh_jobs()
+                return self._jobs.get(occurrence.job_id) == occurrence
+        except FileLockTimeoutError:
+            return False
+        finally:
+            self._lock.release()
+
+    def add_scheduled_light(
+        self, registration: ScheduledLightRegistration, *, check_registration: Callable[[], bool]
+    ) -> ScheduledJob | None:
+        binding = registration.binding
+        job = ScheduledJob(
+            job_id=registration.job_id,
+            name="Reviewed light schedule",
+            schedule=_schedule_from_interval(binding.interval_seconds),
+            next_run=binding.first_run,
+            callback_name=SCHEDULED_LIGHT_CALLBACK,
+            metadata={"data_scope": "private"},
+            scheduled_light=registration,
+            _generation=uuid.uuid4().hex,
+        )
+        with self._edit_job(job.job_id) as existing:
+            if not check_registration():
+                return None
+            if self.monitor_clock() >= binding.first_run:
+                raise ValueError("The approved first run must still be in the future")
+            if existing is not None:
+                if existing.scheduled_light == registration and existing.enabled:
+                    job = replace(existing)
+                else:
+                    raise MonitorScheduleConflict("The scheduled light registration already exists")
+            else:
+                for prior in self._jobs.values():
+                    if (
+                        prior.scheduled_light is not None
+                        and prior.scheduled_light.owner_user_id == registration.owner_user_id
+                        and prior.scheduled_light.binding.approval_id == binding.approval_id
+                    ):
+                        raise MonitorScheduleConflict("Remove the previous light schedule first")
+                self._jobs[job.job_id] = job
+            expected = replace(job, metadata=job.metadata.copy())
+        saved = self.get_job(job.job_id)
+        if saved != expected:
+            raise SchedulerStorageError()
+        return saved
+
+    def light_occurrence_is_current(self, occurrence: ScheduledJob, *, for_dispatch: bool) -> bool:
+        """Match the current persisted claim to the exact callback and approved cadence."""
+        with self.store_transaction(reading=True):
+            job = self._jobs.get(occurrence.job_id)
+            return bool(
+                job is not None
+                and job.enabled
+                and job._dispatch_claimed
+                and job._generation == occurrence._generation
+                and job.callback_name == SCHEDULED_LIGHT_CALLBACK
+                and self._stored_rows.get(job.job_id) == job.to_dict()
+                and job.scheduled_light is not None
+                and job.scheduled_light == occurrence.scheduled_light
+                and job.next_run == occurrence.next_run
+                and job.schedule == occurrence.schedule
+                and (
+                    not for_dispatch
+                    or job.next_run
+                    <= self.monitor_clock()
+                    < job.next_run + _LIGHT_OCCURRENCE_WINDOW
+                )
+            )
+
+    def _insert_job(self, job: ScheduledJob) -> None:
+        with self._edit_job(job.job_id) as existing:
+            if existing is not None and existing.callback_name in _OWNER_CALLBACKS:
+                raise MonitorScheduleConflict("bound job identity already exists")
+            self._jobs[job.job_id] = job
 
     def add_job(
         self,
@@ -404,11 +961,12 @@ class Scheduler:
                 max_runs=None,
                 run_count=0,
                 metadata=dict(metadata),
+                _generation=uuid.uuid4().hex,
             )
 
-            with self._lock:
-                self._jobs[job.job_id] = job
-            self._save_jobs()
+            if job.callback_name in _OWNER_CALLBACKS:
+                raise MonitorScheduleConflict("bound schedules require owner registration")
+            self._insert_job(job)
             return job
 
         # New style kwargs
@@ -434,46 +992,60 @@ class Scheduler:
             max_runs=max_runs,
             run_count=0,
             metadata=dict(metadata),
+            _generation=uuid.uuid4().hex,
         )
 
-        with self._lock:
-            self._jobs[job.job_id] = job
-        self._save_jobs()
+        if job.callback_name in _OWNER_CALLBACKS:
+            raise MonitorScheduleConflict("bound schedules require owner registration")
+        self._insert_job(job)
         return job
 
     def remove_job(self, job_id: str) -> bool:
-        with self._lock:
-            existed = job_id in self._jobs
-            if existed:
+        with self._edit_job(job_id) as job:
+            if job is not None:
                 del self._jobs[job_id]
-        if existed:
-            self._save_jobs()
-        return existed
+        return job is not None
 
     def list_jobs(self) -> list[ScheduledJob]:
-        with self._lock:
+        with self.store_transaction(reading=True):
             return list(self._jobs.values())
 
     def get_job(self, job_id: str) -> ScheduledJob | None:
-        with self._lock:
+        with self.store_transaction(reading=True):
             return self._jobs.get(job_id)
 
     def find_job_by_name(self, name: str) -> ScheduledJob | None:
-        with self._lock:
+        with self.store_transaction(reading=True):
             for job in self._jobs.values():
                 if job.name == name:
                     return job
         return None
 
     def update_job(self, job_id: str, **updates: Any) -> ScheduledJob | None:
-        with self._lock:
-            job = self._jobs.get(job_id)
+        with self._edit_job(job_id) as job:
             if not job:
                 return None
 
-            # Apply updates conservatively to known fields
+            if (job.callback_name in _OWNER_CALLBACKS and updates != {"enabled": False}) or (
+                isinstance(callback := updates.get("callback_name"), str)
+                and callback in _OWNER_CALLBACKS
+            ):
+                raise MonitorScheduleConflict("bound schedules require owner registration")
+            previous_occurrence = (job.schedule, job.next_run, job.callback_name, job.workflow_id)
+            # Apply updates conservatively to known public fields.
             for key, value in updates.items():
-                if not hasattr(job, key):
+                if (
+                    key.startswith("_")
+                    or key
+                    in {
+                        "agent_monitor",
+                        "scheduled_light",
+                        "deferred_until",
+                        "job_id",
+                        "last_interrupted_at",
+                    }
+                    or not hasattr(job, key)
+                ):
                     continue
                 if key in {"next_run", "last_run_at"} and isinstance(value, str):
                     parsed = _parse_dt(value)
@@ -485,8 +1057,16 @@ class Scheduler:
             # If schedule changed, recompute next_run from now
             if "schedule" in updates:
                 job.next_run = _calculate_next_run(job.schedule, from_time=self._now())
+            if {"schedule", "next_run", "next_run_at", "callback_name"} & updates.keys():
+                job.deferred_until = None
+            if previous_occurrence != (
+                job.schedule,
+                job.next_run,
+                job.callback_name,
+                job.workflow_id,
+            ):
+                job._dispatch_claimed = False
 
-        self._save_jobs()
         return job
 
     # -------------------------
@@ -505,100 +1085,239 @@ class Scheduler:
         - If force or manual, ignore enabled and max_runs checks.
         - Otherwise, skip if disabled or max_runs reached.
         """
-        with self._lock:
+        return self._run_job(job_id, bypass=bool(force or manual), require_due=False)
+
+    def _run_job(
+        self,
+        job_id: str,
+        *,
+        bypass: bool,
+        require_due: bool,
+        agent_monitors_only: bool = False,
+        owner_automation_only: bool = False,
+    ) -> bool:
+        # Management can still edit jobs during a callback. Competing runners
+        # cannot simultaneously dispatch the same job, even in another process.
+        digest = hashlib.sha256(job_id.encode("utf-8")).hexdigest()
+        lease = self.jobs_file.with_name(f"{self.jobs_file.name}.running-{digest}")
+        if holds_file_transaction(lease):
+            return False
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(file_transaction(lease, timeout=0))
+            except FileLockTimeoutError:
+                return False
+            except OSError as exc:
+                logger.error("Could not claim scheduled job (%s)", type(exc).__name__)
+                raise SchedulerStorageError() from None
+            return self._run_claimed_job(
+                job_id,
+                bypass=bypass,
+                require_due=require_due,
+                agent_monitors_only=agent_monitors_only,
+                owner_automation_only=owner_automation_only,
+            )
+
+    def _run_claimed_job(
+        self,
+        job_id: str,
+        *,
+        bypass: bool,
+        require_due: bool,
+        agent_monitors_only: bool = False,
+        owner_automation_only: bool = False,
+    ) -> bool:
+        with self.store_transaction():
             job = self._jobs.get(job_id)
             if not job:
-                logger.warning("Job not found: %s", job_id)
+                if not require_due:
+                    logger.warning("Scheduled job was not found")
                 return False
-
-            bypass = bool(force or manual)
+            if not job._matches_due_scope(
+                agent_monitors_only=agent_monitors_only, owner_automation_only=owner_automation_only
+            ):
+                return False
+            resident = job._is_resident_maintenance()
+            if job.callback_name in _RESIDENT_CALLBACKS and not resident:
+                return False
+            if (job.callback_name in _OWNER_CALLBACKS or resident) and (
+                not require_due or job.callback_name not in self._callbacks
+            ):
+                return False
+            now = self._job_now(job)
+            scheduled_for = _ensure_tz(job.next_run)
+            if require_due and scheduled_for > now:
+                return False
+            if job.deferred_until is not None and now < job.deferred_until:
+                return False
 
             if not bypass:
                 if not job.enabled:
                     return False
                 if job.max_runs is not None and job.run_count >= job.max_runs:
                     return False
-                scheduled_for = _ensure_tz(job.next_run)
                 if job.last_scheduled_run and _ensure_tz(job.last_scheduled_run) == scheduled_for:
-                    logger.info(
-                        "Skipping job %s: already ran for scheduled time %s",
-                        job.job_id,
-                        scheduled_for.isoformat(),
-                    )
+                    logger.info("Skipping an already settled scheduled occurrence")
                     return False
-            else:
-                scheduled_for = _ensure_tz(job.next_run)
-
+            if job._dispatch_claimed and job.agent_monitor is None:
+                # The lease is now ours. The previous runner did not settle this
+                # occurrence, so its outcome is unknown and it must not replay.
+                with self._edit_job(job_id):
+                    job._dispatch_claimed = False
+                    job.deferred_until = None
+                    job.last_interrupted_at = now
+                    job.next_run = self._next_occurrence(job, now)
+                logger.warning("An interrupted scheduled occurrence was skipped")
+                return False
             callback_name = job.callback_name
+            callback = self._callbacks.get(callback_name) if callback_name else None
+            if callback is None:
+                logger.warning("Scheduled occurrence has no registered handler")
+                job.deferred_until = now + _DEFERRED_RECHECK
+                self._save_jobs()
+                return False
+            if job.scheduled_light is not None:
+                if now >= scheduled_for + _LIGHT_OCCURRENCE_WINDOW:
+                    with self._edit_job(job_id):
+                        job.next_run = self._next_occurrence(job, now)
+                        job.deferred_until = None
+                    return False
+                admit = self._admit_scheduled_light
+                candidate = replace(job, metadata={})
+                if admit is None or not admit(candidate):
+                    return False
+                self._refresh_jobs()
+                if (
+                    self._jobs.get(job_id) is not job
+                    or not job.enabled
+                    or job._dispatch_claimed
+                    or job.scheduled_light != candidate.scheduled_light
+                    or job.next_run != scheduled_for
+                    or self._job_now(job) >= scheduled_for + _LIGHT_OCCURRENCE_WINDOW
+                ):
+                    return False
+            if not job._dispatch_claimed:
+                with self._edit_job(job_id):
+                    job._dispatch_claimed = True
+            # Bound monitors consult the Agent Runtime journal. The scheduler
+            # flag alone cannot establish that their execution was admitted.
+            occurrence = replace(job, metadata=job.metadata.copy())
 
-        # Execute outside lock
+        return self._dispatch_job(job, occurrence, callback, bypass=bypass)
+
+    def _dispatch_job(
+        self,
+        job: ScheduledJob,
+        occurrence: ScheduledJob,
+        callback: JobCallback,
+        *,
+        bypass: bool,
+    ) -> bool:
+        # Keep the dispatched occurrence stable while the schedule can be edited.
+        job_id = occurrence.job_id
+        scheduled_for = _ensure_tz(occurrence.next_run)
+        callback_name = occurrence.callback_name
+        workflow_id = occurrence.workflow_id
+        schedule = occurrence.schedule
         ok = True
+        deferred = False
+        interrupted = False
+        persisted = True
         try:
-            if callback_name and callback_name in self._callbacks:
-                self._callbacks[callback_name](job)
-            elif job.workflow_id:
-                logger.info(
-                    "Job %s would trigger workflow %s (integration stub)",
-                    job.job_id,
-                    job.workflow_id,
-                )
-            else:
-                logger.warning("Job %s has no callback_name or workflow_id", job.job_id)
-        except Exception as e:
+            callback(occurrence)
+        except ScheduledJobDeferred:
+            deferred = True
+        except ScheduledJobInterrupted:
+            interrupted = True
+            logger.warning("Scheduled occurrence ended without an available result")
+        except Exception as exc:
             ok = False
-            logger.error("Error running job %s: %s", job_id, e, exc_info=True)
+            logger.error("Scheduled callback failed (%s)", type(exc).__name__)
 
-        # Update job timing and counts
-        with self._lock:
-            now = _ensure_tz(self._now())
-            job.last_run_at = now
-            if not bypass:
-                job.last_scheduled_run = scheduled_for
-            job.run_count += 1
-            base_time = now
-            if scheduled_for and now <= scheduled_for:
-                base_time = scheduled_for
-            job.next_run = _calculate_next_run(job.schedule, from_time=base_time)
-            self._metrics.total_runs += 1
-            if ok:
-                self._metrics.successful_runs += 1
-                self._metrics.last_run_at = now
-            else:
-                self._metrics.failed_runs += 1
-                self._metrics.last_failure_at = now
+        with self.store_transaction():
+            # An old callback cannot settle an occurrence that was replaced.
+            current = (
+                self._jobs.get(job_id) is job
+                and job._dispatch_claimed
+                and job._generation == occurrence._generation
+                and job.callback_name == callback_name
+                and job.workflow_id == workflow_id
+                and job.agent_monitor == occurrence.agent_monitor
+                and job.scheduled_light == occurrence.scheduled_light
+                and job.schedule == schedule
+                and _ensure_tz(job.next_run) == scheduled_for
+            )
+            if callback_name in _OWNER_CALLBACKS and (not current or not job.enabled):
+                interrupted = True
+            now = self._job_now(occurrence)
+            if current:
+                job._dispatch_claimed = False
+                if deferred:
+                    job.deferred_until = now + _DEFERRED_RECHECK
+                else:
+                    job.deferred_until = None
+                    if interrupted:
+                        job.last_interrupted_at = now
+                    else:
+                        job.last_run_at = now
+                    if not bypass:
+                        job.last_scheduled_run = scheduled_for
+                    job.run_count += 1
+                    job.next_run = self._next_occurrence(job, now)
+                persisted = self._save_jobs()
+            if not deferred:
+                self._metrics.total_runs += 1
+                # Legacy callers receive callback completion even after an edit.
+                # Metrics require settlement of the original occurrence.
+                if interrupted or not current or not persisted:
+                    self._metrics.interrupted_runs += 1
+                elif ok:
+                    self._metrics.successful_runs += 1
+                    self._metrics.last_run_at = now
+                else:
+                    self._metrics.failed_runs += 1
+                    self._metrics.last_failure_at = now
 
-        self._save_jobs()
-        return ok
+        return ok and not deferred and not interrupted and persisted
 
-    def run_due_jobs(self) -> list[str]:
+    def run_due_jobs(
+        self, *, agent_monitors_only: bool = False, owner_automation_only: bool = False
+    ) -> list[str]:
         """Run all jobs whose next_run is due. Returns list of job_ids that were executed."""
-        now = _ensure_tz(self._now())
-        due: list[str] = []
-
-        with self._lock:
-            jobs_snapshot = list(self._jobs.values())
-
-        for job in jobs_snapshot:
-            if not job.enabled:
-                continue
-            if job.max_runs is not None and job.run_count >= job.max_runs:
-                continue
-            if _ensure_tz(job.next_run) <= now:
-                if self.run_job(job.job_id):
-                    due.append(job.job_id)
-
-        return due
+        with self.store_transaction(reading=True):
+            job_ids = [
+                job_id
+                for job_id, job in self._jobs.items()
+                if job.enabled
+                and job._matches_due_scope(
+                    agent_monitors_only=agent_monitors_only,
+                    owner_automation_only=owner_automation_only,
+                )
+                and _ensure_tz(job.next_run) <= self._job_now(job)
+                and (job.deferred_until is None or job.deferred_until <= self._job_now(job))
+                and (job.max_runs is None or job.run_count < job.max_runs)
+            ]
+        return [
+            job_id
+            for job_id in job_ids
+            if self._run_job(
+                job_id,
+                bypass=False,
+                require_due=True,
+                agent_monitors_only=agent_monitors_only,
+                owner_automation_only=owner_automation_only,
+            )
+        ]
 
     def get_metrics(self) -> dict[str, Any]:
         """Return scheduler metrics and queue depth."""
-        with self._lock:
-            now = _ensure_tz(self._now())
+        with self.store_transaction(reading=True):
             due_jobs = [
                 job
                 for job in self._jobs.values()
                 if job.enabled
                 and (job.max_runs is None or job.run_count < job.max_runs)
-                and _ensure_tz(job.next_run) <= now
+                and _ensure_tz(job.next_run) <= self._job_now(job)
             ]
             return {
                 "total_jobs": len(self._jobs),
@@ -607,6 +1326,7 @@ class Scheduler:
                 "total_runs": self._metrics.total_runs,
                 "successful_runs": self._metrics.successful_runs,
                 "failed_runs": self._metrics.failed_runs,
+                "interrupted_runs": self._metrics.interrupted_runs,
                 "last_run_at": (
                     self._metrics.last_run_at.isoformat() if self._metrics.last_run_at else None
                 ),
@@ -673,4 +1393,12 @@ def set_scheduler(scheduler: Scheduler) -> None:
         _SCHEDULER = scheduler
 
 
-__all__ = ["ScheduledJob", "JobDefinition", "Scheduler", "get_scheduler", "set_scheduler"]
+__all__ = [
+    "ScheduledJob",
+    "JobDefinition",
+    "Scheduler",
+    "SchedulerStorageError",
+    "get_scheduler",
+    "scheduler_jobs_path",
+    "set_scheduler",
+]

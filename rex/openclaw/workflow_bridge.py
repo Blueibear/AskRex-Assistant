@@ -116,6 +116,10 @@ class WorkflowBridge:
         """
         return self._runner.run()
 
+    def resume(self) -> RunResult:
+        """Resume through the canonical workflow approval and dispatch gate."""
+        return self._runner.resume()
+
     def dry_run(self) -> DryRunResult:
         """Preview workflow execution without making changes.
 

@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from rex.identity import validate_user_id
 from rex.runtime_paths import household_data_path
 
 # ---------------------------------------------------------------------------
@@ -24,7 +27,8 @@ from rex.runtime_paths import household_data_path
 # ---------------------------------------------------------------------------
 
 NotificationPriority = Literal["low", "medium", "high", "critical"]
-NotificationChannel = Literal["desktop", "digest", "sms", "email"]
+NotificationChannel = Literal["desktop", "digest", "sms", "email", "inbox"]
+_SCHEMA_LOCK_TIMEOUT_SECONDS = 15
 
 # ---------------------------------------------------------------------------
 # Notification model
@@ -87,7 +91,8 @@ CREATE TABLE IF NOT EXISTS notifications (
     created_at        TEXT NOT NULL,
     delivered_at      TEXT,
     read_at           TEXT,
-    escalation_due_at TEXT
+    escalation_due_at TEXT,
+    owner_user_id     TEXT NOT NULL
 )
 """
 
@@ -136,81 +141,167 @@ class NotificationStore:
 
     Args:
         db_path: Explicit SQLite path. Defaults to the household runtime store.
+        owner_user_id: Validated recipient from the trusted caller's context.
     """
 
-    def __init__(self, db_path: Path | None = None) -> None:
+    def __init__(self, db_path: Path | None = None, *, owner_user_id: str) -> None:
+        self._owner_user_id = validate_user_id(owner_user_id)
         self._db_path = (
             Path(db_path) if db_path is not None else household_data_path("notifications.db")
         )
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as con:
+        with self._connect(timeout=_SCHEMA_LOCK_TIMEOUT_SECONDS) as con:
+            schema = con.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE "
+                "(type = 'table' AND name IN ('notifications', 'notifications_quarantine')) "
+                "OR (type = 'index' AND name = 'idx_notifications_owner_unread' "
+                "AND tbl_name = 'notifications')"
+            ).fetchone()
+            if schema[0] == 3:
+                unowned = con.execute(
+                    "SELECT 1 FROM notifications WHERE owner_user_id IS NULL LIMIT 1"
+                ).fetchone()
+                if unowned is None:
+                    # An initialized inbox can open while a delivery writer holds its transaction.
+                    return
+            con.execute("BEGIN IMMEDIATE")
             con.execute(_CREATE_TABLE)
+            columns = {column[1] for column in con.execute("PRAGMA table_info(notifications)")}
+            if "owner_user_id" not in columns:
+                con.execute("ALTER TABLE notifications ADD COLUMN owner_user_id TEXT")
+            # Preserve unowned history outside the delivery and read paths.
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS notifications_quarantine AS "
+                "SELECT * FROM notifications WHERE 0"
+            )
+            con.execute(
+                "INSERT INTO notifications_quarantine "
+                "SELECT * FROM notifications WHERE owner_user_id IS NULL"
+            )
+            con.execute("DELETE FROM notifications WHERE owner_user_id IS NULL")
+            con.execute(
+                "CREATE INDEX IF NOT EXISTS idx_notifications_owner_unread "
+                "ON notifications (owner_user_id, read_at, created_at, id)"
+            )
 
-    def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self._db_path)
+    @contextmanager
+    def _connect(self, *, timeout: float = 5) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self._db_path, timeout=timeout)) as con, con:
+            yield con
 
-    def add(self, notification: Notification) -> None:
+    def add(self, notification: Notification, *, skip_duplicate: bool = False) -> None:
         """Persist *notification* to the store.
+
+        With *skip_duplicate*, retain the first row for this ID, including
+        its timestamps and read state.
 
         Raises:
             sqlite3.IntegrityError: If a notification with the same ``id``
-                already exists.
+                already exists and *skip_duplicate* is false.
         """
+        conflict = "ON CONFLICT (id) DO NOTHING" if skip_duplicate else ""
         with self._connect() as con:
             con.execute(
-                """
+                f"""
                 INSERT INTO notifications
                     (id, title, body, source, priority, channel,
                      digest_eligible, quiet_hours_exempt, created_at,
-                     delivered_at, read_at, escalation_due_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     delivered_at, read_at, escalation_due_at, owner_user_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                {conflict}
                 """,
-                _to_row(notification),
+                (*_to_row(notification), self._owner_user_id),
             )
 
     def upsert(self, notification: Notification) -> None:
-        """Insert or replace *notification* in the store.
-
-        Unlike :meth:`add`, this silently overwrites an existing record with
-        the same ``id`` rather than raising.
-        """
+        """Insert or replace an owner's notification, preserving its first read."""
         with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            existing = con.execute(
+                "SELECT owner_user_id, read_at FROM notifications WHERE id = ?",
+                (notification.id,),
+            ).fetchone()
+            if existing is not None:
+                if existing[0] != self._owner_user_id:
+                    raise sqlite3.IntegrityError("notification ID is unavailable")
+                if existing[1] is not None:
+                    notification = notification.model_copy(
+                        update={"read_at": datetime.fromisoformat(existing[1])}
+                    )
             con.execute(
                 """
                 INSERT OR REPLACE INTO notifications
                     (id, title, body, source, priority, channel,
                      digest_eligible, quiet_hours_exempt, created_at,
-                     delivered_at, read_at, escalation_due_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     delivered_at, read_at, escalation_due_at, owner_user_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                _to_row(notification),
+                (*_to_row(notification), self._owner_user_id),
             )
 
     def get_unread(self) -> list[Notification]:
-        """Return all notifications where ``read_at`` is ``NULL``.
+        """Return unread notifications for this owner.
 
         Results are ordered by ``created_at`` ascending (oldest first).
         """
         with self._connect() as con:
             rows = con.execute(
-                "SELECT * FROM notifications WHERE read_at IS NULL ORDER BY created_at ASC"
+                "SELECT * FROM notifications WHERE owner_user_id = ? AND read_at IS NULL "
+                "ORDER BY created_at ASC, id ASC",
+                (self._owner_user_id,),
             ).fetchall()
         return [_from_row(row) for row in rows]
 
-    def mark_read(self, notification_id: str) -> None:
-        """Set ``read_at`` to the current UTC time for *notification_id*.
+    def get(self, notification_id: str) -> Notification | None:
+        """Return this owner's notification, or ``None`` (absent or foreign)."""
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT * FROM notifications WHERE id = ? AND owner_user_id = ?",
+                (notification_id, self._owner_user_id),
+            ).fetchone()
+        return None if row is None else _from_row(row)
 
-        Does nothing if the ID does not exist.
+    def list_page(self, *, limit: int, before: tuple[str, str] | None = None) -> list[Notification]:
+        """Return up to *limit* of this owner's notifications, newest first.
+
+        ``before`` is the ``(created_at isoformat, id)`` of the last row of the
+        previous page; ordering by both keeps pages stable for equal times.
+        """
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError("limit must be between 1 and 200")
+        query = "SELECT * FROM notifications WHERE owner_user_id = ?"
+        params: list[object] = [self._owner_user_id]
+        if before is not None:
+            query += " AND (created_at < ? OR (created_at = ? AND id < ?))"
+            params.extend([before[0], before[0], before[1]])
+        query += " ORDER BY created_at DESC, id DESC LIMIT ?"
+        params.append(limit)
+        with self._connect() as con:
+            rows = con.execute(query, params).fetchall()
+        return [_from_row(row) for row in rows]
+
+    def mark_read(self, notification_id: str) -> bool:
+        """Set ``read_at`` for this owner's *notification_id* if unread.
+
+        Returns whether the notification exists for this owner and is read
+        afterwards. An already-read notification keeps its original time.
         """
         now = datetime.now(UTC).isoformat()
         with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
             con.execute(
-                "UPDATE notifications SET read_at = ? WHERE id = ?",
-                (now, notification_id),
+                "UPDATE notifications SET read_at = ? "
+                "WHERE id = ? AND owner_user_id = ? AND read_at IS NULL",
+                (now, notification_id, self._owner_user_id),
             )
+            row = con.execute(
+                "SELECT read_at FROM notifications WHERE id = ? AND owner_user_id = ?",
+                (notification_id, self._owner_user_id),
+            ).fetchone()
+        return row is not None and row[0] is not None
 
     def update(self, notification: Notification) -> None:
-        """Overwrite all mutable fields for the matching ``id``.
+        """Update mutable fields for the matching ``id``, preserving its first read.
 
         Does nothing if the ID does not exist.
         """
@@ -227,9 +318,9 @@ class NotificationStore:
                     quiet_hours_exempt = ?,
                     created_at = ?,
                     delivered_at = ?,
-                    read_at = ?,
+                    read_at = COALESCE(read_at, ?),
                     escalation_due_at = ?
-                WHERE id = ?
+                WHERE id = ? AND owner_user_id = ?
                 """,
                 (
                     notification.title,
@@ -248,6 +339,7 @@ class NotificationStore:
                         else None
                     ),
                     notification.id,
+                    self._owner_user_id,
                 ),
             )
 

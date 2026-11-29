@@ -97,7 +97,9 @@ def _create_flask_app(ui_enabled: bool = True) -> Any:
     from rex.history_store import HistoryStore
 
     app = Flask(__name__, static_folder=None)
-    app.secret_key = "rex-gui-local"  # local-only; not security-sensitive
+    # A process-local session key is sufficient for this developer-only app and
+    # avoids shipping a reusable signing key in source.
+    app.secret_key = secrets.token_urlsafe(32)
     app.config["SETUP_TOKEN"] = secrets.token_urlsafe(32)
     data_dir = household_data_dir()
     history_store = HistoryStore(db_path=data_dir / "history.db")
@@ -112,16 +114,17 @@ def _generate_reply(user_text: str, *, user_id: str) -> str:
 
     from rex.assistant import Assistant
     from rex.identity import validate_user_id
+    from rex.runtime.foreground import track_runtime_foreground
     from rex.runtime.invocation import turn_invocation
     from rex.runtime.turn import TurnSource
 
-    assistant = Assistant(user_id=validate_user_id(user_id))
-
-    async def _run() -> str:
+    async def _run(assistant: Assistant) -> str:
         with turn_invocation(TurnSource.API):
             return str(await assistant.generate_reply(user_text))
 
-    return asyncio.run(_run())
+    owner = validate_user_id(user_id)
+    with track_runtime_foreground():
+        return asyncio.run(_run(Assistant(user_id=owner)))
 
 
 def _open_browser(host: str, port: int) -> None:
