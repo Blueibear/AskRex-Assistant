@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/Blueibear/AskRex-Assistant/actions/workflows/ci.yml"><img src="https://github.com/Blueibear/AskRex-Assistant/actions/workflows/ci.yml/badge.svg?branch=master" alt="Continuous integration status"></a>
-  <a href="INSTALL.md"><img src="https://img.shields.io/badge/Python-3.11-blue" alt="Python 3.11"></a>
+  <a href="INSTALL.md"><img src="https://img.shields.io/badge/python-3.11-blue" alt="Python 3.11"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green" alt="MIT license"></a>
 </p>
 
@@ -18,33 +18,22 @@
 
 Use a local model with LM Studio or Ollama, or configure an optional cloud provider. AskRex combines text chat, Hold to Talk, and a Python CLI with permissions and verification for actions such as controlling Home Assistant. Windows is the primary desktop target.
 
-[Quick start](#quick-start) | [Project status](#current-status) | [Roadmap](#roadmap) | [Contributing](#contributing)
+## Table of Contents
 
-## What you can do with AskRex
+- [Getting Started](#getting-started)
+- [Features](#features)
+- [Current Status](#current-status)
+- [Requirements](#requirements)
+- [Roadmap](#roadmap)
+- [Development](#development)
+- [Contributing](#contributing)
+- [License](#license)
 
-- **Local chat.** Use a model on your computer for everyday questions. Try asking AskRex to summarize a short piece of text after connecting your model.
-- **Hands-on voice.** Use Hold to Talk for a voice turn. Speech recognition, speech synthesis, and model inference can run locally when their dependencies are configured. Wake-word operation is beta.
-- **Tools and automations.** Connect Home Assistant and start with a read-only request, such as checking whether a light is on. Sensitive actions require confirmation. Action results distinguish verified outcomes from attempts that could not be verified.
-- **Personal workflows.** Explore timers, reminders, and memory from the supported interfaces. Email, calendar, and other integrations have different levels of support. Check the [integration status](INTEGRATIONS_STATUS.md) before configuring them.
-
-## Current status
-
-AskRex is in active development. This repository contains the Python core, the Electron desktop interface, and the backend for a companion iPhone app.
-
-| Area | What to expect |
-| --- | --- |
-| Windows desktop | Electron is the main user interface. Review builds use a managed Python runtime. A signed public installer and physical audio acceptance remain release gates. |
-| Text and voice | Source workflows support text chat and Hold to Talk. Microphone and speaker behavior depends on the machine and audio configuration. |
-| Providers and integrations | Local and optional cloud providers are configurable. Cloud and service integrations need their own credentials and live validation. See [supported and experimental integrations](INTEGRATIONS_STATUS.md). |
-| iPhone companion | The gateway and companion are in development. Signed builds, pairing on a physical iPhone, and end-to-end device testing remain open. |
-
-The [surface inventory](SURFACE-CLASSIFICATION.md) lists supported, developer-only, and legacy entry points. [Security and reporting](SECURITY.md) covers credential handling and private vulnerability disclosure.
-
-## Quick start
+## Getting Started
 
 For a first look from source, start with **text chat**. You need Python 3.11 and a configured model. The developer desktop also needs Node.js and npm. See the [installation guide](INSTALL.md) for OS-specific setup, voice and GPU dependencies, and Windows packaging.
 
-1. [Clone the repository and install into a Python 3.11 virtual environment](INSTALL.md#source--developer-quick-start).
+1. Clone the repository and follow the [installation guide](INSTALL.md). Use `install.ps1` on Windows or `install.sh` on macOS/Linux for the source setup; the guide explains supported profiles and prerequisites.
 2. Choose a model provider in the desktop app or your local configuration. If you use LM Studio, load a model and start its local OpenAI-compatible server. If you use Ollama, start its server and make an installed model available.
 3. With the virtual environment active, run a setup check and try a short text prompt.
 
@@ -57,11 +46,41 @@ For a first look from source, start with **text chat**. You need Python 3.11 and
 
    ```powershell
    cd gui
-   npm.cmd install
+   npm.cmd ci
    npm.cmd run dev
    ```
 
-See the [Windows quickstart](README.windows.md), [CLI quick reference](docs/QUICK_REFERENCE.md), and [advanced installation guide](docs/advanced-install.md) for more paths.
+See the [Windows quickstart](README.windows.md) and [CLI quick reference](docs/QUICK_REFERENCE.md) for more paths.
+
+> **Windows voice runtime**: The packaged Voice profile uses a managed runtime with a validated CPU audio/ML stack. Do not modify that runtime in place.
+>
+> **Advanced / Developer Install**: See the [advanced installation guide](docs/advanced-install.md) for source voice workflows, GPU/CUDA dependencies, and other developer installation paths.
+
+## Features
+
+- **Local chat.** Use a model on your computer for everyday questions. Try asking AskRex to summarize a short piece of text after connecting your model.
+- **Hands-on voice.** Use Hold to Talk for a voice turn. Speech recognition, speech synthesis, and model inference can run locally when their dependencies are configured. Wake-word operation is beta.
+- **Tools and automations.** Connect Home Assistant and start with a read-only request, such as checking whether a light is on. Sensitive actions require confirmation. Action results distinguish verified outcomes from attempts that could not be verified.
+- **Personal workflows.** Explore timers, reminders, and memory from the supported interfaces. Email, calendar, and other integrations have different levels of support. Check the [integration status](INTEGRATIONS_STATUS.md) before configuring them.
+
+## Current Status
+
+AskRex is in active development. This repository contains the Python core, the Electron desktop interface, and the backend for a companion iPhone app.
+
+| Area | What to expect |
+| --- | --- |
+| Windows desktop | Electron is the main user interface. Review builds use a managed Python runtime. A signed public installer and physical audio acceptance remain release gates. |
+| Text and voice | Source workflows support text chat and Hold to Talk. Microphone and speaker behavior depends on the machine and audio configuration. |
+| Providers and integrations | Local and optional cloud providers are configurable. Cloud and service integrations need their own credentials and live validation. See [supported and experimental integrations](INTEGRATIONS_STATUS.md). |
+| iPhone companion | The gateway and companion are in development. Signed builds, pairing on a physical iPhone, and end-to-end device testing remain open. |
+
+The [surface inventory](SURFACE-CLASSIFICATION.md) lists supported, developer-only, and legacy entry points. [Security and reporting](SECURITY.md) covers credential handling and private vulnerability disclosure.
+
+## Requirements
+
+- Python 3.11 for source development; Node.js and npm for the developer desktop.
+- A configured local or optional cloud model provider.
+- A working microphone and speakers for voice features. See [installation requirements](INSTALL.md) for the supported setup.
 
 ## Roadmap
 
@@ -76,6 +95,30 @@ The first goal is a dependable personal pilot on Windows. These are development 
 | Extensibility | Governed tools and agents, optional Model Context Protocol (MCP) integrations, and clearer evidence for what succeeded. |
 
 Read the [full build roadmap](docs/planning/source-of-truth/REX_Unified_Build_Spec_UPDATED.md#23-recommended-build-roadmap) for dependencies and longer-term work.
+
+## Development
+
+See [Contributing](#contributing) and the [surface inventory](SURFACE-CLASSIFICATION.md) before working on a runtime or integration. The following reference guides keep technical detail outside the main setup flow.
+
+## Configuration
+
+See [environment variables](docs/environment-variables.md) for configuration and credentials.
+
+## Usage
+
+See the [usage guide](docs/usage.md) for text, voice, and supported workflows.
+
+## Docker
+
+See the [Docker guide](docs/docker.md) for container-based developer workflows.
+
+## Memory
+
+See [memory and user profiles](docs/memory.md) for storage and voice profile details.
+
+## Troubleshooting
+
+See the [troubleshooting guide](docs/troubleshooting.md) for setup, audio, and GPU issues.
 
 ## Contributing
 
