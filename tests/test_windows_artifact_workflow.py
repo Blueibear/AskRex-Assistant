@@ -13,7 +13,7 @@ def test_windows_artifact_workflow_exercises_installed_release() -> None:
     for required in (
         "runs-on: windows-latest",
         'python-version: "3.11.9"',
-        'node-version: "20.19.1"',
+        'node-version: "24.22.1"',
         "Validate PowerShell artifact scripts",
         "npm ci",
         "python -m build --wheel",
@@ -25,6 +25,26 @@ def test_windows_artifact_workflow_exercises_installed_release() -> None:
         "askrex-windows-smoke-diagnostics",
     ):
         assert required in workflow
+
+
+def test_managed_runtime_extracts_verified_archive_with_framework_zip_api() -> None:
+    builder = (ROOT / "scripts/build_managed_python_runtime.ps1").read_text(encoding="utf-8")
+    assert "Add-Type -AssemblyName System.IO.Compression.FileSystem" in builder
+    extract = "[System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $runtimePath)"
+    assert extract in builder
+    assert builder.index("if ($actualHash -ne $lockedSha256)") < builder.index(extract)
+    assert builder.index("New-Item -ItemType Directory -Force -Path $runtimePath") < builder.index(
+        extract
+    )
+
+
+def test_release_write_permissions_are_scoped_to_release_job() -> None:
+    workflow = (ROOT / ".github/workflows/release-please.yml").read_text(encoding="utf-8")
+    defaults, release_job = workflow.split("  release-please:\n", 1)
+    assert "permissions:\n  contents: read" in defaults
+    assert "contents: write" not in defaults
+    assert "pull-requests: write" not in defaults
+    assert "permissions:\n      contents: write\n      pull-requests: write" in release_job
 
 
 def test_signing_activates_only_when_certificate_secret_exists() -> None:
@@ -258,7 +278,7 @@ def test_installed_artifact_harness_proves_startup_task_removed_by_uninstall() -
 def test_uninstaller_uses_current_electron_userdata_name() -> None:
     package = json.loads((ROOT / "gui/package.json").read_text(encoding="utf-8"))
     include = (ROOT / "gui/nsis/installer.nsh").read_text(encoding="utf-8")
-    assert f'$APPDATA\\{package["name"]}' in include
+    assert f"$APPDATA\\{package['name']}" in include
     main_sources = "\n".join(
         path.read_text(encoding="utf-8") for path in (ROOT / "gui/src/main").glob("*.ts")
     )

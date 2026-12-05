@@ -63,7 +63,10 @@ try {
         Remove-Item -LiteralPath $resolvedRuntime -Recurse -Force
     }
     New-Item -ItemType Directory -Force -Path $runtimePath | Out-Null
-    Expand-Archive -LiteralPath $archivePath -DestinationPath $runtimePath
+    # Windows PowerShell 5.1 may load an incompatible Expand-Archive module.
+    # The SHA-256-verified archive is extracted into a freshly created directory.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $runtimePath)
 
     $pth = Get-ChildItem -LiteralPath $runtimePath -Filter 'python*._pth' | Select-Object -First 1
     if (-not $pth) { throw 'Embedded Python path configuration was not found.' }
