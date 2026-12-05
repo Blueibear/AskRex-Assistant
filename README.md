@@ -33,16 +33,23 @@ Use a local model with LM Studio or Ollama, or configure an optional cloud provi
 
 For a first look from source, start with **text chat**. You need Python 3.11 and a configured model. The developer desktop also needs Node.js and npm. See the [installation guide](INSTALL.md) for OS-specific setup, voice and GPU dependencies, and Windows packaging.
 
-1. Clone the repository and follow the [installation guide](INSTALL.md). Use `install.ps1` on Windows or `install.sh` on macOS/Linux for the source setup; the guide explains supported profiles and prerequisites.
-2. Choose a model provider in the desktop app or your local configuration. If you use LM Studio, load a model and start its local OpenAI-compatible server. If you use Ollama, start its server and make an installed model available.
-3. With the virtual environment active, run a setup check and try a short text prompt.
+1. **Clone** the repository.
+
+   ```text
+   git clone https://github.com/Blueibear/AskRex-Assistant.git
+   cd AskRex-Assistant
+   ```
+
+2. **Install** the source runtime using PowerShell on Windows (`.\install.ps1`) or Bash on macOS/Linux (`bash install.sh`). The [installation guide](INSTALL.md) explains the available profiles.
+3. **Configure a model.** With LM Studio, load a model and start the local server (default `http://localhost:1234/v1`). With Ollama, start its server and select an installed model. Choose the matching provider in AskRex.
+4. **Verify** your setup and try text chat with the virtual environment active.
 
    ```text
    python -m rex doctor
    python -m rex
    ```
 
-4. To try the developer desktop on Windows, run these commands from the repository root.
+5. **Run the Electron developer desktop** from the repository root on Windows.
 
    ```powershell
    cd gui
@@ -74,7 +81,7 @@ AskRex is in active development. This repository contains the Python core, the E
 | Providers and integrations | Local and optional cloud providers are configurable. Cloud and service integrations need their own credentials and live validation. See [supported and experimental integrations](INTEGRATIONS_STATUS.md). |
 | iPhone companion | The gateway and companion are in development. Signed builds, pairing on a physical iPhone, and end-to-end device testing remain open. |
 
-The [surface inventory](SURFACE-CLASSIFICATION.md) lists supported, developer-only, and legacy entry points. [Security and reporting](SECURITY.md) covers credential handling and private vulnerability disclosure.
+Electron is the current primary GUI. The `rex-gui` entry point is a legacy Tkinter launcher, not the supported desktop experience. The [surface inventory](SURFACE-CLASSIFICATION.md) lists supported, developer-only, and legacy entry points. [Security and reporting](SECURITY.md) covers credential handling and private vulnerability disclosure.
 
 ## Requirements
 
