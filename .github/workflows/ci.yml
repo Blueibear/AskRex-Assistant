@@ -119,7 +119,7 @@ jobs:
       - name: 🟩 Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: gui/package-lock.json
 
@@ -141,7 +141,7 @@ jobs:
       - name: 🟩 Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: gui/package-lock.json
 
@@ -163,7 +163,7 @@ jobs:
       - name: 🟩 Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: gui/package-lock.json
 
@@ -196,7 +196,7 @@ jobs:
       - name: 🟩 Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: gui/package-lock.json
 
@@ -218,7 +218,7 @@ jobs:
       - name: 🟩 Set up Node.js (gui/)
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: gui/package-lock.json
 
@@ -228,7 +228,7 @@ jobs:
       - name: 🟩 Set up Node.js (rex/ui/)
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: rex/ui/package-lock.json
 
