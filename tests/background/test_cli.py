@@ -90,7 +90,7 @@ def test_status_rejects_dead_supervisor_snapshot(tmp_path: Path, capsys, monkeyp
     payload = _health().to_dict()
     payload["supervisor_pid"] = 777
     paths.health_file.write_text(json.dumps(payload) + "\n", encoding="utf-8")
-    monkeypatch.setattr(background_cli, "_pid_is_alive", lambda pid: False, raising=False)
+    monkeypatch.setattr("rex.background.supervisor._pid_is_alive", lambda pid: False)
 
     assert background_cli.main(["status", "--runtime-root", str(tmp_path)]) == 1
     result = json.loads(capsys.readouterr().out)
