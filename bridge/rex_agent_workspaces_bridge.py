@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import PureWindowsPath
 from threading import Event, Thread
 from time import time
+from typing import Any
 from unicodedata import category
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -1628,12 +1629,9 @@ def _manage_webhook_agent_consent(
     return {"status": "webhook_agent_consent_saved", "expiresAt": grant.expires_at.isoformat()}
 
 
-def manage_workspaces(
-    payload: object,
-    *,
-    visit_open: Callable[[], bool] | None = None,
-    inspect_resident: Callable[[AgentDefinition, str, Callable[[], bool]], str] | None = None,
-) -> dict[str, object]:
+def _validate_workspace_request(
+    payload: object, visit_open: Callable[[], bool] | None
+) -> tuple[dict[str, Any], str, str]:
     if not isinstance(payload, dict) or payload.get("data_scope") != "private":
         raise ValueError("Invalid desktop visit")
     session = payload.get("session_id")
@@ -1799,6 +1797,12 @@ def manage_workspaces(
         raise ValueError("Invalid workspace request")
 
     owner = validate_user_id(payload["user"])
+    return payload, action, owner
+
+
+def _manage_runs_and_mcp(
+    action: str, owner: str, payload: dict[str, Any], visit_open: Callable[[], bool] | None
+) -> dict[str, object] | None:
     if action == "list_agent_runs":
         workspace = validate_workspace_scope(payload["workspace"])
         agent_id = payload["agent_id"]
@@ -1968,9 +1972,16 @@ def manage_workspaces(
         if not current():
             raise PermissionError("MCP catalog review is unavailable")
         return catalog
+    return None
 
-    authority = UnattendedAuthority()
 
+def _manage_workspace_consents(
+    action: str,
+    owner: str,
+    payload: dict[str, Any],
+    visit_open: Callable[[], bool] | None,
+    authority: UnattendedAuthority,
+) -> dict[str, object] | None:
     if action in WEBHOOK_AGENT_MODES.values():
         assert visit_open is not None
         return _manage_webhook_agent_consent(action, owner, payload, authority, visit_open)
@@ -2122,891 +2133,17 @@ def manage_workspaces(
             "status": "monitoring_ready",
             "monitoring": _monitoring_projection(monitoring_status),
         }
+    return None
 
-    definitions = AgentDefinitionStore()
-    if action in DRAFT_ACTIONS or action in ("create_agent_draft", "clone_agent_draft"):
-        workspace = validate_workspace_scope(payload["workspace"])
 
-        def may_edit_draft() -> bool:
-            return (
-                (visit_open is None or visit_open())
-                and workspace in read_agent_workspace_grants(owner)
-                and (visit_open is None or visit_open())
-            )
-
-        def require_draft_access() -> None:
-            if not may_edit_draft():
-                raise PermissionError("Agent draft workspace access is unavailable")
-
-        if action == "create_agent_draft":
-            agent_id = payload["agent_id"]
-            name, purpose, instructions = (
-                payload[key] for key in ("name", "purpose", "instructions")
-            )
-            if (
-                not isinstance(agent_id, str)
-                or re.fullmatch(r"agent_[0-9a-f]{32}", agent_id) is None
-                or not _valid_draft_name(name)
-                or not _valid_draft_text(purpose, 160)
-                or not _valid_draft_text(instructions, 600)
-            ):
-                raise ValueError("Invalid agent draft fields")
-            if not may_edit_draft():
-                raise PermissionError("Agent draft workspace access is unavailable")
-            try:
-                saved = definitions.save_draft(
-                    AgentDefinition(
-                        agent_id=agent_id,
-                        owner_user_id=owner,
-                        workspace_scope=workspace,
-                        name=name,
-                        description=purpose,
-                        purpose=purpose,
-                        instructions=instructions,
-                    ),
-                    actor_user_id=owner,
-                    expected_revision=None,
-                    authorize=may_edit_draft,
-                )
-            except AgentDraftConflictError:
-                if not may_edit_draft():
-                    raise PermissionError("Agent draft workspace access is unavailable") from None
-                return {"status": "draft_conflict"}
-            _audit_change(owner, "agent_draft_creation", "saved")
-            if not may_edit_draft():
-                raise PermissionError("Agent draft workspace access is unavailable")
-            try:
-                definitions.require_current_draft(
-                    saved, actor_user_id=owner, authorize=may_edit_draft
-                )
-            except AgentDraftConflictError:
-                return {"status": "draft_conflict"}
-            return {"status": "draft_ready", "draft": _draft_summary(saved)}
-
-        if action == "clone_agent_draft":
-            # A clone starts a new inert draft from the reviewed source text and limits.
-            # Model, capabilities, memory, triggers and delegation are never copied, so
-            # the copy gains no authority until it is chosen, validated and approved.
-            source_id, new_id = payload["agent_id"], payload["new_agent_id"]
-            name, source_revision = payload["name"], payload["expected_revision"]
-            if (
-                not isinstance(source_id, str)
-                or not isinstance(new_id, str)
-                or re.fullmatch(r"agent_[0-9a-f]{32}", new_id) is None
-                or new_id == source_id
-                or not _valid_draft_name(name)
-                or not isinstance(source_revision, str)
-                or re.fullmatch(r"[0-9a-f]{64}", source_revision) is None
-            ):
-                raise ValueError("Invalid agent draft clone")
-            require_draft_access()
-            clone_source = definitions.get(
-                owner, source_id, actor_user_id=owner, require_current_access=require_draft_access
-            )
-            require_draft_access()
-            if (
-                clone_source is None
-                or clone_source.workspace_scope != workspace
-                or clone_source.lifecycle_status is AgentLifecycle.ARCHIVED
-                or definition_revision(clone_source) != source_revision
-                or not _valid_draft_text(clone_source.purpose, 160)
-                or not _valid_draft_text(clone_source.instructions, 600)
-            ):
-                return {"status": "draft_conflict"}
-            limit_keys = ("max_wall_seconds", "max_tool_calls", "max_tokens", "max_input_tokens")
-            source_limits = clone_source.resource_policy
-            resource_policy = {k: source_limits[k] for k in limit_keys if k in source_limits}
-            retry_policy = (
-                {"max_read_retries": clone_source.retry_policy["max_read_retries"]}
-                if "max_read_retries" in clone_source.retry_policy
-                else {}
-            )
-            try:
-                saved = definitions.save_draft_copy(
-                    clone_source,
-                    AgentDefinition(
-                        agent_id=new_id,
-                        owner_user_id=owner,
-                        workspace_scope=workspace,
-                        name=name,
-                        description=clone_source.purpose,
-                        purpose=clone_source.purpose,
-                        instructions=clone_source.instructions,
-                        resource_policy=resource_policy,
-                        retry_policy=retry_policy,
-                    ),
-                    actor_user_id=owner,
-                    authorize=may_edit_draft,
-                )
-            except AgentDraftConflictError:
-                if not may_edit_draft():
-                    raise PermissionError("Agent draft workspace access is unavailable") from None
-                return {"status": "draft_conflict"}
-            _audit_change(owner, "agent_draft_clone", "saved")
-            if not may_edit_draft():
-                raise PermissionError("Agent draft workspace access is unavailable")
-            try:
-                definitions.require_current_draft(
-                    saved, actor_user_id=owner, authorize=may_edit_draft
-                )
-            except AgentDraftConflictError:
-                return {"status": "draft_conflict"}
-            return {"status": "draft_ready", "draft": _draft_summary(saved)}
-
-        revision = payload["expected_revision"]
-        model_digest = payload.get("confirmed_model")
-        if action == "clear_agent_draft_policy":
-            policy = payload["policy"]
-            if not isinstance(policy, str) or policy not in REMOVABLE_DRAFT_POLICIES:
-                raise ValueError("Invalid draft policy")
-            policy_field = REMOVABLE_DRAFT_POLICIES[policy]
-        if action == "set_agent_draft_text":
-            field, draft_text = payload["field"], payload["text"]
-            if field not in ("purpose", "instructions") or not _valid_draft_text(
-                draft_text, 160 if field == "purpose" else 600
-            ):
-                raise ValueError("Invalid agent draft text")
-        if action == "set_agent_draft_automation":
-            automation_field, selected = payload["field"], payload["selected"]
-            if (
-                automation_field not in ("manualTrigger", "inboxNotice")
-                or type(selected) is not bool
-            ):
-                raise ValueError("Invalid agent draft automation setting")
-        if action == "set_agent_draft_wall_limit":
-            seconds = payload["seconds"]
-            if type(seconds) is not int or not 1 <= seconds <= MAX_AGENT_WALL_SECONDS:
-                raise ValueError("Invalid agent draft time limit")
-        if action == "set_agent_draft_tool_limit":
-            tool_calls = payload["tool_calls"]
-            if type(tool_calls) is not int or not 0 <= tool_calls <= MAX_AGENT_TOOL_CALLS:
-                raise ValueError("Invalid agent draft tool call limit")
-        if action == "set_agent_draft_token_limit":
-            token_field, tokens = payload["field"], payload["tokens"]
-            if not isinstance(token_field, str) or token_field not in TOKEN_LIMIT_FIELDS:
-                raise ValueError("Invalid agent draft token limit field")
-            token_key, _, token_maximum = TOKEN_LIMIT_FIELDS[token_field]
-            if type(tokens) is not int or not 0 <= tokens <= token_maximum:
-                raise ValueError("Invalid agent draft token limit")
-        if action == "set_agent_draft_read_retry_limit":
-            read_retries = payload["read_retries"]
-            if type(read_retries) is not int or not 0 <= read_retries <= MAX_AGENT_READ_RETRIES:
-                raise ValueError("Invalid agent draft read retry limit")
-        if action == "set_agent_draft_private_memory":
-            memory_allowed = payload["allowed"]
-            if type(memory_allowed) is not bool:
-                raise ValueError("Invalid private agent memory setting")
-        if action in ("set_agent_draft_clock", "set_agent_draft_motion"):
-            capability_allowed = payload["allowed"]
-            if type(capability_allowed) is not bool:
-                raise ValueError("Invalid agent capability setting")
-            capability_id = (
-                "time_now" if action == "set_agent_draft_clock" else "device.capabilities"
-            )
-        if action == "remove_agent_draft_capability":
-            capability_id = payload["capability_id"]
-            if not isinstance(capability_id, str) or not re.fullmatch(
-                r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", capability_id
-            ):
-                raise ValueError("Invalid draft capability")
-        if action == "remove_unknown_agent_draft_allowances":
-            reviewed_allowances = payload["reviewed_allowances"]
-            if not isinstance(reviewed_allowances, str) or not re.fullmatch(
-                r"[0-9a-f]{64}", reviewed_allowances
-            ):
-                raise ValueError("Invalid draft allowance review")
-        if action == "remove_obsolete_agent_draft_procedures":
-            reviewed_procedures = payload["reviewed_procedures"]
-            if not isinstance(reviewed_procedures, str) or not re.fullmatch(
-                r"[0-9a-f]{64}", reviewed_procedures
-            ):
-                raise ValueError("Invalid draft procedure review")
-        removing_procedure = action in (
-            "get_agent_draft_procedure_removal",
-            "remove_agent_draft_procedure",
-        )
-        if action in (*PROCEDURE_REVIEWS, *PROCEDURE_EDITS):
-            procedure_name = payload["procedure_name"]
-            if not _valid_draft_text(procedure_name, 160):
-                raise ValueError("Invalid draft procedure name")
-        if action in PROCEDURE_EDITS:
-            reviewed_procedure = payload["reviewed_procedure"]
-            if not isinstance(reviewed_procedure, str) or not re.fullmatch(
-                r"[0-9a-f]{64}", reviewed_procedure
-            ):
-                raise ValueError("Invalid draft procedure review")
-        if (
-            not isinstance(revision, str)
-            or re.fullmatch(r"[0-9a-f]{64}", revision) is None
-            or (action == "rename_agent_draft" and not _valid_draft_name(payload["name"]))
-            or (
-                action == "set_agent_draft_model"
-                and (
-                    not isinstance(model_digest, str)
-                    or re.fullmatch(r"[0-9a-f]{64}", model_digest) is None
-                )
-            )
-        ):
-            raise ValueError("Invalid draft edit")
-        require_draft_access()
-        draft = definitions.get(
-            owner,
-            payload["agent_id"],
-            actor_user_id=owner,
-            require_current_access=require_draft_access,
-        )
-        require_draft_access()
-        if action == "get_agent_revision":
-            if (
-                draft is None
-                or draft.workspace_scope != workspace
-                or draft.lifecycle_status is AgentLifecycle.ARCHIVED
-                or definition_revision(draft) != revision
-                or not _valid_draft_name(draft.name)
-            ):
-                return {"status": "draft_conflict"}
-            try:
-                definitions.require_current_definition(
-                    draft, actor_user_id=owner, authorize=may_edit_draft
-                )
-            except AgentDraftConflictError:
-                require_draft_access()
-                return {"status": "draft_conflict"}
-            require_draft_access()
-            return {
-                "status": "agent_revision_ready",
-                "draft": _draft_summary(draft),
-                "lifecycle": draft.lifecycle_status.value,
-                "privateMemory": _permits_private_memory(draft),
-            }
-        if action == "restrict_agent":
-            restriction = payload["restriction"]
-            if restriction not in ("pause", "revoke", "private_memory"):
-                raise ValueError("Invalid agent restriction")
-            if draft is None or draft.workspace_scope != workspace:
-                return {"status": "draft_conflict"}
-            try:
-                if restriction == "private_memory":
-                    # Narrows authority only; the lifecycle state is kept and the
-                    # changed revision stops any run admitted under the old one.
-                    saved = definitions.withdraw_private_memory(
-                        draft,
-                        actor_user_id=owner,
-                        confirmed_revision=revision,
-                        authorize=may_edit_draft,
-                    )
-                    _audit_change(owner, "agent_private_memory_withdrawal", "saved")
-                    if not may_edit_draft():
-                        raise PermissionError("Agent workspace access is unavailable")
-                    definitions.require_current_definition(
-                        saved, actor_user_id=owner, authorize=may_edit_draft
-                    )
-                    return {
-                        "status": "private_memory_withdrawn",
-                        "lifecycle": saved.lifecycle_status.value,
-                    }
-                target = AgentLifecycle.PAUSED if restriction == "pause" else AgentLifecycle.REVOKED
-                saved = definitions.restrict_definition(
-                    draft,
-                    actor_user_id=owner,
-                    confirmed_revision=revision,
-                    target_status=target,
-                    authorize=may_edit_draft,
-                )
-                _audit_change(owner, "agent_restriction", saved.lifecycle_status.value)
-                if not may_edit_draft():
-                    raise PermissionError("Agent workspace access is unavailable")
-                definitions.require_current_definition(
-                    saved, actor_user_id=owner, authorize=may_edit_draft
-                )
-            except AgentDraftConflictError:
-                return {"status": "draft_conflict"}
-            return {"status": saved.lifecycle_status.value}
-        if action in {"get_validated_agent_draft", "approve_agent_draft"}:
-            expected_status = AgentLifecycle.VALIDATED
-        elif action in {"get_approved_agent_draft", "activate_agent_draft"}:
-            expected_status = AgentLifecycle.APPROVED
-        elif action == "resume_agent":
-            expected_status = AgentLifecycle.PAUSED
-        elif action == "reapprove_agent":
-            expected_status = AgentLifecycle.REVOKED
-        else:
-            expected_status = AgentLifecycle.DRAFT
-        if (
-            draft is None
-            or draft.workspace_scope != workspace
-            or draft.lifecycle_status is not expected_status
-            or definition_revision(draft) != revision
-        ):
-            return {"status": "draft_conflict"}
-        if action == "get_agent_draft_text":
-            if not may_edit_draft():
-                raise PermissionError("Agent draft workspace access is unavailable")
-            wall_seconds = draft.resource_policy.get("max_wall_seconds", DEFAULT_AGENT_WALL_SECONDS)
-            tool_limit = draft.resource_policy.get("max_tool_calls", DEFAULT_AGENT_TOOL_CALLS)
-            retry_limit = draft.retry_policy.get("max_read_retries", DEFAULT_AGENT_READ_RETRIES)
-            preview: dict[str, object] = {
-                "status": "draft_text_ready",
-                "draft": _draft_summary(draft),
-                "purpose": draft.purpose if _valid_draft_text(draft.purpose, 160) else None,
-                "instructions": (
-                    draft.instructions if _valid_draft_text(draft.instructions, 600) else None
-                ),
-                "wallSeconds": (
-                    wall_seconds
-                    if type(wall_seconds) is int and 0 <= wall_seconds <= MAX_AGENT_WALL_SECONDS
-                    else None
-                ),
-                "toolCalls": (
-                    tool_limit
-                    if type(tool_limit) is int and 0 <= tool_limit <= MAX_AGENT_TOOL_CALLS
-                    else None
-                ),
-                "readRetries": (
-                    retry_limit
-                    if type(retry_limit) is int and 0 <= retry_limit <= MAX_AGENT_READ_RETRIES
-                    else None
-                ),
-                "privateMemory": private_memory_setting(draft),
-                "clockAllowed": _capability_setting(draft, "time_now"),
-                "motionAllowed": _capability_setting(draft, "device.capabilities"),
-                **_draft_automation_settings(draft),
-            }
-            for field, (key, default, maximum) in TOKEN_LIMIT_FIELDS.items():
-                limit = draft.resource_policy.get(key, default)
-                preview[field] = limit if type(limit) is int and 0 <= limit <= maximum else None
-            try:
-                definitions.require_current_draft(
-                    draft, actor_user_id=owner, authorize=may_edit_draft
-                )
-            except AgentDraftConflictError:
-                return {"status": "draft_conflict"}
-            return preview
-        if action in PROCEDURE_REVIEWS:
-            try:
-                definitions.require_current_draft(
-                    draft, actor_user_id=owner, authorize=may_edit_draft
-                )
-                review = _draft_procedure_review(
-                    draft, procedure_name, removing=removing_procedure, can_read=may_edit_draft
-                )
-                definitions.require_current_draft(
-                    draft, actor_user_id=owner, authorize=may_edit_draft
-                )
-            except AgentDraftConflictError:
-                return {"status": "draft_conflict"}
-            if review is None:
-                return {"status": "draft_procedure_unavailable"}
-            _, procedure_version, digest = review
-            return {
-                "status": (
-                    "draft_procedure_removal_ready"
-                    if removing_procedure
-                    else "draft_procedure_ready"
-                ),
-                "draft": _draft_summary(draft),
-                "procedureVersion": procedure_version,
-                "reviewDigest": digest,
-            }
-        if action == "inspect_agent_draft_references":
-            assert visit_open is not None
-            references, removable, unknown = _review_draft_capabilities(draft)
-            unsupported_policies = [
-                policy
-                for policy, field in REMOVABLE_DRAFT_POLICIES.items()
-                if _valid_draft_name(draft.name)
-                and getattr(draft, field) != _supported_draft_policy_entries(draft, policy)
-            ]
-            if references == "resolved":
-                if not draft.capability_bindings:
-                    references = "none"
-                elif all(binding["effect"] == "deny" for binding in draft.capability_bindings):
-                    references = "deny_only"
-            try:
-                if draft.skill_refs:
-                    definitions.require_current_draft(
-                        draft, actor_user_id=owner, authorize=may_edit_draft
-                    )
-                elif not may_edit_draft():
-                    return {"status": "draft_conflict"}
-                skills = inspect_skill_references(draft, can_read=may_edit_draft)
-                obsolete = []
-                if skills in {"invalid_reference", "unavailable"} and _valid_draft_name(draft.name):
-                    definitions.require_current_draft(
-                        draft, actor_user_id=owner, authorize=may_edit_draft
-                    )
-                    obsolete = obsolete_skill_reference_indexes(draft, can_read=may_edit_draft)
-                model = inspect_model_policy(draft)
-                try:
-                    resolve_agent_limits(draft)
-                except ValueError:
-                    runtime_policy = "blocked"
-                else:
-                    runtime_policy = "supported"
-                if draft.skill_refs and model == "local_policy":
-                    definitions.require_current_draft(
-                        draft, actor_user_id=owner, authorize=may_edit_draft
-                    )
-                configured = (
-                    _inspect_configured_model(draft)
-                    if model == "local_policy"
-                    else "not_applicable"
-                )
-                resident = "not_applicable"
-                if configured == "matches_configuration":
-                    if not may_edit_draft():
-                        return {"status": "draft_conflict"}
-                    resident = (
-                        inspect_resident(draft, revision, visit_open)
-                        if inspect_resident
-                        else "unavailable"
-                    )
-                    if resident == "draft_conflict":
-                        return {"status": "draft_conflict"}
-                definitions.require_current_draft(
-                    draft, actor_user_id=owner, authorize=may_edit_draft
-                )
-            except AgentDraftConflictError:
-                return {"status": "draft_conflict"}
-            return {
-                "status": "draft_references_checked",
-                "capabilities": references,
-                "skills": skills,
-                "model": model,
-                "configuredModel": configured,
-                "residentModel": resident,
-                "runtimePolicy": runtime_policy,
-                **({"approvalPolicyBlocked": True} if draft.approval_policy else {}),
-                **({"delegationPolicyBlocked": True} if delegation_targets(draft) is None else {}),
-                **_stored_automation(draft),
-                **(
-                    {"draft": _draft_summary(draft)}
-                    if removable or unknown or obsolete or unsupported_policies
-                    else {}
-                ),
-                **({"unsupportedPolicies": unsupported_policies} if unsupported_policies else {}),
-                **({"removableCapabilities": removable} if removable else {}),
-                **(
-                    {
-                        "unknownAllowances": {
-                            "count": len(unknown),
-                            "digest": _reference_indexes_digest(unknown),
-                        }
-                    }
-                    if unknown
-                    else {}
-                ),
-                **(
-                    {
-                        "obsoleteProcedures": {
-                            "count": len(obsolete),
-                            "digest": _reference_indexes_digest(obsolete),
-                        }
-                    }
-                    if obsolete
-                    else {}
-                ),
-            }
-        try:
-            if action == "review_agent_draft_automation":
-                stored = _stored_automation(draft)
-                if not stored or not _valid_draft_name(draft.name):
-                    return {"status": "draft_conflict"}
-                definitions.require_current_draft(
-                    draft, actor_user_id=owner, authorize=may_edit_draft
-                )
-                return {
-                    "status": "draft_automation_ready",
-                    "draft": _draft_summary(draft),
-                    **stored,
-                }
-            if action in {"get_agent_draft_model", "set_agent_draft_model"}:
-                if not may_edit_draft():
-                    raise PermissionError("Agent draft workspace access is unavailable")
-                choice = _draft_model_choice(revision)
-                if action == "get_agent_draft_model":
-                    definitions.require_current_draft(
-                        draft, actor_user_id=owner, authorize=may_edit_draft
-                    )
-                    if choice is None:
-                        return {"status": "draft_model_unavailable"}
-                    if not _valid_draft_name(draft.name):
-                        return {"status": "draft_conflict"}
-                    return {"status": "draft_model_ready", "draft": _draft_summary(draft), **choice}
-                if choice is None or choice["digest"] != model_digest:
-                    return {"status": "draft_conflict"}
-
-                def may_save_model() -> bool:
-                    return (
-                        may_edit_draft()
-                        and _draft_model_choice(revision) == choice
-                        and may_edit_draft()
-                    )
-
-                model_policy = {
-                    "allowed_providers": [choice["provider"]],
-                    "allowed_models": [choice["model"]],
-                }
-                if draft.model_policy == model_policy:
-                    definitions.require_current_draft(
-                        draft, actor_user_id=owner, authorize=may_save_model
-                    )
-                    return {"status": "draft_model_saved", "draft": _draft_summary(draft)}
-                saved = definitions.save_draft(
-                    replace(draft, model_policy=model_policy, updated_at=datetime.now(UTC)),
-                    actor_user_id=owner,
-                    expected_revision=revision,
-                    authorize=may_save_model,
-                )
-                _audit_change(owner, "agent_draft_model", "saved")
-                if not may_edit_draft():
-                    raise PermissionError("Agent draft workspace access is unavailable")
-                definitions.require_current_draft(
-                    saved, actor_user_id=owner, authorize=may_save_model
-                )
-                return {"status": "draft_model_saved", "draft": _draft_summary(saved)}
-            if action in {"get_validated_agent_draft", "get_approved_agent_draft"}:
-                if not _valid_draft_name(draft.name):
-                    return {"status": "draft_conflict"}
-                definitions.require_current_draft(
-                    draft, actor_user_id=owner, authorize=may_edit_draft
-                )
-                status = (
-                    "draft_approval_ready"
-                    if action == "get_validated_agent_draft"
-                    else "draft_activation_ready"
-                )
-                return {
-                    "status": status,
-                    "draft": _draft_summary(draft),
-                    **(_stored_automation(draft) if status == "draft_activation_ready" else {}),
-                }
-            if action in {"activate_agent_draft", "resume_agent"}:
-                assert visit_open is not None
-                status = _activate_resident(draft, revision, visit_open)
-                if not may_edit_draft():
-                    raise PermissionError("Agent draft workspace access is unavailable")
-                return {"status": status}
-            if action in {"approve_agent_draft", "reapprove_agent"}:
-                saved = definitions.approve_reviewed_definition(
-                    draft,
-                    actor_user_id=owner,
-                    confirmed_revision=revision,
-                    authorize=may_edit_draft,
-                    references_resolve=lambda checked: _draft_references_resolve(
-                        checked, can_read=may_edit_draft
-                    ),
-                )
-                _audit_change(
-                    owner,
-                    "agent_draft_approval",
-                    "renewed" if action == "reapprove_agent" else "saved",
-                )
-                if not may_edit_draft():
-                    raise PermissionError("Agent draft workspace access is unavailable")
-                definitions.require_current_draft(
-                    saved, actor_user_id=owner, authorize=may_edit_draft
-                )
-                return {"status": "draft_approved", "draft": _draft_summary(saved)}
-            if action == "validate_agent_draft":
-                saved = definitions.validate_draft(
-                    draft,
-                    actor_user_id=owner,
-                    authorize=may_edit_draft,
-                    references_resolve=lambda checked: _draft_references_resolve(
-                        checked, can_read=may_edit_draft
-                    ),
-                )
-                _audit_change(owner, "agent_draft_validation", "saved")
-                if not may_edit_draft():
-                    raise PermissionError("Agent draft workspace access is unavailable")
-                definitions.require_current_draft(
-                    saved, actor_user_id=owner, authorize=may_edit_draft
-                )
-                return {
-                    "status": "draft_validated",
-                    "draft": _draft_summary(saved),
-                    **_stored_automation(saved),
-                }
-            if action == "archive_agent_draft":
-                saved = definitions.archive_draft(
-                    draft, actor_user_id=owner, authorize=may_edit_draft
-                )
-                _audit_change(owner, "agent_draft_archive", "saved")
-                if not may_edit_draft():
-                    raise PermissionError("Agent draft workspace access is unavailable")
-                definitions.require_current_definition(
-                    saved, actor_user_id=owner, authorize=may_edit_draft
-                )
-                return {"status": "draft_archived"}
-            validate_previous = None
-            if action == "set_agent_draft_text":
-                changes = {payload["field"]: payload["text"]}
-                if payload["field"] == "purpose" and draft.description == draft.purpose:
-                    changes["description"] = payload["text"]
-                audit_action = "agent_draft_text"
-            elif action == "set_agent_draft_wall_limit":
-                changes = {
-                    "resource_policy": {**draft.resource_policy, "max_wall_seconds": seconds}
-                }
-                audit_action = "agent_draft_wall_limit"
-            elif action == "set_agent_draft_tool_limit":
-                changes = {
-                    "resource_policy": {**draft.resource_policy, "max_tool_calls": tool_calls}
-                }
-                audit_action = "agent_draft_tool_limit"
-            elif action == "set_agent_draft_token_limit":
-                changes = {"resource_policy": {**draft.resource_policy, token_key: tokens}}
-                audit_action = "agent_draft_token_limit"
-            elif action == "set_agent_draft_read_retry_limit":
-                changes = {"retry_policy": {**draft.retry_policy, "max_read_retries": read_retries}}
-                audit_action = "agent_draft_read_retry_limit"
-            elif action == "clear_agent_draft_automation":
-                if not _stored_automation(draft):
-                    return {"status": "draft_conflict"}
-                changes = {"trigger_definitions": (), "notification_policy": {}}
-                audit_action = "agent_draft_automation_clear"
-            elif action == "clear_agent_draft_policy":
-                supported_entries = _supported_draft_policy_entries(draft, policy)
-                if getattr(draft, policy_field) == supported_entries:
-                    return {"status": "draft_conflict"}
-                changes = {policy_field: supported_entries}
-                audit_action = "agent_draft_policy_clear"
-            elif action == "set_agent_draft_automation":
-                current_setting = _draft_automation_settings(draft)[automation_field]
-                if current_setting is selected or (current_setting is None and selected):
-                    return {"status": "draft_validation_blocked"}
-                if automation_field == "manualTrigger":
-                    changes = {"trigger_definitions": ({"type": "manual"},) if selected else ()}
-                else:
-                    changes = {"notification_policy": {"channels": ["inbox"]} if selected else {}}
-                audit_action = "agent_draft_automation_setting"
-            elif action == "set_agent_draft_private_memory":
-                if private_memory_setting(draft) is None:
-                    return {"status": "draft_validation_blocked"}
-                changes = {
-                    "memory_policy": {"read_private_workspace": True} if memory_allowed else {}
-                }
-                audit_action = "agent_draft_private_memory"
-            elif action in ("set_agent_draft_clock", "set_agent_draft_motion"):
-                from rex.tools.registry import get_default_registry
-
-                current_setting = _capability_setting(draft, capability_id)
-                if current_setting is None or current_setting is capability_allowed:
-                    return {"status": "draft_validation_blocked"}
-                bindings = tuple(
-                    rule
-                    for rule in draft.capability_bindings
-                    if rule.get("capability_id") != capability_id
-                )
-                if capability_allowed:
-                    bindings += ({"capability_id": capability_id, "effect": "allow"},)
-                    proposed = replace(draft, capability_bindings=bindings)
-                    if (
-                        inspect_capability_bindings(
-                            proposed, get_default_registry().capability_registry
-                        )
-                        != "resolved"
-                    ):
-                        return {"status": "draft_validation_blocked"}
-                changes = {"capability_bindings": bindings}
-                audit_action = action.removeprefix("set_")
-            elif action == "remove_agent_draft_capability":
-                _, removable, _ = _review_draft_capabilities(draft)
-                if capability_id not in removable:
-                    return {"status": "draft_validation_blocked"}
-                changes = {
-                    "capability_bindings": tuple(
-                        rule
-                        for rule in draft.capability_bindings
-                        if not (
-                            rule["capability_id"] == capability_id and rule["effect"] == "allow"
-                        )
-                    )
-                }
-                audit_action = "agent_draft_capability_removal"
-            elif action == "remove_unknown_agent_draft_allowances":
-                _, _, unknown = _review_draft_capabilities(draft)
-                if not unknown or _reference_indexes_digest(unknown) != reviewed_allowances:
-                    return {"status": "draft_conflict"}
-                indexes = set(unknown)
-                changes = {
-                    "capability_bindings": tuple(
-                        rule
-                        for index, rule in enumerate(draft.capability_bindings)
-                        if index not in indexes
-                    )
-                }
-
-                def review_still_matches(previous: AgentDefinition) -> bool:
-                    return _review_draft_capabilities(previous)[2] == unknown
-
-                validate_previous = review_still_matches
-                audit_action = "agent_draft_unknown_allowance_removal"
-            elif action == "remove_obsolete_agent_draft_procedures":
-                if not may_edit_draft():
-                    return {"status": "draft_conflict"}
-                obsolete = obsolete_skill_reference_indexes(draft, can_read=may_edit_draft)
-                if not obsolete or _reference_indexes_digest(obsolete) != reviewed_procedures:
-                    return {"status": "draft_conflict"}
-                indexes = set(obsolete)
-                changes = {
-                    "skill_refs": tuple(
-                        ref for index, ref in enumerate(draft.skill_refs) if index not in indexes
-                    )
-                }
-
-                def procedure_review_still_matches(previous: AgentDefinition) -> bool:
-                    return (
-                        obsolete_skill_reference_indexes(previous, can_read=may_edit_draft)
-                        == obsolete
-                    )
-
-                validate_previous = procedure_review_still_matches
-                audit_action = "agent_draft_obsolete_procedure_removal"
-            elif action in PROCEDURE_EDITS:
-                review = _draft_procedure_review(
-                    draft, procedure_name, removing=removing_procedure, can_read=may_edit_draft
-                )
-                if review is None or review[2] != reviewed_procedure:
-                    return {"status": "draft_conflict"}
-                procedure_ref, _, _ = review
-                if removing_procedure:
-                    changes = {
-                        "skill_refs": tuple(ref for ref in draft.skill_refs if ref != procedure_ref)
-                    }
-                    audit_action = "agent_draft_procedure_unlink"
-                else:
-                    changes = {"skill_refs": (*draft.skill_refs, procedure_ref)}
-                    audit_action = "agent_draft_procedure_link"
-
-                def procedure_link_still_matches(previous: AgentDefinition) -> bool:
-                    return (
-                        _draft_procedure_review(
-                            previous,
-                            procedure_name,
-                            removing=removing_procedure,
-                            can_read=may_edit_draft,
-                        )
-                        == review
-                    )
-
-                validate_previous = procedure_link_still_matches
-            else:
-                changes = {"name": payload["name"]}
-                audit_action = "agent_draft_rename"
-            saved = definitions.save_draft(
-                replace(draft, **changes, updated_at=datetime.now(UTC)),
-                actor_user_id=owner,
-                expected_revision=revision,
-                authorize=may_edit_draft,
-                validate_previous=validate_previous,
-            )
-        except AgentDraftConflictError:
-            return {"status": "draft_conflict"}
-        except AgentDraftValidationError:
-            if not may_edit_draft():
-                return {"status": "draft_conflict"}
-            return {"status": "draft_validation_blocked"}
-        _audit_change(owner, audit_action, "saved")
-        if not may_edit_draft():
-            raise PermissionError("Agent draft workspace access is unavailable")
-        try:
-            definitions.require_current_draft(saved, actor_user_id=owner, authorize=may_edit_draft)
-        except AgentDraftConflictError:
-            return {"status": "draft_conflict"}
-        if action == "clear_agent_draft_automation":
-            if _stored_automation(saved):
-                return {"status": "draft_conflict"}
-            return {"status": "draft_automation_cleared", "draft": _draft_summary(saved)}
-        if action == "clear_agent_draft_policy":
-            if getattr(saved, policy_field) != supported_entries:
-                return {"status": "draft_conflict"}
-            return {
-                "status": "draft_policy_cleared",
-                "draft": _draft_summary(saved),
-                "policy": policy,
-            }
-        if action == "set_agent_draft_automation":
-            settings = _draft_automation_settings(saved)
-            if settings[automation_field] is not selected:
-                return {"status": "draft_conflict"}
-            return {"status": "draft_automation_saved", "draft": _draft_summary(saved), **settings}
-        if action == "set_agent_draft_text":
-            return {
-                "status": "draft_text_saved",
-                "draft": _draft_summary(saved),
-                "text": saved.purpose if payload["field"] == "purpose" else saved.instructions,
-            }
-        if action == "set_agent_draft_wall_limit":
-            return {
-                "status": "draft_wall_limit_saved",
-                "draft": _draft_summary(saved),
-                "wallSeconds": saved.resource_policy["max_wall_seconds"],
-            }
-        if action == "set_agent_draft_tool_limit":
-            return {
-                "status": "draft_tool_limit_saved",
-                "draft": _draft_summary(saved),
-                "toolCalls": saved.resource_policy["max_tool_calls"],
-            }
-        if action == "set_agent_draft_token_limit":
-            return {
-                "status": "draft_token_limit_saved",
-                "draft": _draft_summary(saved),
-                token_field: saved.resource_policy[token_key],
-            }
-        if action == "set_agent_draft_read_retry_limit":
-            return {
-                "status": "draft_read_retry_limit_saved",
-                "draft": _draft_summary(saved),
-                "readRetries": saved.retry_policy["max_read_retries"],
-            }
-        if action == "set_agent_draft_private_memory":
-            return {
-                "status": "draft_private_memory_saved",
-                "draft": _draft_summary(saved),
-                "privateMemory": private_memory_setting(saved),
-            }
-        if action in ("set_agent_draft_clock", "set_agent_draft_motion"):
-            setting = "clock" if action == "set_agent_draft_clock" else "motion"
-            return {
-                "status": f"draft_{setting}_saved",
-                "draft": _draft_summary(saved),
-                f"{setting}Allowed": _capability_setting(saved, capability_id),
-            }
-        if action == "remove_agent_draft_capability":
-            if any(
-                rule["capability_id"] == capability_id and rule["effect"] == "allow"
-                for rule in saved.capability_bindings
-            ):
-                return {"status": "draft_validation_blocked"}
-            return {
-                "status": "draft_capability_removed",
-                "draft": _draft_summary(saved),
-                "capabilityId": capability_id,
-            }
-        if action == "remove_unknown_agent_draft_allowances":
-            return {
-                "status": "draft_unknown_allowances_removed",
-                "draft": _draft_summary(saved),
-                "removedCount": len(unknown),
-            }
-        if action == "remove_obsolete_agent_draft_procedures":
-            return {
-                "status": "draft_obsolete_procedures_removed",
-                "draft": _draft_summary(saved),
-                "removedCount": len(obsolete),
-            }
-        if action in PROCEDURE_EDITS:
-            return {
-                "status": (
-                    "draft_procedure_removed" if removing_procedure else "draft_procedure_added"
-                ),
-                "draft": _draft_summary(saved),
-                "reviewDigest": reviewed_procedure,
-            }
-        return {"status": "draft_ready", "draft": _draft_summary(saved)}
+def _manage_agent_notes_and_monitors(
+    action: str,
+    owner: str,
+    payload: dict[str, Any],
+    visit_open: Callable[[], bool] | None,
+    authority: UnattendedAuthority,
+    definitions: AgentDefinitionStore,
+) -> dict[str, object] | None:
     if action in ("get_agent_note", "set_agent_note"):
         workspace = validate_workspace_scope(payload["workspace"])
         agent_id = payload["agent_id"]
@@ -3182,7 +2319,17 @@ def manage_workspaces(
         outcome = "resumed" if action == "resume_monitor" else "scheduled"
         _audit_change(owner, "agent_monitor_schedule", outcome)
         return {"status": outcome}
+    return None
 
+
+def _workspace_snapshot(
+    action: str,
+    owner: str,
+    payload: dict[str, Any],
+    visit_open: Callable[[], bool] | None,
+    authority: UnattendedAuthority,
+    definitions: AgentDefinitionStore,
+) -> dict[str, object]:
     def require_listing_visit() -> None:
         if visit_open is not None and not visit_open():
             raise PermissionError("Workspace visit is no longer current")
@@ -3317,6 +2464,1046 @@ def manage_workspaces(
         workspace_snapshot["monitorInbox"] = inbox_rows
     require_listing_visit()
     return workspace_snapshot
+
+
+def _create_or_clone_agent_draft(
+    action: str,
+    owner: str,
+    payload: dict[str, Any],
+    definitions: AgentDefinitionStore,
+    workspace: str,
+    may_edit_draft: Callable[[], bool],
+    require_draft_access: Callable[[], None],
+) -> dict[str, object] | None:
+    if action == "create_agent_draft":
+        agent_id = payload["agent_id"]
+        name, purpose, instructions = (payload[key] for key in ("name", "purpose", "instructions"))
+        if (
+            not isinstance(agent_id, str)
+            or re.fullmatch(r"agent_[0-9a-f]{32}", agent_id) is None
+            or not _valid_draft_name(name)
+            or not _valid_draft_text(purpose, 160)
+            or not _valid_draft_text(instructions, 600)
+        ):
+            raise ValueError("Invalid agent draft fields")
+        if not may_edit_draft():
+            raise PermissionError("Agent draft workspace access is unavailable")
+        try:
+            saved = definitions.save_draft(
+                AgentDefinition(
+                    agent_id=agent_id,
+                    owner_user_id=owner,
+                    workspace_scope=workspace,
+                    name=name,
+                    description=purpose,
+                    purpose=purpose,
+                    instructions=instructions,
+                ),
+                actor_user_id=owner,
+                expected_revision=None,
+                authorize=may_edit_draft,
+            )
+        except AgentDraftConflictError:
+            if not may_edit_draft():
+                raise PermissionError("Agent draft workspace access is unavailable") from None
+            return {"status": "draft_conflict"}
+        _audit_change(owner, "agent_draft_creation", "saved")
+        if not may_edit_draft():
+            raise PermissionError("Agent draft workspace access is unavailable")
+        try:
+            definitions.require_current_draft(saved, actor_user_id=owner, authorize=may_edit_draft)
+        except AgentDraftConflictError:
+            return {"status": "draft_conflict"}
+        return {"status": "draft_ready", "draft": _draft_summary(saved)}
+
+    if action == "clone_agent_draft":
+        # A clone starts a new inert draft from the reviewed source text and limits.
+        # Model, capabilities, memory, triggers and delegation are never copied, so
+        # the copy gains no authority until it is chosen, validated and approved.
+        source_id, new_id = payload["agent_id"], payload["new_agent_id"]
+        name, source_revision = payload["name"], payload["expected_revision"]
+        if (
+            not isinstance(source_id, str)
+            or not isinstance(new_id, str)
+            or re.fullmatch(r"agent_[0-9a-f]{32}", new_id) is None
+            or new_id == source_id
+            or not _valid_draft_name(name)
+            or not isinstance(source_revision, str)
+            or re.fullmatch(r"[0-9a-f]{64}", source_revision) is None
+        ):
+            raise ValueError("Invalid agent draft clone")
+        require_draft_access()
+        clone_source = definitions.get(
+            owner, source_id, actor_user_id=owner, require_current_access=require_draft_access
+        )
+        require_draft_access()
+        if (
+            clone_source is None
+            or clone_source.workspace_scope != workspace
+            or clone_source.lifecycle_status is AgentLifecycle.ARCHIVED
+            or definition_revision(clone_source) != source_revision
+            or not _valid_draft_text(clone_source.purpose, 160)
+            or not _valid_draft_text(clone_source.instructions, 600)
+        ):
+            return {"status": "draft_conflict"}
+        limit_keys = ("max_wall_seconds", "max_tool_calls", "max_tokens", "max_input_tokens")
+        source_limits = clone_source.resource_policy
+        resource_policy = {k: source_limits[k] for k in limit_keys if k in source_limits}
+        retry_policy = (
+            {"max_read_retries": clone_source.retry_policy["max_read_retries"]}
+            if "max_read_retries" in clone_source.retry_policy
+            else {}
+        )
+        try:
+            saved = definitions.save_draft_copy(
+                clone_source,
+                AgentDefinition(
+                    agent_id=new_id,
+                    owner_user_id=owner,
+                    workspace_scope=workspace,
+                    name=name,
+                    description=clone_source.purpose,
+                    purpose=clone_source.purpose,
+                    instructions=clone_source.instructions,
+                    resource_policy=resource_policy,
+                    retry_policy=retry_policy,
+                ),
+                actor_user_id=owner,
+                authorize=may_edit_draft,
+            )
+        except AgentDraftConflictError:
+            if not may_edit_draft():
+                raise PermissionError("Agent draft workspace access is unavailable") from None
+            return {"status": "draft_conflict"}
+        _audit_change(owner, "agent_draft_clone", "saved")
+        if not may_edit_draft():
+            raise PermissionError("Agent draft workspace access is unavailable")
+        try:
+            definitions.require_current_draft(saved, actor_user_id=owner, authorize=may_edit_draft)
+        except AgentDraftConflictError:
+            return {"status": "draft_conflict"}
+        return {"status": "draft_ready", "draft": _draft_summary(saved)}
+    return None
+
+
+def _validate_draft_edit_fields(
+    action: str, payload: dict[str, Any]
+) -> tuple[str, Any, dict[str, Any]]:
+    values: dict[str, Any] = {}
+    revision = payload["expected_revision"]
+    model_digest = payload.get("confirmed_model")
+    if action == "clear_agent_draft_policy":
+        policy = payload["policy"]
+        if not isinstance(policy, str) or policy not in REMOVABLE_DRAFT_POLICIES:
+            raise ValueError("Invalid draft policy")
+        policy_field = REMOVABLE_DRAFT_POLICIES[policy]
+        values.update(policy=policy, policy_field=policy_field)
+    if action == "set_agent_draft_text":
+        field, draft_text = payload["field"], payload["text"]
+        if field not in ("purpose", "instructions") or not _valid_draft_text(
+            draft_text, 160 if field == "purpose" else 600
+        ):
+            raise ValueError("Invalid agent draft text")
+    if action == "set_agent_draft_automation":
+        automation_field, selected = payload["field"], payload["selected"]
+        if automation_field not in ("manualTrigger", "inboxNotice") or type(selected) is not bool:
+            raise ValueError("Invalid agent draft automation setting")
+        values.update(automation_field=automation_field, selected=selected)
+    if action == "set_agent_draft_wall_limit":
+        seconds = payload["seconds"]
+        if type(seconds) is not int or not 1 <= seconds <= MAX_AGENT_WALL_SECONDS:
+            raise ValueError("Invalid agent draft time limit")
+        values.update(seconds=seconds)
+    if action == "set_agent_draft_tool_limit":
+        tool_calls = payload["tool_calls"]
+        if type(tool_calls) is not int or not 0 <= tool_calls <= MAX_AGENT_TOOL_CALLS:
+            raise ValueError("Invalid agent draft tool call limit")
+        values.update(tool_calls=tool_calls)
+    if action == "set_agent_draft_token_limit":
+        token_field, tokens = payload["field"], payload["tokens"]
+        if not isinstance(token_field, str) or token_field not in TOKEN_LIMIT_FIELDS:
+            raise ValueError("Invalid agent draft token limit field")
+        token_key, _, token_maximum = TOKEN_LIMIT_FIELDS[token_field]
+        if type(tokens) is not int or not 0 <= tokens <= token_maximum:
+            raise ValueError("Invalid agent draft token limit")
+        values.update(token_field=token_field, token_key=token_key, tokens=tokens)
+    if action == "set_agent_draft_read_retry_limit":
+        read_retries = payload["read_retries"]
+        if type(read_retries) is not int or not 0 <= read_retries <= MAX_AGENT_READ_RETRIES:
+            raise ValueError("Invalid agent draft read retry limit")
+        values.update(read_retries=read_retries)
+    if action == "set_agent_draft_private_memory":
+        memory_allowed = payload["allowed"]
+        if type(memory_allowed) is not bool:
+            raise ValueError("Invalid private agent memory setting")
+        values.update(memory_allowed=memory_allowed)
+    if action in ("set_agent_draft_clock", "set_agent_draft_motion"):
+        capability_allowed = payload["allowed"]
+        if type(capability_allowed) is not bool:
+            raise ValueError("Invalid agent capability setting")
+        capability_id = "time_now" if action == "set_agent_draft_clock" else "device.capabilities"
+        values.update(capability_allowed=capability_allowed, capability_id=capability_id)
+    if action == "remove_agent_draft_capability":
+        capability_id = payload["capability_id"]
+        if not isinstance(capability_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", capability_id
+        ):
+            raise ValueError("Invalid draft capability")
+        values.update(capability_id=capability_id)
+    if action == "remove_unknown_agent_draft_allowances":
+        reviewed_allowances = payload["reviewed_allowances"]
+        if not isinstance(reviewed_allowances, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", reviewed_allowances
+        ):
+            raise ValueError("Invalid draft allowance review")
+        values.update(reviewed_allowances=reviewed_allowances)
+    if action == "remove_obsolete_agent_draft_procedures":
+        reviewed_procedures = payload["reviewed_procedures"]
+        if not isinstance(reviewed_procedures, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", reviewed_procedures
+        ):
+            raise ValueError("Invalid draft procedure review")
+        values.update(reviewed_procedures=reviewed_procedures)
+    removing_procedure = action in (
+        "get_agent_draft_procedure_removal",
+        "remove_agent_draft_procedure",
+    )
+    values.update(removing_procedure=removing_procedure)
+    if action in (*PROCEDURE_REVIEWS, *PROCEDURE_EDITS):
+        procedure_name = payload["procedure_name"]
+        if not _valid_draft_text(procedure_name, 160):
+            raise ValueError("Invalid draft procedure name")
+        values.update(procedure_name=procedure_name)
+    if action in PROCEDURE_EDITS:
+        reviewed_procedure = payload["reviewed_procedure"]
+        if not isinstance(reviewed_procedure, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", reviewed_procedure
+        ):
+            raise ValueError("Invalid draft procedure review")
+        values.update(reviewed_procedure=reviewed_procedure)
+    if (
+        not isinstance(revision, str)
+        or re.fullmatch(r"[0-9a-f]{64}", revision) is None
+        or (action == "rename_agent_draft" and not _valid_draft_name(payload["name"]))
+        or (
+            action == "set_agent_draft_model"
+            and (
+                not isinstance(model_digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", model_digest) is None
+            )
+        )
+    ):
+        raise ValueError("Invalid draft edit")
+    return revision, model_digest, values
+
+
+def _manage_draft_revision_or_restriction(
+    action: str,
+    owner: str,
+    payload: dict[str, Any],
+    definitions: AgentDefinitionStore,
+    workspace: str,
+    draft: AgentDefinition | None,
+    revision: str,
+    may_edit_draft: Callable[[], bool],
+    require_draft_access: Callable[[], None],
+) -> dict[str, object] | None:
+    if action == "get_agent_revision":
+        if (
+            draft is None
+            or draft.workspace_scope != workspace
+            or draft.lifecycle_status is AgentLifecycle.ARCHIVED
+            or definition_revision(draft) != revision
+            or not _valid_draft_name(draft.name)
+        ):
+            return {"status": "draft_conflict"}
+        try:
+            definitions.require_current_definition(
+                draft, actor_user_id=owner, authorize=may_edit_draft
+            )
+        except AgentDraftConflictError:
+            require_draft_access()
+            return {"status": "draft_conflict"}
+        require_draft_access()
+        return {
+            "status": "agent_revision_ready",
+            "draft": _draft_summary(draft),
+            "lifecycle": draft.lifecycle_status.value,
+            "privateMemory": _permits_private_memory(draft),
+        }
+    if action == "restrict_agent":
+        restriction = payload["restriction"]
+        if restriction not in ("pause", "revoke", "private_memory"):
+            raise ValueError("Invalid agent restriction")
+        if draft is None or draft.workspace_scope != workspace:
+            return {"status": "draft_conflict"}
+        try:
+            if restriction == "private_memory":
+                # Narrows authority only; the lifecycle state is kept and the
+                # changed revision stops any run admitted under the old one.
+                saved = definitions.withdraw_private_memory(
+                    draft,
+                    actor_user_id=owner,
+                    confirmed_revision=revision,
+                    authorize=may_edit_draft,
+                )
+                _audit_change(owner, "agent_private_memory_withdrawal", "saved")
+                if not may_edit_draft():
+                    raise PermissionError("Agent workspace access is unavailable")
+                definitions.require_current_definition(
+                    saved, actor_user_id=owner, authorize=may_edit_draft
+                )
+                return {
+                    "status": "private_memory_withdrawn",
+                    "lifecycle": saved.lifecycle_status.value,
+                }
+            target = AgentLifecycle.PAUSED if restriction == "pause" else AgentLifecycle.REVOKED
+            saved = definitions.restrict_definition(
+                draft,
+                actor_user_id=owner,
+                confirmed_revision=revision,
+                target_status=target,
+                authorize=may_edit_draft,
+            )
+            _audit_change(owner, "agent_restriction", saved.lifecycle_status.value)
+            if not may_edit_draft():
+                raise PermissionError("Agent workspace access is unavailable")
+            definitions.require_current_definition(
+                saved, actor_user_id=owner, authorize=may_edit_draft
+            )
+        except AgentDraftConflictError:
+            return {"status": "draft_conflict"}
+        return {"status": saved.lifecycle_status.value}
+    return None
+
+
+def _read_agent_draft_details(
+    action: str,
+    owner: str,
+    definitions: AgentDefinitionStore,
+    draft: AgentDefinition,
+    revision: str,
+    values: dict[str, Any],
+    visit_open: Callable[[], bool] | None,
+    inspect_resident: Callable[[AgentDefinition, str, Callable[[], bool]], str] | None,
+    may_edit_draft: Callable[[], bool],
+) -> dict[str, object] | None:
+    if action == "get_agent_draft_text":
+        if not may_edit_draft():
+            raise PermissionError("Agent draft workspace access is unavailable")
+        wall_seconds = draft.resource_policy.get("max_wall_seconds", DEFAULT_AGENT_WALL_SECONDS)
+        tool_limit = draft.resource_policy.get("max_tool_calls", DEFAULT_AGENT_TOOL_CALLS)
+        retry_limit = draft.retry_policy.get("max_read_retries", DEFAULT_AGENT_READ_RETRIES)
+        preview: dict[str, object] = {
+            "status": "draft_text_ready",
+            "draft": _draft_summary(draft),
+            "purpose": draft.purpose if _valid_draft_text(draft.purpose, 160) else None,
+            "instructions": (
+                draft.instructions if _valid_draft_text(draft.instructions, 600) else None
+            ),
+            "wallSeconds": (
+                wall_seconds
+                if type(wall_seconds) is int and 0 <= wall_seconds <= MAX_AGENT_WALL_SECONDS
+                else None
+            ),
+            "toolCalls": (
+                tool_limit
+                if type(tool_limit) is int and 0 <= tool_limit <= MAX_AGENT_TOOL_CALLS
+                else None
+            ),
+            "readRetries": (
+                retry_limit
+                if type(retry_limit) is int and 0 <= retry_limit <= MAX_AGENT_READ_RETRIES
+                else None
+            ),
+            "privateMemory": private_memory_setting(draft),
+            "clockAllowed": _capability_setting(draft, "time_now"),
+            "motionAllowed": _capability_setting(draft, "device.capabilities"),
+            **_draft_automation_settings(draft),
+        }
+        for field, (key, default, maximum) in TOKEN_LIMIT_FIELDS.items():
+            limit = draft.resource_policy.get(key, default)
+            preview[field] = limit if type(limit) is int and 0 <= limit <= maximum else None
+        try:
+            definitions.require_current_draft(draft, actor_user_id=owner, authorize=may_edit_draft)
+        except AgentDraftConflictError:
+            return {"status": "draft_conflict"}
+        return preview
+    if action in PROCEDURE_REVIEWS:
+        try:
+            definitions.require_current_draft(draft, actor_user_id=owner, authorize=may_edit_draft)
+            review = _draft_procedure_review(
+                draft,
+                values["procedure_name"],
+                removing=values["removing_procedure"],
+                can_read=may_edit_draft,
+            )
+            definitions.require_current_draft(draft, actor_user_id=owner, authorize=may_edit_draft)
+        except AgentDraftConflictError:
+            return {"status": "draft_conflict"}
+        if review is None:
+            return {"status": "draft_procedure_unavailable"}
+        _, procedure_version, digest = review
+        return {
+            "status": (
+                "draft_procedure_removal_ready"
+                if values["removing_procedure"]
+                else "draft_procedure_ready"
+            ),
+            "draft": _draft_summary(draft),
+            "procedureVersion": procedure_version,
+            "reviewDigest": digest,
+        }
+    if action == "inspect_agent_draft_references":
+        assert visit_open is not None
+        references, removable, unknown = _review_draft_capabilities(draft)
+        unsupported_policies = [
+            policy
+            for policy, field in REMOVABLE_DRAFT_POLICIES.items()
+            if _valid_draft_name(draft.name)
+            and getattr(draft, field) != _supported_draft_policy_entries(draft, policy)
+        ]
+        if references == "resolved":
+            if not draft.capability_bindings:
+                references = "none"
+            elif all(binding["effect"] == "deny" for binding in draft.capability_bindings):
+                references = "deny_only"
+        try:
+            if draft.skill_refs:
+                definitions.require_current_draft(
+                    draft, actor_user_id=owner, authorize=may_edit_draft
+                )
+            elif not may_edit_draft():
+                return {"status": "draft_conflict"}
+            skills = inspect_skill_references(draft, can_read=may_edit_draft)
+            obsolete = []
+            if skills in {"invalid_reference", "unavailable"} and _valid_draft_name(draft.name):
+                definitions.require_current_draft(
+                    draft, actor_user_id=owner, authorize=may_edit_draft
+                )
+                obsolete = obsolete_skill_reference_indexes(draft, can_read=may_edit_draft)
+            model = inspect_model_policy(draft)
+            try:
+                resolve_agent_limits(draft)
+            except ValueError:
+                runtime_policy = "blocked"
+            else:
+                runtime_policy = "supported"
+            if draft.skill_refs and model == "local_policy":
+                definitions.require_current_draft(
+                    draft, actor_user_id=owner, authorize=may_edit_draft
+                )
+            configured = (
+                _inspect_configured_model(draft) if model == "local_policy" else "not_applicable"
+            )
+            resident = "not_applicable"
+            if configured == "matches_configuration":
+                if not may_edit_draft():
+                    return {"status": "draft_conflict"}
+                resident = (
+                    inspect_resident(draft, revision, visit_open)
+                    if inspect_resident
+                    else "unavailable"
+                )
+                if resident == "draft_conflict":
+                    return {"status": "draft_conflict"}
+            definitions.require_current_draft(draft, actor_user_id=owner, authorize=may_edit_draft)
+        except AgentDraftConflictError:
+            return {"status": "draft_conflict"}
+        return {
+            "status": "draft_references_checked",
+            "capabilities": references,
+            "skills": skills,
+            "model": model,
+            "configuredModel": configured,
+            "residentModel": resident,
+            "runtimePolicy": runtime_policy,
+            **({"approvalPolicyBlocked": True} if draft.approval_policy else {}),
+            **({"delegationPolicyBlocked": True} if delegation_targets(draft) is None else {}),
+            **_stored_automation(draft),
+            **(
+                {"draft": _draft_summary(draft)}
+                if removable or unknown or obsolete or unsupported_policies
+                else {}
+            ),
+            **({"unsupportedPolicies": unsupported_policies} if unsupported_policies else {}),
+            **({"removableCapabilities": removable} if removable else {}),
+            **(
+                {
+                    "unknownAllowances": {
+                        "count": len(unknown),
+                        "digest": _reference_indexes_digest(unknown),
+                    }
+                }
+                if unknown
+                else {}
+            ),
+            **(
+                {
+                    "obsoleteProcedures": {
+                        "count": len(obsolete),
+                        "digest": _reference_indexes_digest(obsolete),
+                    }
+                }
+                if obsolete
+                else {}
+            ),
+        }
+    return None
+
+
+def _manage_agent_draft_lifecycle(
+    action: str,
+    owner: str,
+    definitions: AgentDefinitionStore,
+    draft: AgentDefinition,
+    revision: str,
+    model_digest: Any,
+    visit_open: Callable[[], bool] | None,
+    may_edit_draft: Callable[[], bool],
+) -> dict[str, object] | None:
+    try:
+        if action == "review_agent_draft_automation":
+            stored = _stored_automation(draft)
+            if not stored or not _valid_draft_name(draft.name):
+                return {"status": "draft_conflict"}
+            definitions.require_current_draft(draft, actor_user_id=owner, authorize=may_edit_draft)
+            return {
+                "status": "draft_automation_ready",
+                "draft": _draft_summary(draft),
+                **stored,
+            }
+        if action in {"get_agent_draft_model", "set_agent_draft_model"}:
+            if not may_edit_draft():
+                raise PermissionError("Agent draft workspace access is unavailable")
+            choice = _draft_model_choice(revision)
+            if action == "get_agent_draft_model":
+                definitions.require_current_draft(
+                    draft, actor_user_id=owner, authorize=may_edit_draft
+                )
+                if choice is None:
+                    return {"status": "draft_model_unavailable"}
+                if not _valid_draft_name(draft.name):
+                    return {"status": "draft_conflict"}
+                return {"status": "draft_model_ready", "draft": _draft_summary(draft), **choice}
+            if choice is None or choice["digest"] != model_digest:
+                return {"status": "draft_conflict"}
+
+            def may_save_model() -> bool:
+                return (
+                    may_edit_draft()
+                    and _draft_model_choice(revision) == choice
+                    and may_edit_draft()
+                )
+
+            model_policy = {
+                "allowed_providers": [choice["provider"]],
+                "allowed_models": [choice["model"]],
+            }
+            if draft.model_policy == model_policy:
+                definitions.require_current_draft(
+                    draft, actor_user_id=owner, authorize=may_save_model
+                )
+                return {"status": "draft_model_saved", "draft": _draft_summary(draft)}
+            saved = definitions.save_draft(
+                replace(draft, model_policy=model_policy, updated_at=datetime.now(UTC)),
+                actor_user_id=owner,
+                expected_revision=revision,
+                authorize=may_save_model,
+            )
+            _audit_change(owner, "agent_draft_model", "saved")
+            if not may_edit_draft():
+                raise PermissionError("Agent draft workspace access is unavailable")
+            definitions.require_current_draft(saved, actor_user_id=owner, authorize=may_save_model)
+            return {"status": "draft_model_saved", "draft": _draft_summary(saved)}
+        if action in {"get_validated_agent_draft", "get_approved_agent_draft"}:
+            if not _valid_draft_name(draft.name):
+                return {"status": "draft_conflict"}
+            definitions.require_current_draft(draft, actor_user_id=owner, authorize=may_edit_draft)
+            status = (
+                "draft_approval_ready"
+                if action == "get_validated_agent_draft"
+                else "draft_activation_ready"
+            )
+            return {
+                "status": status,
+                "draft": _draft_summary(draft),
+                **(_stored_automation(draft) if status == "draft_activation_ready" else {}),
+            }
+        if action in {"activate_agent_draft", "resume_agent"}:
+            assert visit_open is not None
+            status = _activate_resident(draft, revision, visit_open)
+            if not may_edit_draft():
+                raise PermissionError("Agent draft workspace access is unavailable")
+            return {"status": status}
+        if action in {"approve_agent_draft", "reapprove_agent"}:
+            saved = definitions.approve_reviewed_definition(
+                draft,
+                actor_user_id=owner,
+                confirmed_revision=revision,
+                authorize=may_edit_draft,
+                references_resolve=lambda checked: _draft_references_resolve(
+                    checked, can_read=may_edit_draft
+                ),
+            )
+            _audit_change(
+                owner,
+                "agent_draft_approval",
+                "renewed" if action == "reapprove_agent" else "saved",
+            )
+            if not may_edit_draft():
+                raise PermissionError("Agent draft workspace access is unavailable")
+            definitions.require_current_draft(saved, actor_user_id=owner, authorize=may_edit_draft)
+            return {"status": "draft_approved", "draft": _draft_summary(saved)}
+        if action == "validate_agent_draft":
+            saved = definitions.validate_draft(
+                draft,
+                actor_user_id=owner,
+                authorize=may_edit_draft,
+                references_resolve=lambda checked: _draft_references_resolve(
+                    checked, can_read=may_edit_draft
+                ),
+            )
+            _audit_change(owner, "agent_draft_validation", "saved")
+            if not may_edit_draft():
+                raise PermissionError("Agent draft workspace access is unavailable")
+            definitions.require_current_draft(saved, actor_user_id=owner, authorize=may_edit_draft)
+            return {
+                "status": "draft_validated",
+                "draft": _draft_summary(saved),
+                **_stored_automation(saved),
+            }
+        if action == "archive_agent_draft":
+            saved = definitions.archive_draft(draft, actor_user_id=owner, authorize=may_edit_draft)
+            _audit_change(owner, "agent_draft_archive", "saved")
+            if not may_edit_draft():
+                raise PermissionError("Agent draft workspace access is unavailable")
+            definitions.require_current_definition(
+                saved, actor_user_id=owner, authorize=may_edit_draft
+            )
+            return {"status": "draft_archived"}
+    except AgentDraftConflictError:
+        return {"status": "draft_conflict"}
+    except AgentDraftValidationError:
+        if not may_edit_draft():
+            return {"status": "draft_conflict"}
+        return {"status": "draft_validation_blocked"}
+    return None
+
+
+def _save_agent_draft_edit(
+    action: str,
+    owner: str,
+    payload: dict[str, Any],
+    definitions: AgentDefinitionStore,
+    draft: AgentDefinition,
+    revision: str,
+    values: dict[str, Any],
+    may_edit_draft: Callable[[], bool],
+) -> dict[str, object]:
+    try:
+        validate_previous = None
+        if action == "set_agent_draft_text":
+            changes = {payload["field"]: payload["text"]}
+            if payload["field"] == "purpose" and draft.description == draft.purpose:
+                changes["description"] = payload["text"]
+            audit_action = "agent_draft_text"
+        elif action == "set_agent_draft_wall_limit":
+            changes = {
+                "resource_policy": {**draft.resource_policy, "max_wall_seconds": values["seconds"]}
+            }
+            audit_action = "agent_draft_wall_limit"
+        elif action == "set_agent_draft_tool_limit":
+            changes = {
+                "resource_policy": {**draft.resource_policy, "max_tool_calls": values["tool_calls"]}
+            }
+            audit_action = "agent_draft_tool_limit"
+        elif action == "set_agent_draft_token_limit":
+            changes = {
+                "resource_policy": {**draft.resource_policy, values["token_key"]: values["tokens"]}
+            }
+            audit_action = "agent_draft_token_limit"
+        elif action == "set_agent_draft_read_retry_limit":
+            changes = {
+                "retry_policy": {**draft.retry_policy, "max_read_retries": values["read_retries"]}
+            }
+            audit_action = "agent_draft_read_retry_limit"
+        elif action == "clear_agent_draft_automation":
+            if not _stored_automation(draft):
+                return {"status": "draft_conflict"}
+            changes = {"trigger_definitions": (), "notification_policy": {}}
+            audit_action = "agent_draft_automation_clear"
+        elif action == "clear_agent_draft_policy":
+            supported_entries = _supported_draft_policy_entries(draft, values["policy"])
+            if getattr(draft, values["policy_field"]) == supported_entries:
+                return {"status": "draft_conflict"}
+            changes = {values["policy_field"]: supported_entries}
+            audit_action = "agent_draft_policy_clear"
+        elif action == "set_agent_draft_automation":
+            current_setting = _draft_automation_settings(draft)[values["automation_field"]]
+            if current_setting is values["selected"] or (
+                current_setting is None and values["selected"]
+            ):
+                return {"status": "draft_validation_blocked"}
+            if values["automation_field"] == "manualTrigger":
+                changes = {
+                    "trigger_definitions": ({"type": "manual"},) if values["selected"] else ()
+                }
+            else:
+                changes = {
+                    "notification_policy": {"channels": ["inbox"]} if values["selected"] else {}
+                }
+            audit_action = "agent_draft_automation_setting"
+        elif action == "set_agent_draft_private_memory":
+            if private_memory_setting(draft) is None:
+                return {"status": "draft_validation_blocked"}
+            changes = {
+                "memory_policy": (
+                    {"read_private_workspace": True} if values["memory_allowed"] else {}
+                )
+            }
+            audit_action = "agent_draft_private_memory"
+        elif action in ("set_agent_draft_clock", "set_agent_draft_motion"):
+            from rex.tools.registry import get_default_registry
+
+            current_setting = _capability_setting(draft, values["capability_id"])
+            if current_setting is None or current_setting is values["capability_allowed"]:
+                return {"status": "draft_validation_blocked"}
+            bindings = tuple(
+                rule
+                for rule in draft.capability_bindings
+                if rule.get("capability_id") != values["capability_id"]
+            )
+            if values["capability_allowed"]:
+                bindings += ({"capability_id": values["capability_id"], "effect": "allow"},)
+                proposed = replace(draft, capability_bindings=bindings)
+                if (
+                    inspect_capability_bindings(
+                        proposed, get_default_registry().capability_registry
+                    )
+                    != "resolved"
+                ):
+                    return {"status": "draft_validation_blocked"}
+            changes = {"capability_bindings": bindings}
+            audit_action = action.removeprefix("set_")
+        elif action == "remove_agent_draft_capability":
+            _, removable, _ = _review_draft_capabilities(draft)
+            if values["capability_id"] not in removable:
+                return {"status": "draft_validation_blocked"}
+            changes = {
+                "capability_bindings": tuple(
+                    rule
+                    for rule in draft.capability_bindings
+                    if not (
+                        rule["capability_id"] == values["capability_id"]
+                        and rule["effect"] == "allow"
+                    )
+                )
+            }
+            audit_action = "agent_draft_capability_removal"
+        elif action == "remove_unknown_agent_draft_allowances":
+            _, _, unknown = _review_draft_capabilities(draft)
+            if not unknown or _reference_indexes_digest(unknown) != values["reviewed_allowances"]:
+                return {"status": "draft_conflict"}
+            indexes = set(unknown)
+            changes = {
+                "capability_bindings": tuple(
+                    rule
+                    for index, rule in enumerate(draft.capability_bindings)
+                    if index not in indexes
+                )
+            }
+
+            def review_still_matches(previous: AgentDefinition) -> bool:
+                return _review_draft_capabilities(previous)[2] == unknown
+
+            validate_previous = review_still_matches
+            audit_action = "agent_draft_unknown_allowance_removal"
+        elif action == "remove_obsolete_agent_draft_procedures":
+            if not may_edit_draft():
+                return {"status": "draft_conflict"}
+            obsolete = obsolete_skill_reference_indexes(draft, can_read=may_edit_draft)
+            if not obsolete or _reference_indexes_digest(obsolete) != values["reviewed_procedures"]:
+                return {"status": "draft_conflict"}
+            indexes = set(obsolete)
+            changes = {
+                "skill_refs": tuple(
+                    ref for index, ref in enumerate(draft.skill_refs) if index not in indexes
+                )
+            }
+
+            def procedure_review_still_matches(previous: AgentDefinition) -> bool:
+                return (
+                    obsolete_skill_reference_indexes(previous, can_read=may_edit_draft) == obsolete
+                )
+
+            validate_previous = procedure_review_still_matches
+            audit_action = "agent_draft_obsolete_procedure_removal"
+        elif action in PROCEDURE_EDITS:
+            review = _draft_procedure_review(
+                draft,
+                values["procedure_name"],
+                removing=values["removing_procedure"],
+                can_read=may_edit_draft,
+            )
+            if review is None or review[2] != values["reviewed_procedure"]:
+                return {"status": "draft_conflict"}
+            procedure_ref, _, _ = review
+            if values["removing_procedure"]:
+                changes = {
+                    "skill_refs": tuple(ref for ref in draft.skill_refs if ref != procedure_ref)
+                }
+                audit_action = "agent_draft_procedure_unlink"
+            else:
+                changes = {"skill_refs": (*draft.skill_refs, procedure_ref)}
+                audit_action = "agent_draft_procedure_link"
+
+            def procedure_link_still_matches(previous: AgentDefinition) -> bool:
+                return (
+                    _draft_procedure_review(
+                        previous,
+                        values["procedure_name"],
+                        removing=values["removing_procedure"],
+                        can_read=may_edit_draft,
+                    )
+                    == review
+                )
+
+            validate_previous = procedure_link_still_matches
+        else:
+            changes = {"name": payload["name"]}
+            audit_action = "agent_draft_rename"
+        saved = definitions.save_draft(
+            replace(draft, **changes, updated_at=datetime.now(UTC)),
+            actor_user_id=owner,
+            expected_revision=revision,
+            authorize=may_edit_draft,
+            validate_previous=validate_previous,
+        )
+    except AgentDraftConflictError:
+        return {"status": "draft_conflict"}
+    except AgentDraftValidationError:
+        if not may_edit_draft():
+            return {"status": "draft_conflict"}
+        return {"status": "draft_validation_blocked"}
+    _audit_change(owner, audit_action, "saved")
+    if not may_edit_draft():
+        raise PermissionError("Agent draft workspace access is unavailable")
+    try:
+        definitions.require_current_draft(saved, actor_user_id=owner, authorize=may_edit_draft)
+    except AgentDraftConflictError:
+        return {"status": "draft_conflict"}
+    if action == "clear_agent_draft_automation":
+        if _stored_automation(saved):
+            return {"status": "draft_conflict"}
+        return {"status": "draft_automation_cleared", "draft": _draft_summary(saved)}
+    if action == "clear_agent_draft_policy":
+        if getattr(saved, values["policy_field"]) != supported_entries:
+            return {"status": "draft_conflict"}
+        return {
+            "status": "draft_policy_cleared",
+            "draft": _draft_summary(saved),
+            "policy": values["policy"],
+        }
+    if action == "set_agent_draft_automation":
+        settings = _draft_automation_settings(saved)
+        if settings[values["automation_field"]] is not values["selected"]:
+            return {"status": "draft_conflict"}
+        return {"status": "draft_automation_saved", "draft": _draft_summary(saved), **settings}
+    if action == "set_agent_draft_text":
+        return {
+            "status": "draft_text_saved",
+            "draft": _draft_summary(saved),
+            "text": saved.purpose if payload["field"] == "purpose" else saved.instructions,
+        }
+    if action == "set_agent_draft_wall_limit":
+        return {
+            "status": "draft_wall_limit_saved",
+            "draft": _draft_summary(saved),
+            "wallSeconds": saved.resource_policy["max_wall_seconds"],
+        }
+    if action == "set_agent_draft_tool_limit":
+        return {
+            "status": "draft_tool_limit_saved",
+            "draft": _draft_summary(saved),
+            "toolCalls": saved.resource_policy["max_tool_calls"],
+        }
+    if action == "set_agent_draft_token_limit":
+        return {
+            "status": "draft_token_limit_saved",
+            "draft": _draft_summary(saved),
+            values["token_field"]: saved.resource_policy[values["token_key"]],
+        }
+    if action == "set_agent_draft_read_retry_limit":
+        return {
+            "status": "draft_read_retry_limit_saved",
+            "draft": _draft_summary(saved),
+            "readRetries": saved.retry_policy["max_read_retries"],
+        }
+    if action == "set_agent_draft_private_memory":
+        return {
+            "status": "draft_private_memory_saved",
+            "draft": _draft_summary(saved),
+            "privateMemory": private_memory_setting(saved),
+        }
+    if action in ("set_agent_draft_clock", "set_agent_draft_motion"):
+        setting = "clock" if action == "set_agent_draft_clock" else "motion"
+        return {
+            "status": f"draft_{setting}_saved",
+            "draft": _draft_summary(saved),
+            f"{setting}Allowed": _capability_setting(saved, values["capability_id"]),
+        }
+    if action == "remove_agent_draft_capability":
+        if any(
+            rule["capability_id"] == values["capability_id"] and rule["effect"] == "allow"
+            for rule in saved.capability_bindings
+        ):
+            return {"status": "draft_validation_blocked"}
+        return {
+            "status": "draft_capability_removed",
+            "draft": _draft_summary(saved),
+            "capabilityId": values["capability_id"],
+        }
+    if action == "remove_unknown_agent_draft_allowances":
+        return {
+            "status": "draft_unknown_allowances_removed",
+            "draft": _draft_summary(saved),
+            "removedCount": len(unknown),
+        }
+    if action == "remove_obsolete_agent_draft_procedures":
+        return {
+            "status": "draft_obsolete_procedures_removed",
+            "draft": _draft_summary(saved),
+            "removedCount": len(obsolete),
+        }
+    if action in PROCEDURE_EDITS:
+        return {
+            "status": (
+                "draft_procedure_removed"
+                if values["removing_procedure"]
+                else "draft_procedure_added"
+            ),
+            "draft": _draft_summary(saved),
+            "reviewDigest": values["reviewed_procedure"],
+        }
+    return {"status": "draft_ready", "draft": _draft_summary(saved)}
+
+
+def _manage_agent_draft(
+    action: str,
+    owner: str,
+    payload: dict[str, Any],
+    visit_open: Callable[[], bool] | None,
+    definitions: AgentDefinitionStore,
+    inspect_resident: Callable[[AgentDefinition, str, Callable[[], bool]], str] | None,
+) -> dict[str, object]:
+    workspace = validate_workspace_scope(payload["workspace"])
+
+    def may_edit_draft() -> bool:
+        return (
+            (visit_open is None or visit_open())
+            and workspace in read_agent_workspace_grants(owner)
+            and (visit_open is None or visit_open())
+        )
+
+    def require_draft_access() -> None:
+        if not may_edit_draft():
+            raise PermissionError("Agent draft workspace access is unavailable")
+
+    created = _create_or_clone_agent_draft(
+        action, owner, payload, definitions, workspace, may_edit_draft, require_draft_access
+    )
+    if created is not None:
+        return created
+    revision, model_digest, values = _validate_draft_edit_fields(action, payload)
+    require_draft_access()
+    draft = definitions.get(
+        owner,
+        payload["agent_id"],
+        actor_user_id=owner,
+        require_current_access=require_draft_access,
+    )
+    require_draft_access()
+    special = _manage_draft_revision_or_restriction(
+        action,
+        owner,
+        payload,
+        definitions,
+        workspace,
+        draft,
+        revision,
+        may_edit_draft,
+        require_draft_access,
+    )
+    if special is not None:
+        return special
+    if action in {"get_validated_agent_draft", "approve_agent_draft"}:
+        expected_status = AgentLifecycle.VALIDATED
+    elif action in {"get_approved_agent_draft", "activate_agent_draft"}:
+        expected_status = AgentLifecycle.APPROVED
+    elif action == "resume_agent":
+        expected_status = AgentLifecycle.PAUSED
+    elif action == "reapprove_agent":
+        expected_status = AgentLifecycle.REVOKED
+    else:
+        expected_status = AgentLifecycle.DRAFT
+    if (
+        draft is None
+        or draft.workspace_scope != workspace
+        or draft.lifecycle_status is not expected_status
+        or definition_revision(draft) != revision
+    ):
+        return {"status": "draft_conflict"}
+    details = _read_agent_draft_details(
+        action,
+        owner,
+        definitions,
+        draft,
+        revision,
+        values,
+        visit_open,
+        inspect_resident,
+        may_edit_draft,
+    )
+    if details is not None:
+        return details
+    lifecycle = _manage_agent_draft_lifecycle(
+        action, owner, definitions, draft, revision, model_digest, visit_open, may_edit_draft
+    )
+    if lifecycle is not None:
+        return lifecycle
+    return _save_agent_draft_edit(
+        action, owner, payload, definitions, draft, revision, values, may_edit_draft
+    )
+
+
+def manage_workspaces(
+    payload: object,
+    *,
+    visit_open: Callable[[], bool] | None = None,
+    inspect_resident: Callable[[AgentDefinition, str, Callable[[], bool]], str] | None = None,
+) -> dict[str, object]:
+    payload, action, owner = _validate_workspace_request(payload, visit_open)
+    result = _manage_runs_and_mcp(action, owner, payload, visit_open)
+    if result is not None:
+        return result
+
+    authority = UnattendedAuthority()
+    result = _manage_workspace_consents(action, owner, payload, visit_open, authority)
+    if result is not None:
+        return result
+
+    definitions = AgentDefinitionStore()
+    if action in DRAFT_ACTIONS or action in ("create_agent_draft", "clone_agent_draft"):
+        return _manage_agent_draft(
+            action, owner, payload, visit_open, definitions, inspect_resident
+        )
+    result = _manage_agent_notes_and_monitors(
+        action, owner, payload, visit_open, authority, definitions
+    )
+    if result is not None:
+        return result
+    return _workspace_snapshot(action, owner, payload, visit_open, authority, definitions)
 
 
 def _permits_private_memory(definition: AgentDefinition) -> bool:
