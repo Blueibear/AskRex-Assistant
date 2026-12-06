@@ -14,13 +14,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green" alt="MIT license"></a>
 </p>
 
-**A local-first desktop assistant for chatting, talking, and getting things done with tools you control.**
+**Your voice. Your AI. Your hardware.**
 
-Use a local model with LM Studio or Ollama, or configure an optional cloud provider. AskRex combines text chat, Hold to Talk, and a Python CLI with permissions and verification for actions such as controlling Home Assistant. Windows is the primary desktop target.
+AskRex is a local-first, voice-first personal AI assistant built around a persistent, hands-free voice loop. The goal is simple: say your wake word, ask a question or give a command, hear Rex respond, and carry on without opening an app or sitting at a keyboard.
+
+The voice loop is the heart of AskRex. Text chat, desktop controls, smart-home integration, and the iPhone companion extend that experience. Use LM Studio or Ollama for local model inference, or configure an optional cloud provider. Windows is the primary desktop target; reliable screenless household voice operation is the central development priority.
 
 ## Table of Contents
 
 - [Getting Started](#getting-started)
+- [The Voice Loop](#the-voice-loop)
 - [Features](#features)
 - [Current Status](#current-status)
 - [Capabilities & Status](#capabilities--status)
@@ -32,7 +35,7 @@ Use a local model with LM Studio or Ollama, or configure an optional cloud provi
 
 ## Getting Started
 
-For a first look from source, start with **text chat**. You need Python 3.11 and a configured model. The developer desktop also needs Node.js and npm. See the [installation guide](INSTALL.md) for OS-specific setup, voice and GPU dependencies, and Windows packaging.
+To try AskRex from source, first verify the model connection and then enable voice. You need Python 3.11, a configured model, a microphone, and speakers. The developer desktop also needs Node.js and npm. See the [installation guide](INSTALL.md) for OS-specific setup, voice and GPU dependencies, and Windows packaging.
 
 1. **Clone** the repository.
 
@@ -43,14 +46,14 @@ For a first look from source, start with **text chat**. You need Python 3.11 and
 
 2. **Install** the source runtime using PowerShell on Windows (`.\install.ps1`) or Bash on macOS/Linux (`bash install.sh`). The [installation guide](INSTALL.md) explains the available profiles.
 3. **Configure a model.** With LM Studio, load a model and start the local server (default `http://localhost:1234/v1`). With Ollama, start its server and select an installed model. Choose the matching provider in AskRex.
-4. **Verify** your setup and try text chat with the virtual environment active.
+4. **Verify** your setup and model connection with the virtual environment active.
 
    ```text
    python -m rex doctor
    python -m rex
    ```
 
-5. **Run the Electron developer desktop** from the repository root on Windows.
+5. **Run the Electron developer desktop** from the repository root on Windows, then configure your microphone and speaker and try Hold to Talk.
 
    ```powershell
    cd gui
@@ -64,10 +67,42 @@ See the [Windows quickstart](README.windows.md) and [CLI quick reference](docs/Q
 >
 > **Advanced / Developer Install**: See the [advanced installation guide](docs/advanced-install.md) for source voice workflows, GPU/CUDA dependencies, and other developer installation paths.
 
+## The Voice Loop
+
+AskRex is designed to be available by voice, not just when its desktop window is open. The voice pipeline connects microphone input, wake-word detection or manual activation, speech-to-text, model inference and permission-controlled tools, and text-to-speech. After a spoken reply, the loop can listen for the next interaction.
+
+```text
+Wake word / Hold to Talk
+          |
+          v
+Capture speech -> Speech-to-text -> Rex + permitted tools
+                                         |
+                                         v
+Listen again <- Speaker playback <- Text-to-speech
+```
+
+With a configured wake word, the intended experience is to say "Rex", then ask a question, set a timer, or request an authorized Home Assistant action and hear the result. Local speech recognition, speech synthesis, and model inference can all run on your hardware when local providers and their dependencies are configured. Choosing a cloud provider or a network integration may send requests outside your computer.
+
+### Try voice today
+
+- **Electron Hold to Talk:** the supported end-user voice path. Configure input/output devices and voice dependencies, then speak and listen to the response. It supports repeated turns, streaming, cancellation, and playback.
+- **Source wake-word voice loop (beta):** after completing the voice prerequisites in [advanced installation](docs/advanced-install.md) and checking `python -m rex doctor`, run the following from the repository root in your configured Python 3.11 environment:
+
+  ```text
+  python rex_loop.py --mode wake-word
+  ```
+
+  Configure a compatible wake-word model or embedding for "Rex", or use a supported fallback keyword. Run `python rex_loop.py --mode hold-to-talk` for the explicit manual source mode. Both source commands are advanced/developer-only paths.
+- **Persistent Windows voice runtime:** the packaged architecture separates the Rex Core and Voice Agent from Electron so the background runtime can survive GUI exit and start at Windows sign-in. Automated lifecycle and installed-artifact evidence exists; reliable physical wake-word activation, microphone/speaker operation, and clean reboot/sign-in acceptance are still release gates.
+
+The focus is dependable wake detection, natural speech capture, clear spoken answers, responsive cancellation, safe handling of microphone/device loss, and privacy controls that put the user in charge. No screenless or always-on capability should be considered production-ready until the physical-device acceptance checks pass.
+
+For configuration and diagnostics, see [Running AskRex](RUNNING.md#background-rex-runtime-windows-packaged), [voice pipeline diagnostics](docs/voice_pipeline.md), and [troubleshooting](docs/troubleshooting.md).
+
 ## Features
 
-- **Local chat.** Use a model on your computer for everyday questions. Try asking AskRex to summarize a short piece of text after connecting your model.
-- **Hands-on voice.** Use Hold to Talk for a voice turn. Speech recognition, speech synthesis, and model inference can run locally when their dependencies are configured. Wake-word operation is beta.
+- **Voice-first interaction.** Wake-word and Hold-to-Talk activation feed the speech-to-text, assistant, and text-to-speech loop. The manual Electron path is supported; hands-free wake-word operation remains beta.
+- **Local model inference and text chat.** Choose a model on your own machine through LM Studio or Ollama, or an optional cloud provider. Text chat and desktop controls complement voice and help diagnose setup.
 - **Tools and automations.** Connect Home Assistant and start with a read-only request, such as checking whether a light is on. Sensitive actions require confirmation. Action results distinguish verified outcomes from attempts that could not be verified.
 - **Personal workflows.** Explore timers, reminders, and memory from the supported interfaces. Email, calendar, and other integrations have different levels of support. Check the [integration status](INTEGRATIONS_STATUS.md) before configuring them.
 
@@ -78,7 +113,8 @@ AskRex is in active development. This repository contains the Python core, the E
 | Area | What to expect |
 | --- | --- |
 | Windows desktop | Electron is the main user interface. Review builds use a managed Python runtime. A signed public installer and physical audio acceptance remain release gates. |
-| Text and voice | Source workflows support text chat and Hold to Talk. Microphone and speaker behavior depends on the machine and audio configuration. |
+| Voice loop (primary experience) | Hold to Talk is supported in Electron; developer wake-word operation is beta. Persistent Windows background lifecycle is implemented and artifact-tested. Physical hands-free, microphone, speaker, and reboot/sign-in acceptance remain release gates. |
+| Text chat | Source workflows and the desktop GUI provide an alternative to voice and a way to verify model setup. |
 | Providers and integrations | Local and optional cloud providers are configurable. Cloud and service integrations need their own credentials and live validation. See [supported and experimental integrations](INTEGRATIONS_STATUS.md). |
 | iPhone companion | The gateway and companion are in development. Signed builds, pairing on a physical iPhone, and end-to-end device testing remain open. |
 
@@ -123,11 +159,12 @@ Home Assistant result wording mirrors the verification evidence. `attempted_unve
 
 ## Roadmap
 
-The first goal is a dependable personal pilot on Windows. These are development priorities. Features move toward release as their automated and hands-on checks pass.
+The first goal is a dependable, hands-free personal voice assistant on Windows. Wake-word and screenless voice reliability come first; other interfaces and integrations serve that goal. Features move toward release as their automated and hands-on checks pass.
 
 | Milestone | What we are working toward |
 | --- | --- |
-| Reliable personal pilot | Repeatable setup and startup, local text chat, Hold to Talk, clear diagnostics, and real microphone and speaker testing. |
+| Voice loop reliability | Reliable wake-word detection, speech capture, local STT/model/TTS, spoken replies, cancellation, device selection, and real microphone and speaker testing. |
+| Screenless personal pilot | Repeatable Windows setup, persistent Core and Voice Agent startup, clean reboot/sign-in and GUI-close survival, privacy controls, and clear diagnostics. |
 | Everyday tools | Dependable timers and reminders, live Home Assistant verification, and clearer status for optional integrations. |
 | Smarter local workflows | Better context budgeting and memory retrieval, reusable verified procedures, and bounded multi-step actions with approvals. |
 | Desktop and iPhone readiness | A signed Windows installer, a signed iPhone build, physical pairing and scoped permissions, and tested updates. |
