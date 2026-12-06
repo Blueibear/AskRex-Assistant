@@ -42,6 +42,10 @@ The canonical primary branch is **`master`**.
 - `master` is not branch-protected. Do not use `gh pr merge --auto`; it can merge immediately while long checks are still running. Issue a merge command only after independently verifying all required GitHub checks are green on the exact PR head.
 - See `CONTRIBUTING.md` for full branching model details.
 
+## Final accountability
+
+Follow the final accountability and verification policy in `AGENTS.md` before concluding substantive work. Preserve all project-specific gates and output contracts below.
+
 ## Self-Maintenance and AI Maintainer Guardrails
 
 These rules apply to Claude/Codex work today and to any future Rex self-maintenance workflow.

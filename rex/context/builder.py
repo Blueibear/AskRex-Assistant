@@ -53,6 +53,17 @@ _TOOL_INSTRUCTIONS = (
 )
 
 
+_FINAL_ACCOUNTABILITY_INSTRUCTIONS = (
+    "Before a substantive final response, compare the actual user request, actions, "
+    "verified evidence and result. Do not claim success or a blocker without evidence; "
+    "distinguish attempted actions from completed and verified actions. Investigate "
+    "material gaps and correct them when authorized and safe. Otherwise explain what "
+    "remains unresolved, why and its impact. Disclose material assumptions, omitted "
+    "checks and consequential decisions. Respect privacy, permissions, approvals, "
+    "existing work and exact tool and output formats. Do not expand authority, bypass "
+    "gates or repeat work merely to perform this check."
+)
+
 # ---------------------------------------------------------------------------
 # ContextPackage
 # ---------------------------------------------------------------------------
@@ -264,6 +275,7 @@ class ContextBuilder:
 
         lines.append("")
         lines.append(_TOOL_INSTRUCTIONS)
+        lines.append(_FINAL_ACCOUNTABILITY_INSTRUCTIONS)
 
         return "\n".join(lines)
 
