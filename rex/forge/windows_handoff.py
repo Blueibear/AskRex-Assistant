@@ -40,6 +40,8 @@ sys.stdout.write(receiver.receive(sys.stdin.buffer).digest)
 
 
 def _new_job() -> int:
+    if sys.platform != "win32":
+        raise ForgeCandidateError("Forge Windows job controls are unavailable")
     # pywin32's CreateJobObject wrapper requires a string name. Leave the
     # job unnamed and non-inheritable so it cannot be reopened by name.
     create = ctypes.WinDLL("kernel32", use_last_error=True).CreateJobObjectW

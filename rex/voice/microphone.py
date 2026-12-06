@@ -33,27 +33,6 @@ from rex.voice.transcripts import (
 )
 
 
-def _resample_mono(audio: AudioArray, *, target_frames: int) -> AudioArray:
-    """Resample mono float audio to an exact frame count using linear interpolation."""
-    np = _require_numpy()
-    source = np.asarray(audio, dtype=np.float32).reshape(-1)
-    if target_frames <= 0:
-        raise AudioDeviceError("Target resample frame count must be positive")
-    if source.size == 0:
-        raise AudioDeviceError("Audio capture returned no samples")
-    if source.size == target_frames:
-        return cast(AudioArray, source)
-    if source.size == 1:
-        return cast(AudioArray, np.full(target_frames, source[0], dtype=np.float32))
-
-    source_positions = np.linspace(0.0, 1.0, num=source.size, endpoint=True)
-    target_positions = np.linspace(0.0, 1.0, num=target_frames, endpoint=True)
-    return cast(
-        AudioArray,
-        np.interp(target_positions, source_positions, source).astype(np.float32, copy=False),
-    )
-
-
 def _vl():
     """Return the ``rex.voice_loop`` facade module at call time.
 

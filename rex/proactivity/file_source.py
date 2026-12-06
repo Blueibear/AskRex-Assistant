@@ -7,6 +7,7 @@ import ctypes
 import hashlib
 import json
 import os
+import sys
 from collections.abc import Callable
 from contextlib import ExitStack
 from ctypes import wintypes
@@ -286,6 +287,8 @@ class _FileBasicInfo(ctypes.Structure):
 
 
 def _open_child(parent: int, name: str) -> int:
+    if sys.platform != "win32":
+        raise OSError("Reviewed Windows file metadata is unavailable on this platform")
     # Open exactly one component relative to the pinned directory handle.
     # Open the named component itself, including when it is a reparse point.
     name_bytes = name.encode("utf-16-le")
@@ -323,6 +326,8 @@ def _open_child(parent: int, name: str) -> int:
 
 
 def _leaf_metadata(handle: int, size: int) -> FileMetadata:
+    if sys.platform != "win32":
+        raise OSError("Reviewed Windows file metadata is unavailable on this platform")
     query = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandleEx
     query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
     query.restype = wintypes.BOOL

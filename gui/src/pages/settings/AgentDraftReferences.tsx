@@ -36,19 +36,23 @@ export function AgentDraftReferences({ agent, disabled, addProcedure, removeProc
 }): ReactElement {
   const [inspection, setInspection] = useState<DraftReferenceInspection>()
   const [busy, setBusy] = useState(false)
-  const [procedureName, setProcedureName] = useState('')
+  const [procedureEntry, setProcedureEntry] = useState({ name: '' })
+  const currentProcedureEntry = useRef(procedureEntry)
   const [focusEpoch, setFocusEpoch] = useState(0)
   const request = useRef<string | null>(null)
   const currentInspection = useRef<DraftReferenceInspection | null>(null)
   const activeVisit = useRef<symbol | null>(null)
   const visit = useMemo(() => disabled ? null : Symbol(String(focusEpoch)), [disabled, focusEpoch])
   const result = inspection?.result
+  const procedureName = procedureEntry.name.trim()
 
   useLayoutEffect(() => {
     activeVisit.current = visit
     setInspection(undefined)
     setBusy(false)
-    setProcedureName('')
+    const clearedEntry = { name: '' }
+    currentProcedureEntry.current = clearedEntry
+    setProcedureEntry(clearedEntry)
     if (visit === null) return
     function retire(): void {
       activeVisit.current = null
@@ -95,6 +99,10 @@ export function AgentDraftReferences({ agent, disabled, addProcedure, removeProc
 
   function reviewRemoval(remove: () => void): void {
     if (canReview() && currentInspection.current === inspection) remove()
+  }
+
+  function reviewProcedure(review: (name: string) => void): void {
+    if (canReview() && currentProcedureEntry.current === procedureEntry && procedureName) review(procedureName)
   }
 
   return (
@@ -172,21 +180,25 @@ export function AgentDraftReferences({ agent, disabled, addProcedure, removeProc
       )}
       <form className="flex flex-wrap items-end gap-2" onSubmit={event => {
         event.preventDefault()
-        if (canReview() && procedureName.trim()) addProcedure(procedureName.trim())
+        reviewProcedure(addProcedure)
       }}>
         <label className="flex flex-col gap-1">
           <span>Exact private procedure name</span>
           <input type="text" required maxLength={160} autoComplete="off"
             className="rounded border border-border bg-surface px-2 py-1"
-            value={procedureName} disabled={disabled || busy}
-            onChange={event => setProcedureName(event.target.value)} />
+            value={procedureEntry.name} disabled={disabled || busy}
+            onChange={event => {
+              if (!canReview()) return
+              const entry = { name: event.target.value }
+              currentProcedureEntry.current = entry
+              setProcedureEntry(entry)
+            }} />
         </label>
         <button type="submit" className="rounded border border-border px-2 py-1"
-          disabled={disabled || busy || !procedureName.trim()}>Review adding link</button>
+          disabled={disabled || busy || !procedureName}>Review adding link</button>
         <button type="button" className="rounded border border-border px-2 py-1"
-          disabled={disabled || busy || !procedureName.trim()} onClick={() => {
-            if (canReview() && procedureName.trim()) removeProcedure(procedureName.trim())
-          }}>Review removing link</button>
+          disabled={disabled || busy || !procedureName}
+          onClick={() => reviewProcedure(removeProcedure)}>Review removing link</button>
       </form>
     </div>
   )

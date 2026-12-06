@@ -27,6 +27,7 @@ import errno
 import importlib
 import os
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -107,9 +108,11 @@ def is_redirected_path(path: Path) -> bool:
         info = path.lstat()
     except FileNotFoundError:
         return False
-    return stat.S_ISLNK(info.st_mode) or bool(
-        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    )
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if sys.platform == "win32":
+        return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    return False
 
 
 @contextmanager

@@ -6,6 +6,7 @@ import functools
 import inspect
 import re
 import wave
+from collections.abc import Callable
 from importlib.util import find_spec
 from io import BytesIO
 from typing import Any, cast
@@ -191,7 +192,7 @@ def apply_xtts_safe_globals() -> bool:
 
         import torch
 
-        classes: list[tuple[type, str]] = []
+        classes: list[Callable[..., Any] | tuple[Callable[..., Any], str]] = []
         for module_name, attribute in REVIEWED_XTTS_GLOBALS:
             value = getattr(importlib.import_module(module_name), attribute)
             if not isinstance(value, type):

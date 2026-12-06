@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from rex.background.desktop_agent import MAX_DESKTOP_FLIGHT_PREVIEW_CHARS
+from rex.background.desktop_agent import MAX_DESKTOP_DIAGNOSTICS_CHARS
 from rex.runtime import AuthorizationSnapshotRef, EventKind, TurnContext, TurnEngine
 from rex.runtime.flight_recorder import (
     EXPORT_SCHEMA,
@@ -105,7 +105,7 @@ def build_vectors() -> dict[str, object]:
         install_flight_recorder(previous)
     return {
         "schema": EXPORT_SCHEMA,
-        "max_reply_chars": MAX_DESKTOP_FLIGHT_PREVIEW_CHARS,
+        "max_reply_chars": MAX_DESKTOP_DIAGNOSTICS_CHARS,
         "vectors": vectors,
     }
 
@@ -123,7 +123,7 @@ def test_vectors_fit_the_core_reply_cap_and_hold_no_private_values():
     for vector in build_vectors()["vectors"]:
         preview = vector["preview"]
         reply = json.dumps(preview, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
-        assert len(reply) <= MAX_DESKTOP_FLIGHT_PREVIEW_CHARS, vector["name"]
+        assert len(reply) <= MAX_DESKTOP_DIAGNOSTICS_CHARS, vector["name"]
         assert len(preview["traces"]) == 1
         for marker in (OWNER, "private reply", "private detail"):
             assert marker not in reply

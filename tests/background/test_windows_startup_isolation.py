@@ -15,9 +15,13 @@ import pytest
 from rex.background import windows_startup as ws
 
 INSTALLED_ROOT = Path(r"C:\Users\ExampleUser\AppData\Roaming\rex-gui")
-INSTALLED_PYW = Path(r"C:\Users\ExampleUser\AppData\Local\Programs\AskRex\resources\python\pythonw.exe")
+INSTALLED_PYW = Path(
+    r"C:\Users\ExampleUser\AppData\Local\Programs\AskRex\resources\python\pythonw.exe"
+)
 REVIEW_ROOT = Path(r"D:\AskRex Example Workspace\Runtime-Sandbox\review profile\rex-gui")
-REVIEW_PYW = Path(r"D:\AskRex Example Workspace\Runtime-Sandbox\review-final\resources\python\pythonw.exe")
+REVIEW_PYW = Path(
+    r"D:\AskRex Example Workspace\Runtime-Sandbox\review-final\resources\python\pythonw.exe"
+)
 
 
 def _xml_for(command: str, arguments: str) -> str:
@@ -121,7 +125,15 @@ def test_real_normalization_folds_case_and_separators(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "values",
     [
-        ["-m", "rex.background.cli", "supervisor", "-r", r"C:\Users\ExampleUser\Rex Data", "-u", "j"],
+        [
+            "-m",
+            "rex.background.cli",
+            "supervisor",
+            "-r",
+            r"C:\Users\ExampleUser\Rex Data",
+            "-u",
+            "j",
+        ],
         ["-r", "C:\\trailing slash\\", "-u", 'quote"inside', "-p"],
         ["a\\\\b", 'c d"e', "", "\\\\server\\share\\x y"],
     ],

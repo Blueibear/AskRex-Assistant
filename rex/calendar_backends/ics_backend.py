@@ -32,6 +32,7 @@ from __future__ import annotations
 import logging
 import os
 import stat
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO
@@ -156,7 +157,7 @@ def scheduled_ics_path(source: str) -> Path:
     path = Path(source)
     if not path.is_absolute() or ".." in path.parts or path.suffix.lower() != ".ics":
         raise CalendarSourceError("Scheduled ICS requires an absolute local file path")
-    if os.name == "nt":
+    if sys.platform == "win32":
         import ctypes
 
         if (
