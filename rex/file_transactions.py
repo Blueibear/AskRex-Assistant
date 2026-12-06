@@ -36,6 +36,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
 
+# FILE_ATTRIBUTE_REPARSE_POINT (Windows SDK); inspect any returned attribute bits.
+_REPARSE_POINT_FLAG = stat.FILE_ATTRIBUTE_REPARSE_POINT if sys.platform == "win32" else 0x400
+
 DEFAULT_LOCK_TIMEOUT_SECONDS = 10.0
 _POLL_SECONDS = 0.02
 _CONTENDED_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EDEADLK})
@@ -110,9 +113,7 @@ def is_redirected_path(path: Path) -> bool:
         return False
     if stat.S_ISLNK(info.st_mode):
         return True
-    if sys.platform == "win32":
-        return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-    return False
+    return bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT_FLAG)
 
 
 @contextmanager

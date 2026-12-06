@@ -30,6 +30,7 @@ python-dotenv = "==1.2.2"
 
 # Web Scraping
 beautifulsoup4 = "==4.12.3"
+defusedxml = "==0.7.1"
 
 # Configuration / Validation
 pydantic = "==2.10.5"

@@ -23,3 +23,11 @@ criteria with the actions actually taken, evidence inspected, and actual result.
 - Apply this check proportionately. Preserve existing tool, output, handoff, and
   review contracts. This self-check is not independent approval or proof of a
   passed acceptance gate.
+
+### Voice blocking I/O audit
+
+Keep capture, transcription, synthesis and playback off the event loop. Use
+the lease-aware foreground_to_thread or start_foreground_thread helpers for
+blocking audio work. They preserve the foreground activity lease until the
+worker actually exits, including when a caller cancels its wait. Do not
+replace them with synchronous calls or untracked work.

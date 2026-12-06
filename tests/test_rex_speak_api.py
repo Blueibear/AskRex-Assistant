@@ -59,13 +59,12 @@ def _load_app(monkeypatch, tmp_path) -> tuple:
     if "config" in sys.modules:
         monkeypatch.setattr(sys.modules["config"], "_cached_config", None, raising=False)
 
-    if module_name in sys.modules:
-        del sys.modules[module_name]
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
 
     module = importlib.import_module(module_name)
     dummy_engine = DummyTTS()
-    module._TTS_ENGINE = dummy_engine
-    module._get_tts_engine = lambda: dummy_engine
+    monkeypatch.setattr(module, "_TTS_ENGINE", dummy_engine)
+    monkeypatch.setattr(module, "_get_tts_engine", lambda: dummy_engine)
 
     # Mock generate_speech to avoid real TTS/audio dependencies
     def _fake_generate_speech(text: str, language: str, user_key: str) -> bytes:
@@ -97,8 +96,7 @@ def test_import_without_api_key(monkeypatch):
     monkeypatch.setenv("REX_ACTIVE_USER", "james")
     _mock_tts(monkeypatch)
 
-    if module_name in sys.modules:
-        del sys.modules[module_name]
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
 
     # Import should succeed without API key
     module = importlib.import_module(module_name)
@@ -114,8 +112,7 @@ def test_missing_api_key_prevents_start(monkeypatch):
     monkeypatch.setenv("REX_ACTIVE_USER", "james")
     _mock_tts(monkeypatch)
 
-    if module_name in sys.modules:
-        del sys.modules[module_name]
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
 
     module = importlib.import_module(module_name)
 

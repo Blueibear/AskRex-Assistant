@@ -37,6 +37,7 @@ dependencies = [
 
     # Web Scraping
     "beautifulsoup4>=4.12.0",
+    "defusedxml==0.7.1",  # Reject DTDs, entities and external references in Task Scheduler XML.
 
     # Security-Critical Dependencies (minimum versions with CVE fixes)
     "cryptography>=46.0.5",  # CVE-2026-26007 fixed in 46.0.5

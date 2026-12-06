@@ -57,9 +57,15 @@ class TestTTSEngineLoads:
         """TextToSpeech initialises and stores _tts when XTTS succeeds."""
         fake_cls, fake_instance = _make_fake_tts_class()
         fake_torch = _make_fake_torch(cuda_available=False)
+        from rex.runtime.warm import WarmRuntimeManager
+
+        manager = WarmRuntimeManager(max_cost_mb=4096)
 
         with (
             patch("rex.voice_loop._lazy_import_tts", return_value=fake_cls),
+            patch("rex.tts_utils.apply_xtts_safe_globals", return_value=True) as safe_load,
+            patch("rex.tts_utils.apply_xtts_generation_compat", return_value=True),
+            patch("rex.runtime.warm.get_global_warm_runtime", return_value=manager),
             patch.dict(sys.modules, {"torch": fake_torch}),
             patch("rex.voice_loop.import_module", return_value=fake_torch),
             patch("rex.voice_loop.settings") as mock_settings,
@@ -70,7 +76,10 @@ class TestTTSEngineLoads:
             from rex.voice_loop import TextToSpeech
 
             tts = TextToSpeech(language="en")
+            safe_load.assert_called_once_with()
             assert tts._tts is fake_instance
+            fake_cls.assert_called_once()
+        manager.close()
 
     def test_loads_with_xtts_init_failure(self):
         """TextToSpeech still loads even when XTTS model init raises."""

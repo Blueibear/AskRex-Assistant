@@ -115,7 +115,7 @@ class TestBlockingIO:
     def test_all_blocking_audio_in_to_thread(self):
         """asyncio.to_thread wraps all blocking audio calls."""
         src = _src()
-        count = src.count("asyncio.to_thread(")
+        count = src.count("asyncio.to_thread(") + src.count("foreground_to_thread(")
         assert count >= 4, f"Expected at least 4 asyncio.to_thread calls, found {count}"
 
 
@@ -128,7 +128,7 @@ class TestSTTOffloaded:
         idx = src.index("async def transcribe(")
         end_idx = src.index("class TextToSpeech", idx)
         body = src[idx:end_idx]
-        assert "asyncio.to_thread" in body
+        assert "asyncio.to_thread" in body or "foreground_to_thread" in body
 
     def test_no_whisper_call_outside_thread(self):
         """whisper model inference must happen inside asyncio.to_thread."""
@@ -151,7 +151,7 @@ class TestXTTSOffloaded:
         idx = src.index("async def _synthesize_and_play_chunk")
         end_idx = src.index("async def speak_streaming", idx)
         body = src[idx:end_idx]
-        assert "asyncio.to_thread" in body
+        assert "asyncio.to_thread" in body or "foreground_to_thread" in body
         tts_call_pos = body.index("tts_to_file")
         before = body[:tts_call_pos]
         assert "def _synthesize" in before
@@ -165,7 +165,9 @@ class TestDocumentation:
         """Either AGENTS.md documents the blocking audit or voice_loop.py has a comment."""
         agents_md = REPO_ROOT / "AGENTS.md"
         src = _src()
-        has_comment = "asyncio.to_thread" in src and "blocking" in src.lower()
+        has_comment = (
+            "asyncio.to_thread" in src or "foreground_to_thread" in src
+        ) and "blocking" in src.lower()
         agents_documented = (
             agents_md.exists() and "blocking" in agents_md.read_text(encoding="utf-8").lower()
         )

@@ -4,6 +4,7 @@ requests==2.34.2
 pydantic==2.13.4
 python-dotenv==1.2.2
 beautifulsoup4==4.15.0
+defusedxml==0.7.1
 cryptography==50.0.0
 setuptools==84.2.1
 pillow==13.0.0

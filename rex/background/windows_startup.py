@@ -18,7 +18,10 @@ import re
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path, PureWindowsPath
-from xml.etree import ElementTree
+from xml.etree.ElementTree import ParseError
+
+from defusedxml.common import DefusedXmlException
+from defusedxml.ElementTree import fromstring
 
 SCHTASKS_TIMEOUT_SECONDS = 15.0
 SCHTASKS_TASK_ACTION_MAX_CHARS = 262
@@ -291,8 +294,8 @@ def parse_task_action(task_xml: str) -> tuple[str, list[str]] | None:
     if len(task_xml) > 262_144 or "<!DOCTYPE" in task_xml:
         return None
     try:
-        task = ElementTree.fromstring(task_xml)
-    except ElementTree.ParseError:
+        task = fromstring(task_xml, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+    except (ParseError, DefusedXmlException):
         return None
     prefix = f"{{{_TASK_NAMESPACE}}}" if task.tag == f"{{{_TASK_NAMESPACE}}}Task" else ""
     if task.tag != f"{prefix}Task":

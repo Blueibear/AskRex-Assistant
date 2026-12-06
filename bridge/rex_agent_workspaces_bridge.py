@@ -3293,12 +3293,29 @@ def _save_agent_draft_edit(
         definitions.require_current_draft(saved, actor_user_id=owner, authorize=may_edit_draft)
     except AgentDraftConflictError:
         return {"status": "draft_conflict"}
+    response_values = {}
+    if action == "clear_agent_draft_policy":
+        response_values["supported_entries"] = supported_entries
+    elif action == "remove_unknown_agent_draft_allowances":
+        response_values["unknown"] = unknown
+    elif action == "remove_obsolete_agent_draft_procedures":
+        response_values["obsolete"] = obsolete
+    return _saved_draft_response(action, payload, saved, values, response_values)
+
+
+def _saved_draft_response(
+    action: str,
+    payload: dict[str, Any],
+    saved: AgentDefinition,
+    values: dict[str, Any],
+    response_values: dict[str, Any],
+) -> dict[str, object]:
     if action == "clear_agent_draft_automation":
         if _stored_automation(saved):
             return {"status": "draft_conflict"}
         return {"status": "draft_automation_cleared", "draft": _draft_summary(saved)}
     if action == "clear_agent_draft_policy":
-        if getattr(saved, values["policy_field"]) != supported_entries:
+        if getattr(saved, values["policy_field"]) != response_values["supported_entries"]:
             return {"status": "draft_conflict"}
         return {
             "status": "draft_policy_cleared",
@@ -3368,13 +3385,13 @@ def _save_agent_draft_edit(
         return {
             "status": "draft_unknown_allowances_removed",
             "draft": _draft_summary(saved),
-            "removedCount": len(unknown),
+            "removedCount": len(response_values["unknown"]),
         }
     if action == "remove_obsolete_agent_draft_procedures":
         return {
             "status": "draft_obsolete_procedures_removed",
             "draft": _draft_summary(saved),
-            "removedCount": len(obsolete),
+            "removedCount": len(response_values["obsolete"]),
         }
     if action in PROCEDURE_EDITS:
         return {

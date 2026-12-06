@@ -355,8 +355,6 @@ jobs:
         shell: bash
         run: |
           pytest -m "not slow and not audio and not gpu" -rs --cov=rex --cov-fail-under=75 --cov-report=term-missing --cov-report=html --cov-report=xml 2>&1 | tee coverage.txt
-        env:
-          REX_FILE_LOGGING_ENABLED: "false"
 
       - name: Enforce skipped-test budget
         run: python scripts/check_skip_budget.py coverage.txt
@@ -365,8 +363,6 @@ jobs:
         shell: bash
         run: |
           pytest -m integration -q
-        env:
-          REX_FILE_LOGGING_ENABLED: "false"
 
       - name: 🔒 Verify tests did not modify tracked files
         if: always()

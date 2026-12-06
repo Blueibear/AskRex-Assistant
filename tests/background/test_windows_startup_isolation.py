@@ -290,3 +290,10 @@ def test_cli_reports_scoped_name_and_bounded_uninstall_result(
     assert background_cli.main(argv) == 1
     out = capsys.readouterr().out
     assert "startup_removal_failed" in out and "private" not in out
+
+
+def test_task_xml_parser_rejects_doctype_and_entity_expansion() -> None:
+    assert ws.parse_task_action('<!DOCTYPE Task [<!ENTITY x "test">]><Task>&x;</Task>') is None
+    assert ws.parse_task_action('<!DOCTYPE Task SYSTEM "file:///not-a-real-file"><Task/>') is None
+    assert ws.parse_task_action("<Task>") is None
+    assert ws.parse_task_action(" " * 262145) is None
