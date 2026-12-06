@@ -117,6 +117,133 @@ class TestGitHubCLI:
             assert result == 0
 
 
+def _gated_github_service():
+    from datetime import UTC, datetime, timedelta
+
+    from rex.github_approvals import GitHubApprovalLedger
+    from rex.github_policy import (
+        GitHubAuthority,
+        GitHubGrant,
+        GitHubOperation,
+        GrantKind,
+        RepositoryPolicy,
+    )
+    from rex.github_service import GitHubService
+
+    grant = GitHubGrant(
+        kind=GrantKind.APP_INSTALLATION,
+        owner="example-owner",
+        repositories=frozenset({"example-owner/sample"}),
+        permissions={"metadata": "read", "issues": "write", "pull_requests": "write"},
+        expires_at=datetime.now(UTC) + timedelta(minutes=30),
+        credential_ref="vault:synthetic/github-1",
+    )
+    policy = RepositoryPolicy(
+        repository="example-owner/sample",
+        allowed=frozenset({GitHubOperation.ISSUE_WRITE, GitHubOperation.PR_WRITE}),
+        require_approval=frozenset({GitHubOperation.ISSUE_WRITE}),
+    )
+    service = GitHubService(
+        authority=GitHubAuthority((grant,), (policy,), approvals=GitHubApprovalLedger())
+    )
+
+    def no_token(credential_name=None):
+        raise AssertionError("a dry run must not read a credential")
+
+    service._get_token = no_token  # type: ignore[method-assign]
+    return service
+
+
+class TestGitHubDryRunCLI:
+    """`rex gh issue-create|pr-create --dry-run` evaluates without side effects."""
+
+    def _run(self, service, capsys, **values):
+        import json
+
+        def no_network(*args, **kwargs):
+            raise AssertionError("a dry run must not reach the network")
+
+        args = argparse.Namespace(dry_run=True, verbose=False, **values)
+        with (
+            patch("rex.cli.get_github_service", return_value=service),
+            patch("rex.github_service.requests.request", side_effect=no_network),
+        ):
+            code = cmd_gh(args)
+        return code, json.loads(capsys.readouterr().out)
+
+    def test_gated_issue_needs_approval_and_shows_the_binding(self, capsys):
+        code, summary = self._run(
+            _gated_github_service(),
+            capsys,
+            gh_command="issue-create",
+            repo="example-owner/sample",
+            title="Private title",
+            body="Private body",
+            labels=None,
+            user="alice",
+        )
+        assert code == 2
+        assert summary["decision"] == "require_approval"
+        assert summary["approval_required"] is True
+        assert summary["approval_binding_ready"] is True
+        assert "Private" not in json_text(summary)
+
+    def test_allowed_pull_request_preview_exits_zero(self, capsys):
+        code, summary = self._run(
+            _gated_github_service(),
+            capsys,
+            gh_command="pr-create",
+            repo="example-owner/sample",
+            head="feature",
+            base="main",
+            title="t",
+            body="b",
+            user="alice",
+        )
+        assert (code, summary["decision"], summary["method"]) == (0, "allow", "POST")
+
+    def test_unconfigured_authority_is_denied(self, capsys):
+        from rex.github_service import GitHubService
+
+        code, summary = self._run(
+            GitHubService(authority=None),
+            capsys,
+            gh_command="issue-create",
+            repo="example-owner/sample",
+            title="t",
+            body="b",
+            labels=None,
+            user="alice",
+        )
+        assert (code, summary["reason"]) == (1, "authority_not_configured")
+
+    def test_parser_accepts_dry_run_and_user(self):
+        import rex.cli as cli
+
+        parser = cli.create_parser()
+        args = parser.parse_args(
+            [
+                "gh",
+                "issue-create",
+                "o/r",
+                "--title",
+                "t",
+                "--body",
+                "b",
+                "--dry-run",
+                "--user",
+                "alice",
+            ]
+        )
+        assert args.dry_run is True and args.user == "alice"
+
+
+def json_text(value) -> str:
+    import json
+
+    return json.dumps(value)
+
+
 class TestCodeCLI:
     """Tests for code CLI commands."""
 

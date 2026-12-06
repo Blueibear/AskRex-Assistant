@@ -9,6 +9,8 @@ This module tests the workflow primitives and runner:
 """
 
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
@@ -455,6 +457,26 @@ class TestWorkflowRunner:
             assert approval is not None
             assert approval.status == "pending"
 
+    def test_workflow_issuance_preserves_an_existing_approval(self, tmp_path, monkeypatch):
+        from rex import workflow_runner
+
+        approval = WorkflowApproval(workflow_id="wf_other", step_id="step_other", status="denied")
+        record = approval.save(tmp_path)
+        original = record.read_bytes()
+        monkeypatch.setattr(workflow_runner, "generate_approval_id", lambda: approval.approval_id)
+        step = WorkflowStep(
+            description="Send email",
+            tool_call=ToolCall(tool="send_email", args={"to": "sample@example.com"}),
+        )
+        workflow = Workflow(title="Approval Required", steps=[step])
+        runner = WorkflowRunner(workflow, workflow_dir=tmp_path, approval_dir=tmp_path)
+
+        with pytest.raises(FileExistsError):
+            runner.run()
+
+        assert record.read_bytes() == original
+        assert workflow.blocking_approval_id is None
+
     def test_run_workflow_step_denied(self):
         """Test that denied steps fail the workflow."""
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -747,6 +769,145 @@ class TestWorkflowRunner:
 
 
 class TestApprovalHelpers:
+    @pytest.mark.parametrize(
+        "first,second", [(approve_workflow, deny_workflow), (deny_workflow, approve_workflow)]
+    )
+    def test_terminal_approval_decision_is_unchanged(self, tmp_path, first, second):
+        approval = WorkflowApproval(workflow_id="wf_test", step_id="step_test")
+        path = approval.save(tmp_path)
+        assert first(
+            approval.approval_id, decided_by="first", reason="initial", approval_dir=tmp_path
+        )
+        original = path.read_bytes()
+        assert not second(
+            approval.approval_id, decided_by="second", reason="replacement", approval_dir=tmp_path
+        )
+        assert not first(approval.approval_id, decided_by="second", approval_dir=tmp_path)
+        assert path.read_bytes() == original
+
+    def test_concurrent_workflow_decisions_only_record_one_winner(self, tmp_path):
+        approval = WorkflowApproval(workflow_id="wf_test", step_id="step_test")
+        approval.save(tmp_path)
+        ready = Barrier(2, timeout=5)
+
+        def decide(operation, actor):
+            ready.wait()
+            return operation(approval.approval_id, decided_by=actor, approval_dir=tmp_path)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            approve = pool.submit(decide, approve_workflow, "approver")
+            deny = pool.submit(decide, deny_workflow, "denier")
+            approved, denied = approve.result(timeout=5), deny.result(timeout=5)
+        assert approved != denied
+        persisted = WorkflowApproval.load(approval.approval_id, tmp_path)
+        assert persisted is not None
+        assert persisted.status == ("approved" if approved else "denied")
+        assert persisted.decided_by == ("approver" if approved else "denier")
+
+    def test_decision_refuses_path_traversal_and_a_mismatched_record(self, tmp_path):
+        approval = WorkflowApproval(workflow_id="wf_test", step_id="step_test")
+        original = approval.save(tmp_path)
+        approvals = tmp_path / "approvals"
+        approvals.mkdir()
+        wrong_file = approvals / "other.json"
+        wrong_file.write_bytes(original.read_bytes())
+
+        assert not approve_workflow(f"../{approval.approval_id}", approval_dir=approvals)
+        assert not approve_workflow("other", approval_dir=approvals)
+        assert WorkflowApproval.load("other", approvals) is None
+        assert list_pending_approvals(approvals) == []
+        assert not (tmp_path / f"{approval.approval_id}.json.lock").exists()
+        assert wrong_file.read_bytes() == original.read_bytes()
+
+    def test_failed_approval_write_preserves_pending_decision(self, tmp_path, monkeypatch):
+        from rex.file_transactions import os as transaction_os
+
+        approval = WorkflowApproval(workflow_id="wf_test", step_id="step_test")
+        path = approval.save(tmp_path)
+        original = path.read_bytes()
+
+        def fail_replace(_source, _target):
+            raise OSError("synthetic failure before replacement")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(transaction_os, "replace", fail_replace)
+            assert not approve_workflow(approval.approval_id, approval_dir=tmp_path)
+        assert path.read_bytes() == original
+        assert deny_workflow(approval.approval_id, approval_dir=tmp_path)
+
+    def test_approval_refuses_redirected_directory_record_and_lock(self, tmp_path, monkeypatch):
+        from rex import workflow
+
+        directory = tmp_path / "approvals"
+        approval = WorkflowApproval(workflow_id="wf_test", step_id="step_test")
+        record = approval.save(directory)
+        lock = workflow.lock_path_for(record)
+        original = record.read_bytes()
+        for redirected_path in (directory, record):
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    workflow,
+                    "is_redirected_path",
+                    lambda path, target=redirected_path: path == target,
+                )
+                assert WorkflowApproval.load(approval.approval_id, directory) is None
+                assert not approve_workflow(approval.approval_id, approval_dir=directory)
+                with pytest.raises(ValueError, match="invalid workflow approval path"):
+                    approval.save(directory)
+        with monkeypatch.context() as patch:
+            patch.setattr(workflow, "is_redirected_path", lambda path: path == lock)
+            assert not approve_workflow(approval.approval_id, approval_dir=directory)
+        assert not lock.exists()
+        assert record.read_bytes() == original
+
+    def test_approval_listing_does_not_enumerate_redirected_directory(self, tmp_path, monkeypatch):
+        from rex import workflow_runner
+
+        def unexpected_glob(*_args, **_kwargs):
+            pytest.fail("Redirected approval directories must never be enumerated")
+
+        monkeypatch.setattr(
+            workflow_runner, "is_redirected_path", lambda path: path == tmp_path, raising=False
+        )
+        monkeypatch.setattr(type(tmp_path), "glob", unexpected_glob)
+        assert list_pending_approvals(tmp_path) == []
+
+    @pytest.mark.parametrize("operation", ["decide", "consume"])
+    def test_approval_rechecks_paths_after_lock_wait(self, tmp_path, monkeypatch, operation):
+        from contextlib import contextmanager
+
+        from rex import workflow
+
+        approval = WorkflowApproval(
+            workflow_id="wf_test",
+            step_id="step_test",
+            status="pending" if operation == "decide" else "approved",
+        )
+        record = approval.save(tmp_path)
+        original = record.read_bytes()
+        redirected = False
+        transaction = workflow.file_transaction
+
+        @contextmanager
+        def redirect_on_lock(path):
+            nonlocal redirected
+            with transaction(path):
+                redirected = True
+                yield
+
+        monkeypatch.setattr(workflow, "file_transaction", redirect_on_lock)
+        monkeypatch.setattr(
+            workflow,
+            "is_redirected_path",
+            lambda path: redirected and path == workflow.lock_path_for(record),
+        )
+        if operation == "decide":
+            assert not approve_workflow(approval.approval_id, approval_dir=tmp_path)
+        else:
+            assert not approval.consume(tmp_path)
+        assert redirected
+        assert record.read_bytes() == original
+
     """Tests for approval helper functions."""
 
     def test_approve_workflow(self):

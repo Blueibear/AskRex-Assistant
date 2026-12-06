@@ -60,6 +60,11 @@ def _normalize_device_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
 
 
+def _choice_index(value: object) -> int:
+    """Return a validated picker index for deterministic sorting."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else -1
+
+
 def build_audio_device_diagnostic(
     device_kind: str,
     error: BaseException | str,
@@ -99,6 +104,15 @@ _HOSTAPI_INPUT_PRIORITY = {
     "windows wdm ks": 10,
 }
 
+_LOOPBACK_INPUT_NAME_RE = re.compile(
+    r"\b(?:loopback|stereo\s+mix|what\s+u\s+hear)\b", re.IGNORECASE
+)
+# MME sometimes truncates a long Windows endpoint name. A short shared
+# prefix, however, is common enough to be an unsafe alias signal. Keep this
+# deliberately above generic names such as "Microphone (Studio" while
+# admitting the Windows-reported C922 and Bose Flex truncations from TEST-011.
+_MINIMUM_MME_ALIAS_PREFIX_LENGTH = 24
+
 
 def _load_audio_inventory(
     devices: list[dict] | None,
@@ -134,11 +148,196 @@ def _device_name_match_score(requested: str, candidate: str) -> int | None:
 
 
 def _device_hostapi_priority(device: dict, hostapis: list[dict]) -> int:
-    hostapi_index = int(device.get("hostapi", -1) or -1)
+    hostapi_index = device.get("hostapi", -1)
+    if isinstance(hostapi_index, bool) or not isinstance(hostapi_index, int):
+        return 0
     if not 0 <= hostapi_index < len(hostapis):
         return 0
     hostapi_name = _normalize_device_name(str(hostapis[hostapi_index].get("name", "")))
     return _HOSTAPI_INPUT_PRIORITY.get(hostapi_name, 0)
+
+
+def _device_hostapi_name(device: dict, hostapis: list[dict]) -> str:
+    """Return the human-readable PortAudio host API name when available."""
+    hostapi_index = device.get("hostapi", -1)
+    if isinstance(hostapi_index, bool) or not isinstance(hostapi_index, int):
+        return "Unknown audio API"
+    if not 0 <= hostapi_index < len(hostapis):
+        return "Unknown audio API"
+    name = str(hostapis[hostapi_index].get("name", "")).strip()
+    return name or "Unknown audio API"
+
+
+def _truncated_mme_name_candidates(
+    normalized_name: str,
+    hostapi_name: str,
+    eligible: list[tuple[int, dict, str, str]],
+) -> list[str]:
+    """Return possible full names for a truncated Windows MME entry.
+
+    Some Windows MME device names are cut off by PortAudio while the same
+    driver exposes a complete name through another host API.  A prefix match
+    is presentation evidence only, not proof of physical identity. The caller
+    must present the result as a possible alias, never as identity:
+    PortAudio offers no physical-device identifier.  Keeping one item per
+    host-API occurrence also lets the label explain a same-name collision
+    without silently treating it as one physical device.
+    """
+    if (
+        _normalize_device_name(hostapi_name) != "mme"
+        or len(normalized_name) < _MINIMUM_MME_ALIAS_PREFIX_LENGTH
+    ):
+        return []
+
+    return [
+        str(device.get("name", "")).strip()
+        for _, device, candidate_name, candidate_hostapi in eligible
+        if _normalize_device_name(candidate_hostapi) != "mme"
+        and candidate_name.startswith(normalized_name)
+        and candidate_name != normalized_name
+    ]
+
+
+def _build_device_picker_choices(
+    resolved_devices: list[dict],
+    resolved_hostapis: list[dict],
+    *,
+    channel_field: str,
+    exclude_name_re: re.Pattern[str] | None = None,
+    clarify_truncated_mme_aliases: bool = False,
+    mme_alias_kind: str = "device",
+) -> list[dict[str, object]]:
+    """Shared duplicate-safe picker logic for input/output device choices.
+
+    PortAudio does not expose a stable physical-device identifier, so a
+    shared name string is never sufficient proof that two entries are the
+    same hardware: distinct devices can coincide on a name, including one
+    occurrence apiece on different host APIs. Collapsing entries on that
+    unproven assumption would silently remove a distinct canonical
+    PortAudio index from the picker.
+
+    Every eligible device therefore keeps its own choice and its own exact
+    canonical index; no entries are ever merged. When a normalized name
+    repeats (whether on the same host API or across different host APIs),
+    each occurrence is instead labeled with its host API and a stable
+    per-host position so the entries stay distinguishable without hiding
+    any canonical index.
+    """
+    eligible: list[tuple[int, dict, str, str]] = []
+    name_counts: dict[str, int] = {}
+    for index, device in enumerate(resolved_devices):
+        if int(device.get(channel_field, 0) or 0) < 1:
+            continue
+        name = str(device.get("name", "")).strip()
+        normalized_name = _normalize_device_name(name)
+        if not normalized_name:
+            continue
+        if exclude_name_re is not None and exclude_name_re.search(name):
+            continue
+        hostapi_name = _device_hostapi_name(device, resolved_hostapis)
+        eligible.append((index, device, normalized_name, hostapi_name))
+        name_counts[normalized_name] = name_counts.get(normalized_name, 0) + 1
+
+    # The key includes the matched full name so multiple truncated MME
+    # occurrences receive deterministic labels while still keeping their
+    # canonical PortAudio indices independently selectable.
+    choices: list[dict[str, object]] = []
+    position_counts: dict[tuple[str, str], int] = {}
+    for index, device, normalized_name, hostapi_name in eligible:
+        name = str(device.get("name", "")).strip()
+        # Shortened-name correlation is presentation-only evidence. It is
+        # enabled independently for microphone and speaker pickers.
+        matched_names = (
+            _truncated_mme_name_candidates(normalized_name, hostapi_name, eligible)
+            if clarify_truncated_mme_aliases
+            else []
+        )
+        distinct_matched_names = set(matched_names)
+        if clarify_truncated_mme_aliases and len(distinct_matched_names) == 1:
+            matched_full_name = next(iter(distinct_matched_names))
+            position_key = (normalized_name, matched_full_name.casefold())
+            position_counts[position_key] = position_counts.get(position_key, 0) + 1
+            collision_detail = (
+                f" of {len(matched_names)} same-named host-API entries"
+                if len(matched_names) > 1
+                else ""
+            )
+            label = (
+                f"{matched_full_name} (MME {mme_alias_kind}, possible shortened-name alias"
+                f"{collision_detail}; separate device {position_counts[position_key]})"
+            )
+        elif clarify_truncated_mme_aliases and distinct_matched_names:
+            label = f"{name} (MME {mme_alias_kind}, shortened name is ambiguous; separate device)"
+        elif name_counts[normalized_name] > 1:
+            position_key = (normalized_name, hostapi_name.casefold())
+            position_counts[position_key] = position_counts.get(position_key, 0) + 1
+            label = f"{name} ({hostapi_name} {position_counts[position_key]})"
+        else:
+            label = name
+        choices.append(
+            {
+                "index": index,
+                "name": label,
+                "max_input_channels": int(device.get("max_input_channels", 0) or 0),
+                "max_output_channels": int(device.get("max_output_channels", 0) or 0),
+                "host_api": hostapi_name,
+                "alias_count": 1,
+            }
+        )
+
+    # A device list may contain labels which compare equally after case
+    # normalization.  Keep the rendered order deterministic in that case
+    # without ever replacing the canonical PortAudio index used for playback.
+    return sorted(
+        choices,
+        key=lambda choice: (str(choice["name"]).casefold(), _choice_index(choice["index"])),
+    )
+
+
+def build_microphone_picker_devices(
+    *,
+    devices: list[dict] | None = None,
+    hostapis: list[dict] | None = None,
+) -> list[dict[str, object]]:
+    """Build physical-microphone choices without changing PortAudio IDs.
+
+    Windows commonly exposes one physical microphone through several
+    PortAudio host APIs (MME, DirectSound, WASAPI, WDM-KS) using the same
+    or a near-identical name; see `_build_device_picker_choices` for why
+    that never justifies merging canonical indices. Explicit system-audio
+    loopbacks are not microphone choices.
+    """
+    resolved_devices, resolved_hostapis = _load_audio_inventory(devices, hostapis)
+    return _build_device_picker_choices(
+        resolved_devices,
+        resolved_hostapis,
+        channel_field="max_input_channels",
+        exclude_name_re=_LOOPBACK_INPUT_NAME_RE,
+        clarify_truncated_mme_aliases=True,
+        mme_alias_kind="input",
+    )
+
+
+def build_speaker_picker_devices(
+    *,
+    devices: list[dict] | None = None,
+    hostapis: list[dict] | None = None,
+) -> list[dict[str, object]]:
+    """Build physical-speaker/output choices without changing PortAudio IDs.
+
+    Windows commonly exposes one physical speaker/headphone output through
+    several PortAudio host APIs (MME, DirectSound, WASAPI, WDM-KS) using
+    the same or a near-identical name; see `_build_device_picker_choices`
+    for why that never justifies merging canonical indices (TEST-003).
+    """
+    resolved_devices, resolved_hostapis = _load_audio_inventory(devices, hostapis)
+    return _build_device_picker_choices(
+        resolved_devices,
+        resolved_hostapis,
+        channel_field="max_output_channels",
+        clarify_truncated_mme_aliases=True,
+        mme_alias_kind="output",
+    )
 
 
 def _input_device_candidate_score(
@@ -244,37 +443,44 @@ def set_selected_output_device_index(config: dict, index: int | None) -> dict:
     return config
 
 
-def resolve_input_capture_rate(sounddevice, device_id: int | None, target_rate: int) -> float:
-    """Return a supported mono capture rate, preferring Rex's processing rate."""
-    if target_rate <= 0:
+def resolve_input_capture_rate(
+    device_id: int | None, preferred_rate: int = 16_000, *, sounddevice=None
+) -> int:
+    """Verify mono capture at the processing rate, or at the device's native rate.
+
+    The default input device is supported as well as an explicitly selected
+    endpoint. Capture callers can pass the same sounddevice handle used to record.
+    """
+    if preferred_rate <= 0:
         raise AudioDeviceError("Audio capture sample rate must be positive")
+    sd = sounddevice if sounddevice is not None else _require_sounddevice()
+
+    def supported(rate: int) -> bool:
+        try:
+            sd.check_input_settings(device=device_id, channels=1, dtype="float32", samplerate=rate)
+        except Exception:
+            return False
+        return True
+
+    if supported(preferred_rate):
+        return preferred_rate
 
     try:
-        sounddevice.check_input_settings(
-            device=device_id,
-            channels=1,
-            dtype="float32",
-            samplerate=target_rate,
-        )
-        return float(target_rate)
-    except Exception as target_error:
-        try:
-            info = sounddevice.query_devices(device_id, "input")
-            native_rate = float(info.get("default_samplerate", 0) or 0)
-            if native_rate <= 0:
-                raise AudioDeviceError("input device did not report a usable default sample rate")
-            sounddevice.check_input_settings(
-                device=device_id,
-                channels=1,
-                dtype="float32",
-                samplerate=native_rate,
-            )
-            return native_rate
-        except Exception as native_error:
-            raise AudioDeviceError(
-                f"Input device does not support Rex capture at {target_rate} Hz and native-rate fallback failed: "
-                f"{target_error}; {native_error}"
-            ) from native_error
+        if sounddevice is None and device_id is not None:
+            info = list_devices()[device_id]
+        else:
+            info = sd.query_devices(device_id, "input")
+        default_rate = info.get("default_samplerate")
+        if isinstance(default_rate, bool) or not isinstance(default_rate, (int, float)):
+            raise ValueError("input device has no usable default sample rate")
+        native_rate = int(default_rate)
+        if native_rate <= 0 or not supported(native_rate):
+            raise ValueError("native sample rate is unsupported")
+        return native_rate
+    except Exception as exc:
+        raise AudioDeviceError(
+            f"Input device {device_id} does not support the required capture format."
+        ) from exc
 
 
 def test_input_device(device_id: int) -> None:
@@ -289,7 +495,7 @@ def test_input_device(device_id: int) -> None:
 
     try:
         sounddevice = _require_sounddevice()
-        capture_rate = resolve_input_capture_rate(sounddevice, device_id, 16000)
+        capture_rate = resolve_input_capture_rate(device_id, 16_000)
         with sounddevice.InputStream(
             device=device_id,
             samplerate=capture_rate,

@@ -71,6 +71,10 @@ _DURATION_RE = re.compile(
     r"(?P<unit>seconds?|secs?|minutes?|mins?|hours?|hrs?)\b",
     re.IGNORECASE,
 )
+_TIMER_REVIEW_RE = re.compile(
+    r"(?:set|start|create) (?:a )?(?:timer for (?P<after>.+)|(?P<before>.+?) timer)"
+)
+_TIMER_CORRECTION_RE = re.compile(r"no[, ]+(?P<new>[^,]+?)(?:,? not (?P<old>[^,]+))?")
 _WEEKDAYS = {
     "monday": 0,
     "tuesday": 1,
@@ -127,10 +131,296 @@ def _duration_match(text: str) -> tuple[float, re.Match[str]] | None:
     return (seconds, match) if seconds > 0 else None
 
 
+@dataclass(frozen=True, slots=True)
+class TimerDuration:
+    """A whole, positive duration for the bounded unnamed voice timer review."""
+
+    amount: int
+    unit: Literal["second", "minute", "hour"]
+
+    @property
+    def seconds(self) -> int:
+        return self.amount * {"second": 1, "minute": 60, "hour": 3600}[self.unit]
+
+    def __str__(self) -> str:
+        return f"{self.amount} {self.unit}{'' if self.amount == 1 else 's'}"
+
+
+def _review_duration(
+    text: str, default_unit: Literal["second", "minute", "hour"] | None = None
+) -> TimerDuration | None:
+    match = _DURATION_RE.fullmatch(text)
+    if match is None:
+        if default_unit is None or not re.fullmatch(rf"[0-9]+|{_NUMBER_PATTERN}", text):
+            return None
+        value, unit = text, default_unit
+    else:
+        value, raw_unit = match["value"], match["unit"]
+        unit = (
+            "hour"
+            if raw_unit.startswith("h")
+            else "minute" if raw_unit.startswith("m") else "second"
+        )
+    amount = _number(value)
+    if not amount.is_integer() or not 0 < amount <= 86400:
+        return None
+    duration = TimerDuration(int(amount), unit)
+    return duration if duration.seconds <= 86400 else None
+
+
+def parse_timer_review(transcript: str) -> TimerDuration | None:
+    """Recognize only the complete, single-duration form of an unnamed timer."""
+    match = _TIMER_REVIEW_RE.fullmatch(_normalize(transcript)) if len(transcript) <= 96 else None
+    return _review_duration(match["after"] or match["before"]) if match is not None else None
+
+
+@dataclass(frozen=True, slots=True)
+class TimerDraft:
+    """A reviewed voice timer: one duration and an optional plain-word name."""
+
+    duration: TimerDuration
+    name: str | None = None
+
+    def command_text(self) -> str:
+        """The canonical command submitted after confirmation."""
+        named = f"{self.name} " if self.name else ""
+        return f"set a {named}timer for {self.duration.seconds} seconds"
+
+    def __str__(self) -> str:
+        return f"named {self.name} for {self.duration}" if self.name else f"for {self.duration}"
+
+    def readback(self) -> str:
+        return f"Timer draft {self}. Say confirm to start it, or say a correction."
+
+    @property
+    def after_change(self) -> str:
+        return "Say confirm to start it, or cancel."
+
+    @property
+    def discarded(self) -> str:
+        return "Timer draft cancelled."
+
+    def correct(self, answer: str) -> tuple[TimerDraft, str] | None:
+        """Apply one explicit slot change; return the new draft and its spoken change."""
+        duration = parse_timer_correction(answer, self.duration)
+        if duration is not None:
+            change = f"Changed the draft from {self.duration} to {duration}."
+            return replace(self, duration=duration), change
+        name = parse_timer_name_correction(answer, self)
+        if name is None:
+            return None
+        change = (
+            f"Changed the draft name from {self.name} to {name}."
+            if self.name
+            else f"Named the draft {name}."
+        )
+        return replace(self, name=name), change
+
+
+TimerAction = Literal["pause", "resume", "cancel", "adjust"]
+
+
+@dataclass(frozen=True, slots=True)
+class TimerActionDraft:
+    """A reviewed request to change one existing, plainly named timer."""
+
+    action: TimerAction
+    name: str
+    delta: TimerDuration | None = None
+    subtract: bool = False
+
+    def command_text(self) -> str:
+        """The canonical command submitted after confirmation."""
+        if self.action != "adjust":
+            return f"{self.action} the {self.name} timer"
+        assert self.delta is not None
+        verb, preposition = ("remove", "from") if self.subtract else ("add", "to")
+        return f"{verb} {self.delta.seconds} seconds {preposition} the {self.name} timer"
+
+    def __str__(self) -> str:
+        if self.action != "adjust":
+            return f"{self.action} the {self.name} timer"
+        verb, preposition = ("subtract", "from") if self.subtract else ("add", "to")
+        return f"{verb} {self.delta} {preposition} the {self.name} timer"
+
+    def readback(self) -> str:
+        return f"Timer request: {self}. Say confirm to go ahead, or say a correction."
+
+    @property
+    def after_change(self) -> str:
+        return "Say confirm to go ahead, or cancel."
+
+    @property
+    def discarded(self) -> str:
+        return "Timer request cancelled. No timer was changed."
+
+    def correct(self, answer: str) -> tuple[TimerActionDraft, str] | None:
+        """Change the amount, or the target when the answer cites the current name."""
+        if self.delta is not None:
+            delta = parse_timer_correction(answer, self.delta)
+            if delta is not None:
+                change = f"Changed the amount from {self.delta} to {delta}."
+                return replace(self, delta=delta), change
+        name = _cited_name_correction(answer, self.name)
+        if name is None:
+            return None
+        try:
+            corrected = _validated_action(replace(self, name=name))
+        except ValueError:
+            return None
+        return corrected, f"Changed the timer from {self.name} to {name}."
+
+
+_TIMER_ACTION_REVIEW_RE = re.compile(
+    r"(?P<verb>pause|resume|cancel|stop) (?:the |my )?(?P<name>[a-z ]+?) timer"
+    r"|(?:add (?P<added>.+?) to|(?:subtract|remove) (?P<removed>.+?) from) (?:the |my )?"
+    r"(?P<target>[a-z ]+?) timer"
+)
+
+
+def _validated_action(draft: TimerActionDraft) -> TimerActionDraft:
+    """Require the submitted text to parse back to the same canonical command."""
+    command = parse_timekeeping_command(
+        draft.command_text(), user_timezone="UTC", now=datetime(2026, 1, 1, tzinfo=UTC)
+    )
+    expected_delta = None
+    if draft.delta is not None:
+        expected_delta = float(-draft.delta.seconds if draft.subtract else draft.delta.seconds)
+    if (
+        command is None
+        or command.action != f"{draft.action}_timer"
+        or command.reference != draft.name
+        or command.delta_seconds != expected_delta
+        or command.target_text is not None
+    ):
+        raise ValueError("timer request does not round-trip")
+    return draft
+
+
+def parse_timer_action_draft(transcript: str) -> TimerActionDraft | None:
+    """Recognize pause, resume, cancel or adjust of one plainly named timer."""
+    if len(transcript) > 96:
+        return None
+    match = _TIMER_ACTION_REVIEW_RE.fullmatch(_normalize(transcript))
+    if match is None:
+        return None
+    if match["verb"] is not None:
+        name = _timer_name(match["name"])
+        action: TimerAction = "cancel" if match["verb"] == "stop" else match["verb"]  # type: ignore[assignment]
+        draft = TimerActionDraft(action, name) if name is not None else None
+    else:
+        name = _timer_name(match["target"])
+        subtract = match["added"] is None
+        delta = _review_duration((match["removed"] if subtract else match["added"]).strip())
+        draft = (
+            TimerActionDraft("adjust", name, delta, subtract)
+            if name is not None and delta is not None
+            else None
+        )
+    if draft is None:
+        return None
+    try:
+        return _validated_action(draft)
+    except ValueError:
+        return None
+
+
+_NAMED_TIMER_REVIEW_RE = re.compile(
+    r"(?:set|start|create) (?:a |an )?(?P<name>[a-z]+(?: [a-z]+){0,2}) timer for (?P<after>.+)"
+)
+_TIMER_NAME_CORRECTION_RE = re.compile(
+    r"(?:no[, ]+)?(?:call it|name it) (?P<name>[a-z ]+)|no[, ]+(?P<new>[a-z ]+?),? not (?P<old>[a-z ]+)"
+)
+_RESERVED_NAME_WORDS = frozenset(
+    {"a", "an", "the", "my", "it", "that", "this", "timer", "timers", "new", "another", "same"}
+)
+
+
+def _timer_name(value: str) -> str | None:
+    """Accept one to three plain words that round-trip through the timer grammar."""
+    words = value.strip().split()
+    if not 1 <= len(words) <= 3 or len(value.strip()) > 32:
+        return None
+    if any(
+        not word.isascii()
+        or not word.isalpha()
+        or word in _RESERVED_NAME_WORDS
+        or word in _NUMBER_WORDS
+        or _DURATION_RE.fullmatch(word)
+        or re.fullmatch(r"(?:seconds?|secs?|minutes?|mins?|hours?|hrs?)", word)
+        for word in words
+    ):
+        return None
+    name = " ".join(words)
+    probe = TimerDraft(TimerDuration(1, "minute"), name).command_text()
+    command = parse_timekeeping_command(
+        probe, user_timezone="UTC", now=datetime(2026, 1, 1, tzinfo=UTC)
+    )
+    if command is None or command.action != "create_timer" or command.reference != name:
+        return None
+    if command.duration_seconds != 60 or command.target_text is not None:
+        return None
+    return name
+
+
+def parse_timer_draft(transcript: str) -> TimerDraft | None:
+    """Recognize an unnamed or plainly named timer with exactly one duration."""
+    duration = parse_timer_review(transcript)
+    if duration is not None:
+        return TimerDraft(duration)
+    if len(transcript) > 96:
+        return None
+    match = _NAMED_TIMER_REVIEW_RE.fullmatch(_normalize(transcript))
+    if match is None:
+        return None
+    name = _timer_name(match["name"])
+    duration = _review_duration(match["after"])
+    return TimerDraft(duration, name) if name is not None and duration is not None else None
+
+
+def parse_timer_name_correction(transcript: str, current: TimerDraft) -> str | None:
+    """Accept "call it sauce", or "no, sauce, not pasta" citing the current name."""
+    if len(transcript) > 96:
+        return None
+    match = _TIMER_NAME_CORRECTION_RE.fullmatch(_normalize(transcript))
+    if match is None:
+        return None
+    if match["name"] is None:
+        return _cited_name_correction(transcript, current.name)
+    name = _timer_name(match["name"])
+    return name if name is not None and name != current.name else None
+
+
+def _cited_name_correction(transcript: str, current: str | None) -> str | None:
+    """Accept only "no, sauce, not pasta", where "pasta" is the current name."""
+    if current is None or len(transcript) > 96:
+        return None
+    match = _TIMER_NAME_CORRECTION_RE.fullmatch(_normalize(transcript))
+    if match is None or match["old"] is None or match["old"].strip() != current:
+        return None
+    name = _timer_name(match["new"])
+    return name if name is not None and name != current else None
+
+
+def parse_timer_correction(transcript: str, current: TimerDuration) -> TimerDuration | None:
+    """Accept one explicit duration change, optionally citing the current amount."""
+    match = (
+        _TIMER_CORRECTION_RE.fullmatch(_normalize(transcript)) if len(transcript) <= 96 else None
+    )
+    if match is None:
+        return None
+    old = _review_duration(match["old"].strip(), current.unit) if match["old"] else None
+    if match["old"] and (old is None or old.seconds != current.seconds):
+        return None
+    return _review_duration(match["new"].strip(), old.unit if old else None)
+
+
 def _clean_reference(value: str | None) -> str | None:
     if value is None:
         return None
-    cleaned = re.sub(r"^(?:the|my)\s+", "", value.strip())
+    # A bare article or possessive ("cancel the timer") names no timer; it must
+    # not become a literal reference that can never match the owner's records.
+    cleaned = re.sub(r"^(?:the|my)(?:\s+|$)", "", value.strip())
     if cleaned in {"", "that", "this", "it", "my"}:
         return None
     return cleaned.strip()

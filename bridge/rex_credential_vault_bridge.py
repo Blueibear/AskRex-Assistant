@@ -78,6 +78,13 @@ def _require_key(payload: dict[str, Any]) -> str:
     return key
 
 
+def _requires_private_lifecycle(integration: str) -> bool:
+    from rex.credential_vault import CHATGPT_SUBSCRIPTION_INTEGRATION
+    from rex.proactivity.webhook_binding import WEBHOOK_INTEGRATION
+
+    return integration in (CHATGPT_SUBSCRIPTION_INTEGRATION, WEBHOOK_INTEGRATION)
+
+
 def _require_context(payload: dict[str, Any]) -> tuple[str, str | None, str]:
     integration = str(payload.get("integration") or "").strip()
     slot = str(payload.get("slot") or "").strip()
@@ -85,6 +92,8 @@ def _require_context(payload: dict[str, Any]) -> tuple[str, str | None, str]:
     account = str(account_value).strip() if isinstance(account_value, str) else None
     if not integration or not slot:
         raise ValueError("'integration' and 'slot' are required")
+    if _requires_private_lifecycle(integration):
+        raise PermissionError("Credential requires its private lifecycle")
     return integration, account or None, slot
 
 
@@ -146,7 +155,11 @@ def _handle_delete(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _handle_list(payload: dict[str, Any]) -> dict[str, Any]:
     vault = _get_vault(payload)
-    entries = [asdict(entry) for entry in vault.list_entries()]
+    entries = [
+        asdict(entry)
+        for entry in vault.list_entries()
+        if not _requires_private_lifecycle(entry.integration)
+    ]
     return {"ok": True, "entries": entries}
 
 

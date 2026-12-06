@@ -61,6 +61,14 @@ The centralized server-side route map currently enforces:
 - reserved mappings for Home Assistant reads, tasks, and approval actions use
   `home.read`, `tasks.read`, `tasks.write`, and `approvals.respond` as those
   remaining mobile routes are enabled.
+- device capability requests (`GET /mobile/device-capabilities/requests` and
+  `POST /mobile/device-capabilities/requests/<id>/result`): `device.capabilities`.
+  Core queues a bounded request for one exact user, device, grant and desktop
+  (`rex/mobile_api/device_capabilities.py`); the phone still applies device
+  support, iOS permission, its owner prompt and its per-skill grant. One result
+  per request; Core reads it once and the private value is erased. Requests
+  expire within ten minutes and pending requests per device are capped at eight.
+  Privacy & Capabilities implements the request check and result submission.
 
 Device scopes are an additional restriction, not a replacement for Rex user
 permissions. Home scopes also require the live `ha_control` or `admin` user
@@ -148,3 +156,9 @@ separate repository not present here:
 
 There is intentionally no mobile endpoint for creating or approving the initial
 pairing enrollment challenge.
+
+## Paired device capability transport
+
+The combined contract `2026-11-30.combined.13` defines the request queue and result receipt under the separately granted `device.capabilities` scope. A desktop owner can use **Review iPhone motion request** on an active agent with reviewed phone motion access. The desktop review lists up to eight eligible iPhones in pairing order. When more than one is listed, each name includes a pairing code. Choose the intended phone or cancel. The review is bound to that phone's current grant. If the grant changes during the request, open a new review.
+
+On the selected iPhone, open Privacy & Capabilities and check for requests from Rex. The iPhone asks separately before sharing one bounded foreground gyroscope reading. Its result receipt confirms that Core stored the result for the exact request. Signed-device acceptance remains open.

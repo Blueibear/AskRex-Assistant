@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+import rex.file_transactions
 import rex.memory
 from rex.memory import (
     LongTermMemory,
@@ -33,6 +34,98 @@ def _isolated_registries(tmp_path, monkeypatch):
 # =============================================================================
 # WorkingMemory Tests
 # =============================================================================
+
+
+@pytest.mark.parametrize("kind", ["working", "long-term"])
+def test_failed_memory_replacement_preserves_last_snapshot(tmp_path, monkeypatch, caplog, kind):
+    path = tmp_path / "memory.json"
+    if kind == "working":
+        add = WorkingMemory(storage_path=path).add_entry
+    else:
+        memory = LongTermMemory(storage_path=path)
+
+        def add(text):
+            return memory.add_entry("facts", {"entry": text})
+
+    add("original synthetic fixture")
+    before = path.read_bytes()
+    canary = "synthetic private write failure"
+
+    def fail_replace(_source, _target):
+        raise OSError(canary)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rex.file_transactions.os, "replace", fail_replace)
+        if kind == "working":
+            add("changed synthetic fixture")
+        else:
+            with pytest.raises(OSError, match="Long-term memory transaction failed"):
+                add("changed synthetic fixture")
+
+    assert path.read_bytes() == before
+    assert list(tmp_path.glob(".memory.json.*.tmp")) == []
+    expected = (
+        "Failed to save working memory"
+        if kind == "working"
+        else "Long-term memory transaction failed"
+    )
+    assert expected in caplog.text
+    assert canary not in caplog.text
+
+
+def test_working_memory_writers_share_the_latest_snapshot(tmp_path):
+    path = tmp_path / "working.json"
+    first = WorkingMemory(storage_path=path, max_entries=2)
+    second = WorkingMemory(storage_path=path, max_entries=2)
+
+    first.add_entry("first synthetic summary")
+    second.add_entry("second synthetic summary")
+    assert first.get_recent() == ["first synthetic summary", "second synthetic summary"]
+
+    first.add_entry("third synthetic summary")
+    assert second.get_recent() == ["second synthetic summary", "third synthetic summary"]
+
+    second.clear()
+    first.add_entry("after clear")
+    assert WorkingMemory(storage_path=path).get_recent() == ["after clear"]
+
+
+def test_working_memory_append_preserves_unreadable_snapshot(tmp_path):
+    path = tmp_path / "working.json"
+    memory = WorkingMemory(storage_path=path)
+    path.write_bytes(b"{incomplete")
+
+    memory.add_entry("synthetic summary")
+
+    assert path.read_bytes() == b"{incomplete"
+    assert memory.get_recent() == []
+
+
+def test_long_term_cleanup_preserves_entries_from_another_writer(tmp_path):
+    path = tmp_path / "long-term.json"
+    first = LongTermMemory(storage_path=path)
+    second = LongTermMemory(storage_path=path)
+    original = first.add_entry("facts", {"value": "first"})
+    latest = second.add_entry("facts", {"value": "second"})
+    expired = second.add_entry("facts", {"value": "old"}, expires_in=timedelta(seconds=-1))
+
+    assert first.compact() == 1
+    assert {entry.entry_id for entry in first.search()} == {latest.entry_id, original.entry_id}
+    assert second.get_entry(expired.entry_id) is None
+    assert first.forget(original.entry_id)
+    assert second.get_entry(original.entry_id) is None
+    assert second.get_entry(latest.entry_id) is not None
+
+
+def test_long_term_cleanup_preserves_unreadable_snapshot(tmp_path):
+    path = tmp_path / "long-term.json"
+    memory = LongTermMemory(storage_path=path)
+    path.write_bytes(b"{incomplete")
+
+    with pytest.raises(OSError, match="Long-term memory"):
+        memory.compact()
+
+    assert path.read_bytes() == b"{incomplete"
 
 
 class TestWorkingMemory:
@@ -268,13 +361,11 @@ class TestLongTermMemory:
         ltm = LongTermMemory(storage_path=storage)
 
         # Add an already-expired entry
-        past = datetime.now(UTC) - timedelta(days=1)
-        entry = MemoryEntry(
+        ltm.add_entry(
             category="expired",
             content={"expired": True},
-            expires_at=past,
+            expires_in=timedelta(days=-1),
         )
-        ltm._entries[entry.entry_id] = entry
 
         results = ltm.search(category="expired")
         assert len(results) == 0
@@ -284,13 +375,11 @@ class TestLongTermMemory:
         storage = tmp_path / "ltm.json"
         ltm = LongTermMemory(storage_path=storage)
 
-        past = datetime.now(UTC) - timedelta(days=1)
-        entry = MemoryEntry(
+        ltm.add_entry(
             category="expired",
             content={"expired": True},
-            expires_at=past,
+            expires_in=timedelta(days=-1),
         )
-        ltm._entries[entry.entry_id] = entry
 
         results = ltm.search(category="expired", include_expired=True)
         assert len(results) == 1
@@ -341,15 +430,13 @@ class TestLongTermMemory:
         ltm = LongTermMemory(storage_path=storage)
 
         # Add expired entries directly
-        past = datetime.now(UTC) - timedelta(days=1)
         for i in range(3):
-            entry = MemoryEntry(
+            ltm.add_entry(
                 entry_id=f"expired_{i}",
                 category="expired",
                 content={"index": i},
-                expires_at=past,
+                expires_in=timedelta(days=-1),
             )
-            ltm._entries[entry.entry_id] = entry
 
         # Add non-expired entry
         ltm.add_entry(category="active", content={"active": True})
@@ -402,13 +489,11 @@ class TestLongTermMemory:
 
         ltm.add_entry(category="active", content={})
 
-        past = datetime.now(UTC) - timedelta(days=1)
-        entry = MemoryEntry(
+        ltm.add_entry(
             category="expired",
             content={},
-            expires_at=past,
+            expires_in=timedelta(days=-1),
         )
-        ltm._entries[entry.entry_id] = entry
 
         # Only active entry should count
         assert len(ltm) == 1

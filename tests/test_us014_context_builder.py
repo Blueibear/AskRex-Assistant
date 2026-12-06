@@ -75,6 +75,39 @@ def test_build_system_context_contains_tool_instructions():
     assert "web_search" in ctx
 
 
+def test_final_accountability_in_system_context():
+    from rex.context.builder import _FINAL_ACCOUNTABILITY_INSTRUCTIONS
+
+    ctx = _make_builder(user_id=None).build_system_context()
+    assert ctx.count(_FINAL_ACCOUNTABILITY_INSTRUCTIONS) == 1
+    assert "actual user request" in ctx
+    assert "verified evidence" in ctx
+    assert "TOOL_REQUEST" in ctx
+    assert "exact tool and output formats" in ctx
+
+
+def test_final_accountability_in_chat_and_text_context():
+    from rex.context.builder import (
+        _FINAL_ACCOUNTABILITY_INSTRUCTIONS,
+        PrivateContextArtifacts,
+    )
+
+    builder = _make_builder(user_id=None)
+    with patch.object(
+        type(builder),
+        "_resolve_private_artifacts",
+        return_value=PrivateContextArtifacts(None, None, None),
+    ):
+        pkg = builder.build("Check the result.", voice_mode=True)
+    assert pkg.system_prompt.count(_FINAL_ACCOUNTABILITY_INSTRUCTIONS) == 1
+    assert _FINAL_ACCOUNTABILITY_INSTRUCTIONS in pkg.prompt
+    assert any(
+        msg["role"] == "system" and _FINAL_ACCOUNTABILITY_INSTRUCTIONS in msg["content"]
+        for msg in pkg.messages
+    )
+    assert "TOOL_REQUEST" in pkg.system_prompt
+
+
 def test_build_system_context_includes_location_when_configured():
     from rex.context.builder import ContextBuilder
 

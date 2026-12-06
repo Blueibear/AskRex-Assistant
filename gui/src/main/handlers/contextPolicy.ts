@@ -1,8 +1,9 @@
 import { spawn } from 'child_process'
-import { ipcMain } from 'electron'
+import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
 import type { ContextPrivacyResponse } from '../../types/ipc'
 import { bridgeSpawnOptions, resolveBridgePath, resolvePythonCommand } from '../bridgeResolver'
 import { privateSessionPayload, type ElectronSessionIdentity } from '../sessionIdentity'
+import { isTrustedRendererUrl } from '../window'
 
 export function callContextPolicyBridge(
   session: ElectronSessionIdentity,
@@ -33,18 +34,38 @@ export function callContextPolicyBridge(
       resolve({ ok: false, error: 'Privacy service is unavailable.' })
     })
 
-    py.stdin.write(JSON.stringify(privateSessionPayload(session, payload)))
+    const trustedPayload = privateSessionPayload(session, payload)
+    trustedPayload.selection_epoch = session.selectionEpoch
+    py.stdin.write(JSON.stringify(trustedPayload))
     py.stdin.end()
   })
 }
 
-export function registerContextPolicyHandlers(session: ElectronSessionIdentity): void {
-  ipcMain.handle('rex:getContextPrivacy', () =>
-    callContextPolicyBridge(session, { command: 'get_state' })
-  )
+export function registerContextPolicyHandlers(window: BrowserWindow, session: ElectronSessionIdentity): void {
+  const contents = window.webContents
+  let visit = 0
+  const retire = (): void => { visit += 1 }
+  contents.on('did-start-navigation', (details) => { if (details.isMainFrame) retire() })
+  contents.on('render-process-gone', retire)
+  window.on('close', retire)
+  const currentSender = (event: IpcMainInvokeEvent): boolean =>
+    !window.isDestroyed() && !contents.isDestroyed() && event.sender === contents &&
+    !!event.senderFrame && event.senderFrame === contents.mainFrame && isTrustedRendererUrl(event.senderFrame.url)
+  const unavailable = { ok: false, error: 'Privacy settings require the current AskRex window.' }
+
+  ipcMain.handle('rex:getContextPrivacy', async (event) => {
+    if (!currentSender(event)) return unavailable
+    const admitted = visit
+    const result = await callContextPolicyBridge(session, { command: 'get_state' })
+    return admitted === visit && currentSender(event) ? result : unavailable
+  })
   ipcMain.handle(
     'rex:updateContextPrivacy',
-    (_event, command: string, payload: Record<string, unknown>) =>
-      callContextPolicyBridge(session, { command, ...payload })
+    async (event, command: string, payload: Record<string, unknown>) => {
+      if (!currentSender(event) || !window.isFocused()) return unavailable
+      const admitted = visit
+      const result = await callContextPolicyBridge(session, { ...payload, command })
+      return admitted === visit && currentSender(event) ? result : unavailable
+    }
   )
 }

@@ -158,23 +158,16 @@ def _revision_registry():
 def _seed_revision_files(tmp_path, monkeypatch):
     import json
 
-    import rex.memory_utils as memory_utils
-
-    identity_root = tmp_path / "identity"
-    legacy_root = tmp_path / "legacy"
-    (identity_root / "james").mkdir(parents=True)
-    (legacy_root / "james").mkdir(parents=True)
-    identity_profile = identity_root / "james" / "core.json"
-    memory_profile = legacy_root / "james" / "core.json"
-    facts_file = legacy_root / "james_facts.json"
+    memory_root = tmp_path / "memory"
+    (memory_root / "james").mkdir(parents=True)
+    identity_profile = memory_root / "james" / "core.json"
+    facts_file = memory_root / "james_facts.json"
     identity_profile.write_text(
         json.dumps({"role": "owner", "name": "James Secret"}), encoding="utf-8"
     )
-    memory_profile.write_text(json.dumps({"preferences": {"tone": "concise"}}), encoding="utf-8")
     facts_file.write_text(json.dumps({"private_fact": "James Secret Fact"}), encoding="utf-8")
-    monkeypatch.setenv("ASKREX_MEMORY_DIR", str(identity_root))
-    monkeypatch.setattr(memory_utils, "MEMORY_ROOT", legacy_root)
-    return identity_profile, memory_profile, facts_file
+    monkeypatch.setenv("ASKREX_MEMORY_DIR", str(memory_root))
+    return identity_profile, facts_file
 
 
 def test_policy_permission_and_model_revisions_change_deterministically(
@@ -237,7 +230,7 @@ def test_identity_memory_and_prompt_template_changes_invalidate_versions(
 ) -> None:
     import rex.context.revisions as revisions
 
-    identity_profile, _memory_profile, facts_file = _seed_revision_files(tmp_path, monkeypatch)
+    identity_profile, facts_file = _seed_revision_files(tmp_path, monkeypatch)
     settings = _revision_settings()
     registry = _revision_registry()
     baseline = revisions.build_context_cache_versions(_revision_request(), settings, registry)
@@ -283,3 +276,23 @@ def test_revision_tokens_do_not_expose_private_content_or_credentials(
     ):
         assert len(token) == 64
         int(token, 16)
+
+
+def test_fact_store_updates_only_its_owners_revision(tmp_path, monkeypatch) -> None:
+    from dataclasses import replace
+
+    from rex.context.revisions import build_context_cache_versions
+    from rex.user_facts import store
+
+    monkeypatch.setenv("ASKREX_MEMORY_DIR", str(tmp_path / "memory"))
+    settings = _revision_settings()
+    registry = _revision_registry()
+    owner = _revision_request()
+    other = replace(owner, user_id="alice")
+    owner_before = build_context_cache_versions(owner, settings, registry)
+    other_before = build_context_cache_versions(other, settings, registry)
+
+    store("james", "city", "Austin")
+
+    assert build_context_cache_versions(owner, settings, registry).memory != owner_before.memory
+    assert build_context_cache_versions(other, settings, registry) == other_before

@@ -19,6 +19,8 @@ import logging
 import os
 from typing import TYPE_CHECKING, Any
 
+from rex.runtime.foreground import track_runtime_foreground
+
 if TYPE_CHECKING:
     from flask import Blueprint
 
@@ -334,10 +336,11 @@ def create_blueprint() -> Blueprint:
             return Response(twiml, mimetype="application/xml")
 
         # Normal conversation: call LLM, return next <Gather>
-        reply = _generate_reply(speech_result)
-        next_turn = turn + 1
-        twiml = _build_gather_twiml(reply, f"/telephony/inbound/gather?turn={next_turn}")
-        return Response(twiml, mimetype="application/xml")
+        with track_runtime_foreground():
+            reply = _generate_reply(speech_result)
+            next_turn = turn + 1
+            twiml = _build_gather_twiml(reply, f"/telephony/inbound/gather?turn={next_turn}")
+            return Response(twiml, mimetype="application/xml")
 
     @bp.route("/inbound/voicemail", methods=["POST"])
     def inbound_voicemail() -> Any:
@@ -382,20 +385,21 @@ def create_blueprint() -> Blueprint:
             logger.info("Received empty SMS from %s; ignoring.", from_caller)
             return Response("", status=204)
 
-        reply = _generate_sms_reply(body)
+        with track_runtime_foreground():
+            reply = _generate_sms_reply(body)
 
-        # Send reply via Twilio REST API.
-        _send_sms(account_sid, auth_token, from_number=from_number, to=from_caller, body=reply)
+            # Send reply via Twilio REST API.
+            _send_sms(account_sid, auth_token, from_number=from_number, to=from_caller, body=reply)
 
-        # Return empty TwiML acknowledgement — we reply out-of-band above.
-        try:
-            from twilio.twiml.messaging_response import MessagingResponse
+            # Acknowledge the webhook after the separate REST submission.
+            try:
+                from twilio.twiml.messaging_response import MessagingResponse
 
-            twiml = MessagingResponse()
-            return Response(str(twiml), mimetype="application/xml")
-        except ImportError:
-            twiml_str = "<?xml version='1.0' encoding='UTF-8'?><Response/>"
-            return Response(twiml_str, mimetype="application/xml")
+                twiml = MessagingResponse()
+                return Response(str(twiml), mimetype="application/xml")
+            except ImportError:
+                twiml_str = "<?xml version='1.0' encoding='UTF-8'?><Response/>"
+                return Response(twiml_str, mimetype="application/xml")
 
     return bp
 
@@ -416,20 +420,15 @@ def _generate_reply(text: str) -> str:
         from rex.runtime.invocation import turn_invocation
         from rex.runtime.turn import TurnSource
 
-        cfg = load_config()
-        # Deliberate single-user profile selection (issue #303): Assistant no
-        # longer invents an identity when user_id is omitted.
-        assistant = Assistant(settings_obj=cfg, user_id=resolve_entrypoint_user_id(cfg))
-        loop = asyncio.new_event_loop()
-        try:
-            with turn_invocation(TurnSource.TELEPHONY):
-                reply: str = loop.run_until_complete(assistant.generate_reply(text))
-        finally:
-            loop.close()
-        return reply
+        with turn_invocation(TurnSource.TELEPHONY):
+            cfg = load_config()
+            # Resolve the configured single-user profile before creating the Assistant.
+            assistant = Assistant(settings_obj=cfg, user_id=resolve_entrypoint_user_id(cfg))
+            reply: str = asyncio.run(assistant.generate_reply(text))
+            return reply
     except Exception as exc:
-        logger.exception("Failed to generate reply: %s", exc)
-        return f"I'm having trouble right now. (Error: {exc})"
+        logger.error("Failed to generate reply: %s", type(exc).__name__)
+        return "I'm having trouble right now."
 
 
 def _generate_sms_reply(text: str) -> str:

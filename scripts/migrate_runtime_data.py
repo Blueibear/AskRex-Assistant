@@ -249,10 +249,57 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def suggestion_store_results(root: Path | None, *, apply: bool) -> list[MigrationResult]:
+    """Record-level merge of the two legacy flat suggestion stores (R3).
+
+    These household files hold per-user rows, so they are merged rather than
+    copied whole: an existing destination is never replaced.  Dry run only
+    reports which legacy stores are present.
+    """
+    from rex.suggestions.migration import (  # noqa: PLC0415
+        AUTOMATIONS_FILENAME,
+        DISMISSED_FILENAME,
+        migrate_suggestion_stores,
+    )
+
+    base = (root or runtime_root()).resolve(strict=False)
+    legacy = base / "data"
+    household = legacy / "household"
+    targets = {
+        DISMISSED_FILENAME: household / DISMISSED_FILENAME,
+        AUTOMATIONS_FILENAME: household / AUTOMATIONS_FILENAME,
+    }
+    if not apply:
+        return [
+            MigrationResult(
+                source=str(legacy / name),
+                target=str(target),
+                scope="household",
+                status="planned_merge" if (legacy / name).exists() else "missing",
+            )
+            for name, target in targets.items()
+        ]
+    return [
+        MigrationResult(
+            source=result.source,
+            target=result.target,
+            scope="household",
+            status=result.status,
+            detail=result.detail,
+        )
+        for result in migrate_suggestion_stores(
+            legacy,
+            dismissed_target=targets[DISMISSED_FILENAME],
+            automations_target=targets[AUTOMATIONS_FILENAME],
+        )
+    ]
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     items = default_migration_items(args.user, root=args.runtime_root, home=args.home)
     results = migrate_items(items, apply=args.apply)
+    results.extend(suggestion_store_results(args.runtime_root, apply=args.apply))
     if args.json:
         print(json.dumps([asdict(result) for result in results], indent=2))
     else:

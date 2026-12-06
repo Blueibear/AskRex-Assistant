@@ -16,8 +16,11 @@ Usage::
 from __future__ import annotations
 
 import builtins
+import hashlib
+import json
 import logging
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Literal
 
@@ -69,6 +72,7 @@ class Capability:
     requires_identity: bool = False
     required_args: tuple[str, ...] = ()
     requires_config: tuple[str, ...] = ()
+    procedure_version: str | None = None
     _sealed: bool = field(default=False, init=False, repr=False, compare=False)
 
     _STATIC_FIELDS: ClassVar[frozenset[str]] = frozenset(
@@ -90,6 +94,7 @@ class Capability:
             "requires_identity",
             "required_args",
             "requires_config",
+            "procedure_version",
         }
     )
 
@@ -114,6 +119,13 @@ class Capability:
             raise ValueError(f"Unsupported capability operation: {self.operation!r}")
         if self.risk not in _ALLOWED_RISKS:
             raise ValueError(f"Unsupported capability risk: {self.risk!r}")
+        if self.procedure_version is not None and (
+            source != "local"
+            or not isinstance(self.procedure_version, str)
+            or not self.procedure_version.strip()
+            or len(self.procedure_version) > 80
+        ):
+            raise ValueError("Procedure versions require a bounded first-party version")
 
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "description", description)
@@ -170,6 +182,7 @@ class Capability:
             self.requires_identity,
             self.required_args,
             self.requires_config,
+            self.procedure_version,
         )
 
     def to_metadata(self) -> dict[str, object]:
@@ -190,6 +203,28 @@ class Capability:
             "category": self.category,
             "triggers": list(self.triggers),
         }
+
+
+def procedure_dependency_fingerprint(capabilities: Iterable[Capability]) -> str | None:
+    """Bind reviewed procedures to declared tool versions and execution contracts."""
+    cards = sorted(capabilities, key=lambda card: card.id)
+    if not cards or any(card.procedure_version is None for card in cards):
+        return None
+    dependencies = [
+        (
+            card.id,
+            card.source,
+            card.procedure_version,
+            card.security_signature(),
+            card.input_schema,
+            card.output_schema,
+            sorted(card.required_args),
+            sorted(card.requires_config),
+        )
+        for card in cards
+    ]
+    encoded = json.dumps(dependencies, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "capability-v1:" + hashlib.sha256(encoded).hexdigest()
 
 
 class CapabilityRegistry:
@@ -400,6 +435,19 @@ class CapabilityRegistry:
                 caps = [c for c in caps if c.enabled]
             return sorted(caps, key=lambda c: c.name)
 
+    def procedure_read_dependencies(self) -> dict[str, Capability]:
+        """Return current first-party dependencies eligible for a read-only procedure."""
+        return {
+            card.id: card
+            for card in self.list()
+            if card.procedure_version is not None
+            and card.operation == "read"
+            and card.risk == "safe"
+            and card.read_capable is not False
+            and card.health not in {"unhealthy", "unavailable"}
+            and card.integration_state not in {"unavailable", "unconfigured"}
+        }
+
     def search(self, query: str) -> builtins.list[Capability]:
         """Filter capabilities whose metadata contains *query* as a substring.
 
@@ -461,6 +509,15 @@ class CapabilityRegistry:
 # ---------------------------------------------------------------------------
 
 _BUILTIN_CAPABILITIES: list[Capability] = [
+    Capability(
+        name="device.capabilities",
+        description="Ask the owner of a paired iPhone for a bounded motion reading",
+        category="Device",
+        required_permissions=("device.capabilities",),
+        requires_identity=True,
+        risk="sensitive",
+        read_capable=True,
+    ),
     Capability(
         name="chat",
         description="Converse with the AI assistant about any topic",

@@ -73,8 +73,9 @@ def _get_check():
     return check_ffmpeg_for_tts
 
 
-def test_check_ffmpeg_for_tts_ok_when_ffmpeg_present(monkeypatch):
-    """Returns OK when ffmpeg is on PATH regardless of TTS provider."""
+def test_check_ffmpeg_for_tts_ok_when_xtts_decoder_works(monkeypatch):
+    """Returns OK after an XTTS decoding probe succeeds."""
+    monkeypatch.setattr("rex.tts_utils.verify_xtts_audio_decoder", lambda: None)
     monkeypatch.setattr(
         shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None
     )
@@ -91,13 +92,33 @@ def test_check_ffmpeg_for_tts_ok_when_ffmpeg_present(monkeypatch):
     assert "ffmpeg" in result.message.lower() or "FFmpeg" in result.message
 
 
+def test_check_ffmpeg_for_tts_warns_when_ffmpeg_exe_cannot_decode(monkeypatch):
+    """A standalone FFmpeg executable does not prove shared codec support."""
+    monkeypatch.setattr(shutil, "which", lambda _name: "synthetic/ffmpeg.exe")
+    check = _get_check()
+    with (
+        patch("rex.config.load_config", return_value=SimpleNamespace(tts_provider="xtts")),
+        patch("rex.tts_utils.verify_xtts_audio_decoder", side_effect=RuntimeError("missing DLLs")),
+    ):
+        result = check()
+
+    from rex.doctor import Status
+
+    assert result.status == Status.WARNING
+    assert "shared libraries" in result.message
+    assert "synthetic/ffmpeg.exe" not in result.message
+
+
 def test_check_ffmpeg_for_tts_warning_when_xtts_and_no_ffmpeg(monkeypatch):
     """Returns WARNING when TTS=xtts and FFmpeg is missing."""
     monkeypatch.setattr(shutil, "which", lambda name: None)
     check = _get_check()
 
     mock_cfg = SimpleNamespace(tts_provider="xtts")
-    with patch("rex.config.load_config", return_value=mock_cfg):
+    with (
+        patch("rex.config.load_config", return_value=mock_cfg),
+        patch("rex.tts_utils.verify_xtts_audio_decoder", side_effect=RuntimeError("missing codec")),
+    ):
         result = check()
 
     from rex.doctor import Status
@@ -141,7 +162,10 @@ def test_check_ffmpeg_for_tts_defaults_to_xtts_on_config_error(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name: None)
     check = _get_check()
 
-    with patch("rex.config.load_config", side_effect=RuntimeError("no config")):
+    with (
+        patch("rex.config.load_config", side_effect=RuntimeError("no config")),
+        patch("rex.tts_utils.verify_xtts_audio_decoder", side_effect=RuntimeError("missing codec")),
+    ):
         result = check()
 
     from rex.doctor import Status

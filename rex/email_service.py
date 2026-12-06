@@ -31,20 +31,50 @@ Per-user isolation (issue #303):
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from rex.credential_vault import VaultCorruptedError
+from rex.credentials import CredentialManager
 from rex.email_accounts import (
     DEFAULT_PROFILE,
+    EmailAccountAccessError,
     EmailAccountResolver,
+    EmailConfigStamp,
     require_user_id,
 )
+from rex.email_backends.account_config import EmailAccountConfig
+from rex.email_backends.imap_smtp import ImapInboxPosition, ImapSmtpEmailBackend
 
 logger = logging.getLogger(__name__)
+
+INBOX_ARRIVAL_WINDOW = timedelta(minutes=10)
+
+
+@dataclass(frozen=True)
+class EmailInboxPosition:
+    account_key: str = field(repr=False)
+    mailbox: ImapInboxPosition = field(repr=False)
+    observed_from: datetime
+
+
+@dataclass(frozen=True)
+class EmailInboxPoll:
+    position: EmailInboxPosition
+    notice_keys: tuple[str, ...] = field(repr=False)
+    arrival_not_before: datetime | None = None
+
+
+def _inbox_account_key(owner: str, definition: EmailAccountConfig, reference: str) -> str:
+    fields = ["imap-inbox/v1", owner, definition.model_dump(mode="json"), reference]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode("ascii")).hexdigest()
+
 
 # Optional EventBus import for compatibility with earlier implementation
 try:
@@ -179,10 +209,9 @@ class EmailService:
         # production path loads lazily so config changes are picked up).
         self._account_resolver = account_resolver
         self._resolver_cache: EmailAccountResolver | None = None
-        self._resolver_stamp: int | None = None
-        # Backends resolved from config, cached per (user_id, account_id).
-        # A backend resolved for one user is never served to another.
-        self._user_backends: dict[tuple[str, str], object] = {}
+        self._resolver_stamp: EmailConfigStamp | None = None
+        # Cache each owner's backend with the exact definition that built it.
+        self._user_backends: dict[tuple[str, str], tuple[Any, object]] = {}
 
         self.credential_manager = None
         if get_credential_manager is not None:
@@ -234,7 +263,7 @@ class EmailService:
         from rex import email_accounts as _email_accounts
 
         stamp = _email_accounts.config_stamp()
-        if self._resolver_cache is None or stamp != self._resolver_stamp:
+        if self._resolver_cache is None or stamp is None or stamp != self._resolver_stamp:
             if self._user_email_accounts or self._user_default_accounts:
                 # Explicitly injected authorization map: authoritative.
                 base = EmailAccountResolver.load()
@@ -281,34 +310,29 @@ class EmailService:
         """
         validated = require_user_id(user_id)
         resolver = self._get_resolver()
-        resolved_id = resolver.resolve_account_id(validated, account_id)
-        if resolved_id is None:
-            return None, None
-        definition = resolver.get_account_definition(resolved_id)
+        definition = resolver.resolve_account(validated, account_id)
         if definition is None:
             return None, None
 
-        key = (validated, resolved_id)
-        backend = self._user_backends.get(key)
+        key = (validated, definition.id)
+        cached = self._user_backends.get(key)
+        if cached is not None and cached[0] == definition:
+            return cached[1], definition
+
+        credential_getter = None
+        if self.credential_manager is not None and hasattr(self.credential_manager, "get_token"):
+            credential_getter = self.credential_manager.get_token
+
+        from rex.email_backends.account_router import build_backend_for_account
+
+        backend = build_backend_for_account(definition, credential_getter=credential_getter)
         if backend is None:
-            credential_getter = None
-            if self.credential_manager is not None and hasattr(
-                self.credential_manager, "get_token"
-            ):
-                credential_getter = self.credential_manager.get_token
-
-            from rex.email_backends.account_router import build_backend_for_account
-
-            backend = build_backend_for_account(definition, credential_getter=credential_getter)
-            if backend is None:
-                return None, definition
-            try:
-                backend.connect()
-            except Exception as exc:
-                logger.warning(
-                    "Failed to connect email backend for account %r: %s", resolved_id, exc
-                )
-            self._user_backends[key] = backend
+            return None, definition
+        try:
+            backend.connect()
+        except Exception as exc:
+            logger.warning("Email backend could not connect (%s)", type(exc).__name__)
+        self._user_backends[key] = (definition, backend)
         return backend, definition
 
     # ------------------------------------------------------------------
@@ -369,7 +393,7 @@ class EmailService:
         try:
             self._event_bus.publish(topic, payload)
         except Exception as e:
-            logger.debug("EventBus publish failed for %s: %s", topic, e)
+            logger.debug("Email event publication failed (%s)", type(e).__name__)
 
     def _publish_user_event(
         self,
@@ -513,6 +537,130 @@ class EmailService:
     # Read operations
     # ------------------------------------------------------------------
 
+    def _inbox_arrival_account(self, owner: str, account_id: str) -> EmailAccountConfig | None:
+        if not isinstance(account_id, str) or not account_id or account_id != account_id.strip():
+            return None
+        definition = self._get_resolver().resolve_account(owner, account_id)
+        if not isinstance(definition, EmailAccountConfig) or not definition.imap.ssl:
+            return None
+        return definition.model_copy(deep=True)
+
+    def inbox_arrival_account_key(self, *, user_id: str, account_id: str) -> str | None:
+        """Resolve the owner mailbox binding for trusted review without opening the vault."""
+        owner = require_user_id(user_id)
+        try:
+            definition = self._inbox_arrival_account(owner, account_id)
+            if definition is None:
+                return None
+            credentials = CredentialManager(scope="user", user_id=owner)
+            context = {"integration": "email", "account": account_id, "slot": "password"}
+            reference = credentials.contextual_vault_reference(definition.credential_ref, **context)
+            if (
+                reference is None
+                or self._get_resolver().resolve_account(owner, account_id) != definition
+                or credentials.contextual_vault_reference(definition.credential_ref, **context)
+                != reference
+            ):
+                return None
+            return _inbox_account_key(owner, definition, reference)
+        except (EmailAccountAccessError, VaultCorruptedError):
+            return None
+
+    def poll_inbox_arrivals(
+        self,
+        *,
+        user_id: str,
+        account_id: str,
+        after: EmailInboxPosition | None,
+        authorized: Callable[[str, str], bool],
+        expected_account_key: str | None = None,
+    ) -> EmailInboxPoll | None:
+        """Read private mailbox metadata for an explicitly authorized internal poll.
+
+        The caller supplies the live consent check and owns occurrence admission
+        and cursor persistence. A reviewed account key also pins the initial read
+        before any cursor exists. An old cursor is replaced without emitting
+        notices. The time bound starts before the mailbox snapshot so a slow read
+        or bounded scan cannot make an old addition look fresh. This read never
+        publishes an event.
+        """
+        owner = require_user_id(user_id)
+        if not isinstance(account_id, str) or not account_id or account_id != account_id.strip():
+            return None
+
+        def allowed() -> bool:
+            return authorized(owner, account_id) is True
+
+        try:
+            if not allowed():
+                return None
+            definition = self._inbox_arrival_account(owner, account_id)
+            if definition is None or not allowed():
+                return None
+            credentials = CredentialManager(scope="user", user_id=owner)
+            context = {"integration": "email", "account": account_id, "slot": "password"}
+            reference = credentials.contextual_vault_reference(definition.credential_ref, **context)
+            if reference is None:
+                return None
+            account_key = _inbox_account_key(owner, definition, reference)
+            if expected_account_key is not None and account_key != expected_account_key:
+                return None
+            if after is not None and after.account_key != account_key:
+                return None
+
+            def current() -> bool:
+                return (
+                    allowed()
+                    and self._get_resolver().resolve_account(owner, account_id) == definition
+                    and credentials.contextual_vault_reference(definition.credential_ref, **context)
+                    == reference
+                    and allowed()
+                )
+
+            from rex.email_backends.account_router import build_backend_for_account
+
+            if not current():
+                return None
+            credential = credentials.get_contextual_vault_secret(
+                definition.credential_ref, **context, expected_ref=reference
+            )
+            if not credential or not current():
+                return None
+            backend = build_backend_for_account(
+                definition, credential_getter=lambda _ref: credential, require_account_login=True
+            )
+            if not isinstance(backend, ImapSmtpEmailBackend):
+                return None
+            started_at = datetime.now(UTC)
+            if after is not None and not (
+                timedelta(0) <= started_at - after.observed_from < INBOX_ARRIVAL_WINDOW
+            ):
+                after = None
+            poll = backend.poll_inbox_arrivals(
+                after=after.mailbox if after is not None else None, authorized=current
+            )
+            if poll is None or not current():
+                return None
+            finished_at = datetime.now(UTC)
+            if not timedelta(0) <= finished_at - started_at < INBOX_ARRIVAL_WINDOW:
+                return None
+            if after is None:
+                return EmailInboxPoll(
+                    EmailInboxPosition(account_key, poll.position, started_at), ()
+                )
+            arrival_bound = after.observed_from
+            position = EmailInboxPosition(
+                account_key, poll.position, started_at if poll.caught_up else arrival_bound
+            )
+            if finished_at - arrival_bound >= INBOX_ARRIVAL_WINDOW or not poll.notice_keys:
+                return EmailInboxPoll(position, ())
+            return EmailInboxPoll(position, poll.notice_keys, arrival_bound)
+        except EmailAccountAccessError:
+            return None
+        except Exception as exc:
+            logger.warning("Email inbox arrival read failed (%s)", type(exc).__name__)
+            return None
+
     def fetch_unread(
         self,
         limit: int = 10,
@@ -558,7 +706,10 @@ class EmailService:
                     "count": len(result),
                     "user_id": validated,
                     "account_id": account_id,
-                    "messages": [self._summary_dict(e) for e in result],
+                    "messages": [
+                        self._summary_dict(summary, envelope)
+                        for summary, envelope in zip(result, envelopes, strict=True)
+                    ],
                 },
             )
             return result
@@ -571,6 +722,12 @@ class EmailService:
             resolved_id = getattr(definition, "id", None)
             envelopes = backend.fetch_unread(limit=limit)  # type: ignore[attr-defined]
             result = [self._envelope_to_summary(env) for env in envelopes]
+            try:
+                current = self._get_resolver().resolve_account(validated, account_id)
+            except EmailAccountAccessError:
+                return []
+            if current != definition:
+                return []
             self._publish_user_event(
                 "email.unread",
                 validated,
@@ -579,7 +736,10 @@ class EmailService:
                     "count": len(result),
                     "user_id": validated,
                     "account_id": resolved_id,
-                    "messages": [self._summary_dict(e) for e in result],
+                    "messages": [
+                        self._summary_dict(summary, envelope)
+                        for summary, envelope in zip(result, envelopes, strict=True)
+                    ],
                 },
             )
             return result
@@ -862,8 +1022,8 @@ class EmailService:
     def _triage_summary(self, email: EmailSummary) -> str:
         return f"{email.subject} (from {email.from_addr})"
 
-    def _summary_dict(self, email: EmailSummary) -> dict[str, Any]:
-        return {
+    def _summary_dict(self, email: EmailSummary, envelope: object | None = None) -> dict[str, Any]:
+        summary = {
             "id": email.id,
             "from_addr": email.from_addr,
             "subject": email.subject,
@@ -876,6 +1036,9 @@ class EmailService:
             "importance_score": float(getattr(email, "importance_score", 0.5)),
             "category": getattr(email, "category", None),
         }
+        if envelope is not None:
+            summary["notice_key"] = getattr(envelope, "notice_key", None)
+        return summary
 
     def get_all_emails(self) -> list[EmailSummary]:
         """Get all emails from the loaded fixture (stub/testing)."""
@@ -895,7 +1058,7 @@ class EmailService:
             snippet=getattr(env, "snippet", ""),
             received_at=getattr(env, "received_at", datetime.now(UTC)),
             labels=list(getattr(env, "labels", [])),
-            importance_score=0.5,
+            importance_score=0.8 if getattr(env, "flagged", False) is True else 0.5,
         )
 
 

@@ -302,3 +302,24 @@ def test_assistant_cache_disabled_when_ttl_zero():
     cache.put("test", "answer")
     # A cache with ttl=0 will immediately expire
     assert cache.get("test") is None
+
+
+def test_cache_diagnostics_never_contain_the_request_or_user(caplog):
+    """Hit, miss and bypass logs carry counts only, never request text or identity."""
+    import logging
+
+    from rex.response_cache import ResponseCache
+
+    private_query = "what is my private medication schedule"
+    cache = ResponseCache(ttl=60.0)
+    with caplog.at_level(logging.DEBUG, logger="rex.response_cache"):
+        cache.get(private_query, user_id="privateowner")
+        cache.put(private_query, "answer", user_id="privateowner")
+        cache.get(private_query, user_id="privateowner")
+        cache.get("what time is it right now")
+    assert caplog.records
+    for record in caplog.records:
+        rendered = f"{record.getMessage()} {record.__dict__!r}"
+        assert "medication" not in rendered
+        assert "privateowner" not in rendered
+        assert "what time" not in rendered

@@ -168,9 +168,12 @@ class CoreAssistantProxy:
         transcript: str,
         *,
         voice_mode: bool = False,
+        active_user_id: str | None = None,
         **_kwargs: object,
     ) -> str:
         user_id = self._resolve_user_id()
+        if active_user_id is not None and validate_user_id(active_user_id) != user_id:
+            raise CoreProtocolError("voice_owner_changed")
         invocation = current_turn_invocation()
         device_id = invocation.device_id or self._origin_device_id
         return await self._client.turn(

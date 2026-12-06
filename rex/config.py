@@ -12,6 +12,7 @@ import json
 import os
 import sys
 from dataclasses import asdict, dataclass, field
+from typing import IO, Any
 from urllib.parse import urlparse
 
 from rex.exception_handler import wrap_entrypoint
@@ -23,22 +24,19 @@ from typing import ClassVar, Dict, List, Optional
 from pydantic import BaseModel, ConfigDict, field_validator
 
 try:
-    from dotenv import load_dotenv, set_key
+    from dotenv import load_dotenv
 except ImportError:
 
-    def load_dotenv(*args, **kwargs):  # type: ignore[misc]
+    def load_dotenv(
+        dotenv_path: str | os.PathLike[str] | None = None,
+        stream: IO[str] | None = None,
+        verbose: bool = False,
+        override: bool = False,
+        interpolate: bool = True,
+        encoding: str | None = None,
+    ) -> bool:
+        del dotenv_path, stream, verbose, override, interpolate, encoding
         return False
-
-    def set_key(env_path: str, key: str, value: str):  # type: ignore[misc]
-        path = Path(env_path)
-        lines = (
-            [line for line in path.read_text().splitlines() if not line.startswith(f"{key}=")]
-            if path.exists()
-            else []
-        )
-        lines.append(f"{key}={value}")
-        path.write_text("\n".join(lines) + "\n")
-        return key, value, True
 
 
 from rex.assistant_errors import ConfigurationError
@@ -275,6 +273,11 @@ class MobileApiConfig(BaseModel):
     max_json_bytes: int = 1_048_576
     max_audio_bytes: int = 15_728_640
     max_audio_seconds: int = 60
+    # Per-turn attachments are deliberately smaller and shorter-lived than
+    # voice uploads. They are not durable documents or background context.
+    max_attachment_bytes: int = 10_485_760
+    max_attachments_per_conversation: int = 5
+    attachment_retention_seconds: int = 3_600
     rate_limit_default: str = "60 per minute"
     rate_limit_login: str = "10 per minute"
     rate_limit_refresh: str = "30 per minute"
@@ -315,6 +318,9 @@ class MobileApiConfig(BaseModel):
         "max_json_bytes",
         "max_audio_bytes",
         "max_audio_seconds",
+        "max_attachment_bytes",
+        "max_attachments_per_conversation",
+        "attachment_retention_seconds",
         "idempotency_retention_hours",
     )
     @classmethod
@@ -354,6 +360,135 @@ class MobileApiConfig(BaseModel):
                 )
             cleaned.append(origin)
         return cleaned
+
+
+class ContextBudgetConfig(BaseModel):
+    """Prompt and memory context limits (MEM-01 / REV-08).
+
+    Canonical JSON group: ``context_budget`` in ``config/rex_config.json``
+    (no flat-field equivalents).  ``memory_max_records`` and
+    ``memory_max_tokens`` are upper caps on injected memory; the effective
+    memory budget is further reduced by the selected model's window after all
+    mandatory prompt parts and the response reserve.  ``model_context_windows``
+    declares a window per ``provider:model`` (or ``provider:*``) and overrides
+    the built-in table; ``default_context_window`` is the conservative window
+    used when neither knows the selected model.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    memory_max_records: int = 8
+    memory_max_tokens: int = 1500
+    default_context_window: int = 4096
+    model_context_windows: Dict[str, int] = {}
+
+    @field_validator("memory_max_records")
+    @classmethod
+    def _valid_records(cls, value: int) -> int:
+        if isinstance(value, bool) or not 1 <= value <= 64:
+            raise ValueError("context_budget.memory_max_records must be 1..64")
+        return value
+
+    @field_validator("memory_max_tokens")
+    @classmethod
+    def _valid_memory_tokens(cls, value: int) -> int:
+        if isinstance(value, bool) or not 1 <= value <= 32768:
+            raise ValueError("context_budget.memory_max_tokens must be 1..32768")
+        return value
+
+    @field_validator("default_context_window")
+    @classmethod
+    def _valid_default_window(cls, value: int) -> int:
+        if isinstance(value, bool) or not 256 <= value <= 4_000_000:
+            raise ValueError("context_budget.default_context_window must be 256..4000000")
+        return value
+
+    @field_validator("model_context_windows")
+    @classmethod
+    def _valid_windows(cls, value: Dict[str, int]) -> Dict[str, int]:
+        cleaned: Dict[str, int] = {}
+        for key, window in value.items():
+            name = str(key).strip().lower()
+            provider, sep, model = name.partition(":")
+            if not sep or not provider or not model:
+                raise ValueError(
+                    "context_budget.model_context_windows keys must be 'provider:model' "
+                    "or 'provider:*'"
+                )
+            if isinstance(window, bool) or not isinstance(window, int):
+                raise ValueError("context_budget.model_context_windows values must be integers")
+            if not 256 <= window <= 4_000_000:
+                raise ValueError("context_budget.model_context_windows values must be 256..4000000")
+            cleaned[name] = window
+        return cleaned
+
+
+class SpeechConfig(BaseModel):
+    """Provider-neutral SpeechRouter policy (S35).
+
+    Canonical JSON group: ``speech`` in ``config/rex_config.json``. Disabled
+    by default: when ``enabled`` is false, both desktop and the mobile
+    gateway use the pre-existing native STT/TTS adapters unchanged, which is
+    the explicit rollback path. STT and TTS provider selection are
+    independent of each other and of ``models.llm_provider``.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = False
+    policy_mode: str = "prefer_local"  # automatic|prefer_local|local_only|prefer_cloud|custom
+    allow_cloud: bool = False
+    stt_provider: str = "native"
+    tts_provider: str = "native"
+    stt_fallback_order: List[str] = []
+    tts_fallback_order: List[str] = []
+
+    voicestudio_enabled: bool = False
+    # Matches upstream VoiceStudio's documented loopback API port (Docker
+    # quick start publishes 127.0.0.1:3900); see debpalash/VoiceStudio.
+    voicestudio_base_url: str = "http://127.0.0.1:3900"
+    voicestudio_timeout_seconds: float = 30.0
+    voicestudio_stt_model: Optional[str] = None
+    voicestudio_tts_model: Optional[str] = None
+    voicestudio_default_voice: Optional[str] = None
+    voicestudio_api_key_env: Optional[str] = None
+    voicestudio_voice_aliases: Dict[str, str] = {}
+
+    @field_validator("voicestudio_base_url")
+    @classmethod
+    def _valid_voicestudio_base_url(cls, value: str) -> str:
+        # Enabling a persisted provider later must not turn a remote plaintext
+        # endpoint into an audio or credential leak.
+        from rex.speech.providers.voicestudio import validate_voicestudio_base_url
+
+        try:
+            return validate_voicestudio_base_url(value)
+        except ValueError as exc:
+            raise ValueError(f"speech.voicestudio_base_url {exc}") from exc
+
+    @field_validator("policy_mode")
+    @classmethod
+    def _valid_policy_mode(cls, value: str) -> str:
+        value = value.strip().lower()
+        allowed = {"automatic", "prefer_local", "local_only", "prefer_cloud", "custom"}
+        if value not in allowed:
+            raise ValueError(f"speech.policy_mode must be one of {sorted(allowed)}")
+        return value
+
+    @field_validator("stt_provider", "tts_provider")
+    @classmethod
+    def _non_empty_provider(cls, value: str) -> str:
+        value = value.strip().lower()
+        if not value:
+            raise ValueError("must not be empty")
+        return value
+
+    @field_validator("voicestudio_timeout_seconds")
+    @classmethod
+    def _positive_timeout(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("speech.voicestudio_timeout_seconds must be positive")
+        return value
 
 
 @dataclass
@@ -424,6 +559,19 @@ class AppConfig:
     audio_output_device: Optional[int | str] = None
 
     debug_logging: bool = False
+    # Innovation C4: content-free in-memory turn timeline. Off unless explicitly true.
+    flight_recorder_enabled: bool = False
+    # PERF-02: run a whole multi-step task from one typed plan answer. Off unless true.
+    typed_plans_enabled: bool = False
+    # Innovation C2: collect owner-reviewed mistake candidates. Off unless true.
+    mistake_lessons_enabled: bool = False
+    # Innovation C8: speak a short verbatim summary with "tell me more". Off unless true.
+    two_depth_answers_enabled: bool = False
+    # Innovation C6: apply the owner's spoken-name lexicon to voice turns. Off unless true.
+    phonetic_lexicon_enabled: bool = False
+    voice_corrections_enabled: bool = False
+    # Innovation C9: owner-only friction report over flight-recorder traces. Off unless true.
+    friction_report_enabled: bool = False
     debug_mode: bool = False  # set via REX_DEBUG=1 or rex --debug
     file_logging_enabled: bool = False
     log_path: Path = DEFAULT_RUNTIME_LOG_FILE
@@ -434,6 +582,7 @@ class AppConfig:
     conversation_export: bool = True
 
     brave_api_key: Optional[str] = None
+    voicestudio_api_key: Optional[str] = None
     openai_api_key: Optional[str] = None
     openai_model: Optional[str] = None
     openai_base_url: Optional[str] = None
@@ -574,6 +723,16 @@ class AppConfig:
     # Mobile API gateway (issue #323) — canonical nested group, parsed from the
     # ``mobile_api`` JSON section (no flat-field equivalents).
     mobile_api: MobileApiConfig = field(default_factory=MobileApiConfig, repr=False, compare=False)
+
+    # Provider-neutral SpeechRouter policy (S35) — canonical nested group,
+    # parsed from the ``speech`` JSON section (no flat-field equivalents).
+    speech: SpeechConfig = field(default_factory=SpeechConfig, repr=False, compare=False)
+
+    # Prompt/memory context limits (REV-08) — canonical nested group, parsed
+    # from the ``context_budget`` JSON section (no flat-field equivalents).
+    context_budget: ContextBudgetConfig = field(
+        default_factory=ContextBudgetConfig, repr=False, compare=False
+    )
 
     # ---------------------------------------------------------------------------
     # US-003 — Deprecated flat-field access map (ClassVar, not a dataclass field)
@@ -721,10 +880,15 @@ class AppConfig:
         # is serialised as its validated dictionary (it contains no secrets —
         # the JWT secret lives in the credential vault).
         raw["mobile_api"] = self.mobile_api.model_dump()
+        raw["speech"] = self.speech.model_dump()
+        raw["context_budget"] = self.context_budget.model_dump()
         raw["transcripts_dir"] = str(self.transcripts_dir)
         raw["log_path"] = str(self.log_path)
         raw["error_log_path"] = str(self.error_log_path)
-        return raw
+        redacted = _redact_config_credentials(raw)
+        if not isinstance(redacted, dict):
+            raise TypeError("config credential redaction must return a dictionary")
+        return redacted
 
     def __post_init__(self) -> None:
         if self.warm_runtime_max_cost_mb < 0 or self.warm_runtime_idle_timeout_s < 0:
@@ -1095,6 +1259,35 @@ def _parse_mobile_api_config(raw: object) -> MobileApiConfig:
         raise ConfigurationError(f"Invalid 'mobile_api' configuration: {exc}") from exc
 
 
+def _parse_context_budget_config(raw: object) -> ContextBudgetConfig:
+    """Parse and validate the ``context_budget`` JSON group (REV-08)."""
+    if not isinstance(raw, dict):
+        if raw is not None:
+            raise ConfigurationError("Config group 'context_budget' must be a JSON object.")
+        raw = {}
+    try:
+        return ContextBudgetConfig(**raw)
+    except Exception as exc:
+        raise ConfigurationError(f"Invalid 'context_budget' configuration: {exc}") from exc
+
+
+def _parse_speech_config(raw: object) -> SpeechConfig:
+    """Parse and validate the ``speech`` JSON group (S35).
+
+    Raises:
+        ConfigurationError: If any speech value fails validation, so that
+            startup fails before serving rather than running misconfigured.
+    """
+    if not isinstance(raw, dict):
+        if raw is not None:
+            raise ConfigurationError("Config group 'speech' must be a JSON object.")
+        raw = {}
+    try:
+        return SpeechConfig(**raw)
+    except Exception as exc:
+        raise ConfigurationError(f"Invalid 'speech' configuration: {exc}") from exc
+
+
 def _secret_env_or_vault(env_var: str, json_config: dict) -> str | None:
     """Resolve a secret from the household credential vault (S4).
 
@@ -1209,6 +1402,10 @@ def build_app_config(json_config: dict) -> AppConfig:
     else:
         capabilities = []
 
+    # Provider-neutral SpeechRouter policy (S35) — parsed once so its
+    # configured env var name can resolve the vault-backed API key below.
+    speech_cfg = _parse_speech_config(json_config.get("speech"))
+
     # Build config from JSON config + vault-backed secrets
     config = AppConfig(
         # Wake word settings from JSON (canonical key: wakeword)
@@ -1317,6 +1514,19 @@ def build_app_config(json_config: dict) -> AppConfig:
         speak_api_key=_secret_env_or_vault("REX_SPEAK_API_KEY", json_config),
         # Logging from JSON + env
         debug_logging=_get_nested(json_config, "runtime.log_level", "INFO").upper() == "DEBUG",
+        flight_recorder_enabled=_get_nested(json_config, "innovations.flight_recorder", False)
+        is True,
+        typed_plans_enabled=_get_nested(json_config, "innovations.typed_plans", False) is True,
+        mistake_lessons_enabled=_get_nested(json_config, "innovations.mistake_lessons", False)
+        is True,
+        two_depth_answers_enabled=_get_nested(json_config, "innovations.two_depth_answers", False)
+        is True,
+        phonetic_lexicon_enabled=_get_nested(json_config, "innovations.phonetic_lexicon", False)
+        is True,
+        voice_corrections_enabled=_get_nested(json_config, "innovations.voice_corrections", False)
+        is True,
+        friction_report_enabled=_get_nested(json_config, "innovations.friction_report", False)
+        is True,
         debug_mode=os.getenv("REX_DEBUG", "0").strip() not in ("0", "false", "no", ""),
         file_logging_enabled=bool(_get_nested(json_config, "runtime.file_logging_enabled", False)),
         log_path=Path(_get_nested(json_config, "runtime.log_path", str(DEFAULT_RUNTIME_LOG_FILE))),
@@ -1411,6 +1621,12 @@ def build_app_config(json_config: dict) -> AppConfig:
         ),
         # Mobile API gateway (issue #323)
         mobile_api=_parse_mobile_api_config(json_config.get("mobile_api")),
+        # Provider-neutral SpeechRouter policy (S35)
+        speech=speech_cfg,
+        context_budget=_parse_context_budget_config(json_config.get("context_budget")),
+        voicestudio_api_key=_secret_env_or_vault(
+            speech_cfg.voicestudio_api_key_env or "VOICESTUDIO_API_KEY", json_config
+        ),
     )
 
     return config
@@ -1525,6 +1741,24 @@ def reload_settings(
 ) -> AppConfig:
     """Reload configuration, optionally with new JSON config."""
     return load_config(env_path=env_path, reload=True, json_config=json_config)
+
+
+def _redact_config_credentials(value: Any) -> object:
+    """Return a display-safe config structure without live credential values."""
+    secret_suffixes = ("_api_key", "_token", "_secret", "_password", "_pin")
+    secret_keys = {"push_topic"}
+    if isinstance(value, dict):
+        return {
+            key: (
+                "<redacted>"
+                if key.lower().endswith(secret_suffixes) or key.lower() in secret_keys
+                else _redact_config_credentials(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_config_credentials(item) for item in value]
+    return value
 
 
 def show_config(config: Optional[AppConfig] = None) -> None:

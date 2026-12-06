@@ -41,24 +41,26 @@ from pathlib import Path
 from typing import Any
 
 from rex.identity import validate_user_id
+from rex.runtime_paths import config_path
 
 logger = logging.getLogger(__name__)
 
-#: Runtime config file backing the authorization map.
-_CONFIG_PATH = Path("config/rex_config.json")
+EmailConfigStamp = tuple[Path, int, int, int, int, int]
 
 
-def config_stamp() -> int | None:
-    """Modification stamp of the runtime config file.
+def config_stamp() -> EmailConfigStamp | None:
+    """Identity and revision of the canonical runtime config file.
 
     Used by long-lived services to invalidate cached resolvers so that
     revoking or reassigning a user's email accounts takes effect without a
     process restart.
     """
+    path = config_path()
     try:
-        return _CONFIG_PATH.stat().st_mtime_ns
+        stat = path.stat()
     except OSError:
         return None
+    return (path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
 #: The distinct legacy single-user profile.  Legacy global accounts and the
@@ -149,7 +151,7 @@ class EmailAccountResolver:
                 }
             )
         except Exception as exc:
-            logger.warning("Invalid email account configuration ignored: %s", exc)
+            logger.warning("Invalid email account configuration ignored (%s)", type(exc).__name__)
             email_config = EmailConfig()
 
         users_block = raw.get("users")
@@ -165,7 +167,9 @@ class EmailAccountResolver:
         try:
             raw = load_config()
         except Exception as exc:
-            logger.warning("Failed to load config for email account resolution: %s", exc)
+            logger.warning(
+                "Failed to load config for email account resolution (%s)", type(exc).__name__
+            )
             raw = {}
         return cls.from_raw_config(raw)
 

@@ -1,27 +1,45 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Button } from '../components/ui/Button'
 import { Card } from '../components/ui/Card'
-import type { PairingChallenge, PairedDevice, PendingPairingRequest } from '../types/ipc'
+import type { PairingChallenge, PairedDevice, PendingPairingRequest, PendingPresenceEnrollment } from '../types/ipc'
 
 const DEFAULT_SCOPES = ['chat.send', 'chat.history.read', 'voice.use']
+const OPTIONAL_SCOPES = [
+  { scopes: ['home.read', 'home.control'], label: 'Request Home access for this phone' },
+  { scopes: ['audit.read'], label: 'Let this phone read recent Home command outcomes' },
+  { scopes: ['settings.read'], label: 'Let this phone read Rex privacy and output settings' },
+  { scopes: ['workflows.read'], label: 'Let this phone see your workflow draft titles' },
+  { scopes: ['tasks.read'], label: 'Let this phone see your scheduled tasks and reminders' },
+  { scopes: ['approvals.read'], label: 'Let this phone see pending draft reviews in Inbox, and in Automations when task access is also granted' },
+  { scopes: ['notifications.read'], label: 'Let this phone view and mark your notifications as read' },
+  { scopes: ['status.read'], label: 'Let this phone see detailed Rex system status' },
+  { scopes: ['device.capabilities'], label: 'Let Rex ask this phone for features such as motion readings (you still approve each one on the phone)' }
+] as const
 
 export function PairingPage(): React.ReactElement {
   const [challenge, setChallenge] = useState<PairingChallenge | null>(null)
   const [pending, setPending] = useState<PendingPairingRequest[]>([])
   const [devices, setDevices] = useState<PairedDevice[]>([])
+  const [enrollments, setEnrollments] = useState<PendingPresenceEnrollment[] | null>()
   const [desktopId, setDesktopId] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [selectedScopes, setSelectedScopes] = useState<string[]>([])
 
   const refresh = useCallback(async (): Promise<void> => {
-    const [pendingResult, devicesResult] = await Promise.all([
-      window.rex.listPendingPairings(),
-      window.rex.listPairedDevices()
-    ])
-    if (pendingResult.ok) setPending(pendingResult.requests ?? [])
-    if (devicesResult.ok) {
-      setDevices(devicesResult.devices ?? [])
-      setDesktopId(devicesResult.desktop_id ?? '')
+    try {
+      const [pendingResult, devicesResult] = await Promise.all([
+        window.rex.listPendingPairings(),
+        window.rex.listPairedDevices()
+      ])
+      if (pendingResult.ok) setPending(pendingResult.requests ?? [])
+      if (devicesResult.ok) {
+        setDevices(devicesResult.devices ?? [])
+        setDesktopId(devicesResult.desktop_id ?? '')
+      }
+      setEnrollments(devicesResult.ok ? devicesResult.enrollments ?? null : null)
+    } catch {
+      setEnrollments(null)
     }
   }, [])
 
@@ -40,12 +58,13 @@ export function PairingPage(): React.ReactElement {
     setBusy(true)
     setError('')
     try {
-      const result = await window.rex.createPairingChallenge(DEFAULT_SCOPES)
+      const result = await window.rex.createPairingChallenge([...DEFAULT_SCOPES, ...selectedScopes])
       if (!result.ok || !result.challenge) {
         setError(result.error ?? 'Could not create a pairing challenge.')
         return
       }
       setChallenge(result.challenge)
+      setSelectedScopes([])
     } finally {
       setBusy(false)
     }
@@ -72,6 +91,22 @@ export function PairingPage(): React.ReactElement {
     await refresh()
   }
 
+  const decidePresence = async (enrollmentId: string, approve: boolean): Promise<void> => {
+    setBusy(true)
+    setError('')
+    try {
+      const result = approve
+        ? await window.rex.approvePresenceEnrollment(enrollmentId)
+        : await window.rex.denyPresenceEnrollment(enrollmentId)
+      if (!result.ok) setError(result.error ?? 'Could not record the approval decision.')
+      await refresh()
+    } catch {
+      setError('Could not check the approval decision. Review the request list before trying again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="p-6 max-w-4xl mx-auto space-y-6">
       <div>
@@ -81,13 +116,25 @@ export function PairingPage(): React.ReactElement {
         </p>
       </div>
 
-      {error && <div className="rounded-lg border border-danger/40 bg-danger/10 p-3 text-sm text-danger">{error}</div>}
+      {error && <div role="alert" className="rounded-lg border border-danger/40 bg-danger/10 p-3 text-sm text-danger">{error}</div>}
 
       <Card header="Create a one-time enrollment">
         <div className="space-y-3">
           <p className="text-sm text-text-secondary">
             The code expires after 120 seconds and can be submitted only once.
           </p>
+          {OPTIONAL_SCOPES.map(({ scopes, label }) => (
+            <label key={scopes[0]} className="flex items-center gap-2 text-sm text-text-secondary">
+              <input type="checkbox" checked={selectedScopes.includes(scopes[0])} disabled={busy}
+                onChange={(event) => {
+                  const checked = event.target.checked
+                  setSelectedScopes((current) => checked
+                    ? [...new Set([...current, ...scopes])]
+                    : current.filter((scope) => !scopes.some((option) => option === scope)))
+                }} />
+              {label}
+            </label>
+          ))}
           <Button loading={busy} onClick={() => void createChallenge()}>
             Generate pairing code
           </Button>
@@ -125,6 +172,38 @@ export function PairingPage(): React.ReactElement {
               </div>
             ))}
           </div>
+        )}
+      </Card>
+
+      <Card header="Mobile approval setup">
+        {enrollments === undefined ? (
+          <p className="text-sm text-text-muted">Loading approval setup requests.</p>
+        ) : enrollments === null ? (
+          <p className="text-sm text-text-muted">Could not load approval setup requests.</p>
+        ) : enrollments.length === 0 ? (
+          <p className="text-sm text-text-muted">No phone has requested approval setup.</p>
+        ) : (
+          <>
+            <p className="mb-3 text-sm text-text-secondary">
+              Approve a request only if you started setup on your iPhone and the code matches.
+            </p>
+            <ul className="space-y-3">
+              {enrollments.map((enrollment) => {
+                const name = enrollment.device_name || 'Unnamed device'
+                const code = enrollment.presence_key_id.slice(0, 12)
+                return (
+                  <li key={enrollment.enrollment_id} className="rounded-lg border border-border p-3 flex flex-wrap items-center gap-3">
+                    <div className="flex-1">
+                      <div className="font-medium text-text-primary break-all">{name}</div>
+                      <div className="text-xs text-text-muted">Code <span className="font-mono">{code}</span></div>
+                    </div>
+                    <Button type="button" size="sm" disabled={busy} aria-label={`Approve setup with code ${code}`} onClick={() => void decidePresence(enrollment.enrollment_id, true)}>Approve</Button>
+                    <Button type="button" size="sm" variant="danger" disabled={busy} aria-label={`Deny setup with code ${code}`} onClick={() => void decidePresence(enrollment.enrollment_id, false)}>Deny</Button>
+                  </li>
+                )
+              })}
+            </ul>
+          </>
         )}
       </Card>
 

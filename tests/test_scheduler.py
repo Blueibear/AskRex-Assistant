@@ -27,6 +27,10 @@ tests. This keeps CI green while implementations converge.
 
 from __future__ import annotations
 
+import io
+import json
+import subprocess
+import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -34,7 +38,343 @@ from typing import Any
 
 import pytest
 
+from rex.scheduler import AGENT_MONITOR_CALLBACK, AgentMonitorBinding, Scheduler
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        b"private canary: invalid json",
+        b'{"jobs": "private canary"}',
+        b'["private canary"]',
+        b'[{"id": "private canary"}, {"job_id": "private canary"}]',
+    ],
+)
+def test_scheduler_refuses_unreadable_snapshots_without_exposing_contents(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, contents: bytes
+) -> None:
+    path = tmp_path / "jobs.json"
+    path.write_bytes(contents)
+
+    with pytest.raises(OSError, match="Could not read scheduled jobs"):
+        Scheduler(jobs_file=path)
+
+    assert path.read_bytes() == contents
+    assert "private canary" not in caplog.text
+
+
+def test_scheduler_reads_legacy_jobs_without_writing_the_store(tmp_path: Path) -> None:
+    path = tmp_path / "new-store" / "jobs.json"
+    assert Scheduler(jobs_file=path).list_jobs() == []
+    assert not path.exists()
+
+    content = b'{"jobs": [{"id": "legacy", "interval_seconds": 60, "handler_name": "read"}]}'
+    path.write_bytes(content)
+    (job,) = Scheduler(jobs_file=path).list_jobs()
+    assert (job.job_id, job.schedule, job.callback_name) == ("legacy", "interval:60", "read")
+    assert path.read_bytes() == content
+
+
+@pytest.mark.parametrize("operation", ["add", "replace", "remove", "update", "reschedule"])
+def test_scheduler_management_reports_failed_writes_without_changing_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    from rex import scheduler as scheduler_module
+
+    path = tmp_path / "jobs.json"
+    scheduler = Scheduler(jobs_file=path)
+    original_job = scheduler.add_job(job_id="existing", name="Original")
+    before_job = original_job.to_dict()
+    before_file = path.read_bytes()
+
+    def refuse_write(_path, _content):
+        raise OSError("private failure path")
+
+    mutations = {
+        "add": lambda: scheduler.add_job(job_id="new", name="Added"),
+        "replace": lambda: scheduler.add_job(job_id="existing", name="Replaced"),
+        "remove": lambda: scheduler.remove_job("existing"),
+        "update": lambda: scheduler.update_job("existing", name="Edited", enabled=False),
+        "reschedule": lambda: scheduler.update_next_run("existing"),
+    }
+    monkeypatch.setattr(scheduler_module, "atomic_write_text", refuse_write)
+    with pytest.raises(OSError, match="Could not save scheduled jobs"):
+        mutations[operation]()
+    assert scheduler.get_job("new") is None
+    assert scheduler.get_job("existing") is original_job
+    assert original_job.to_dict() == before_job
+    assert path.read_bytes() == before_file
+
+
+def test_desktop_task_bridge_returns_safe_failure_when_scheduler_cannot_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import rex_tasks_bridge
+    from rex import scheduler as scheduler_module
+
+    scheduler = Scheduler(jobs_file=tmp_path / "jobs.json")
+
+    def refuse_write(_path, _content):
+        raise OSError("private failure path")
+
+    monkeypatch.setattr(scheduler_module, "get_scheduler", lambda: scheduler)
+    monkeypatch.setattr(scheduler_module, "atomic_write_text", refuse_write)
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(
+            json.dumps({"command": "save", "user": "james", "data_scope": "private", "task": {}})
+        ),
+    )
+    rex_tasks_bridge.main()
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": False,
+        "error": "Could not save scheduled jobs.",
+    }
+
+
+def test_default_scheduler_uses_the_same_runtime_store_across_working_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = tmp_path / "runtime"
+    other_process_directory = tmp_path / "other-process"
+    other_process_directory.mkdir()
+    monkeypatch.setenv("ASKREX_RUNTIME_DIR", str(runtime))
+    monkeypatch.delenv("REX_DATA_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    writer = Scheduler()
+    writer.add_job(job_id="task-1", name="Review backup")
+
+    monkeypatch.chdir(other_process_directory)
+    reader = Scheduler()
+    assert reader.jobs_file == runtime / "data" / "scheduler" / "jobs.json"
+    assert [job.job_id for job in reader.list_jobs()] == ["task-1"]
+    assert not (other_process_directory / "data").exists()
+
+
+def test_default_scheduler_honors_the_shared_data_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ASKREX_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("REX_DATA_DIR", str(tmp_path / "shared-data"))
+
+    assert Scheduler().jobs_file == tmp_path / "shared-data" / "scheduler" / "jobs.json"
+    assert not (tmp_path / "runtime").exists()
+
+
+def test_scheduler_preserves_independent_edits_from_stale_instances(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.json"
+    first = Scheduler(path)
+    second = Scheduler(path)
+    first.add_job(job_id="first", name="First")
+    second.add_job(job_id="second", name="Second")
+
+    assert first.remove_job("first") is True
+    assert [job.job_id for job in second.list_jobs()] == ["second"]
+    assert [job.job_id for job in Scheduler(path).list_jobs()] == ["second"]
+
+
+def test_scheduler_dispatch_keeps_concurrent_process_edits_and_claims_once(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.json"
+    now = datetime(2026, 11, 24, 20, 0, tzinfo=UTC)
+    scheduler = Scheduler(path, now_func=lambda: now)
+    scheduler.add_job(job_id="due", name="Original", schedule="interval:60", callback_name="run")
+    now += timedelta(minutes=1)
+    child = []
+
+    def callback(_job):
+        child.append(
+            subprocess.check_output(
+                [
+                    sys.executable,
+                    "-c",
+                    """from datetime import datetime
+from pathlib import Path
+import sys
 from rex.scheduler import Scheduler
+
+scheduler = Scheduler(Path(sys.argv[1]), now_func=lambda: datetime.fromisoformat(sys.argv[2]))
+scheduler.update_job('due', name='Edited while running')
+scheduler.add_job(job_id='unrelated', name='Keep me')
+scheduler.register_callback('run', lambda job: None)
+print(scheduler.run_due_jobs())
+""",
+                    str(path),
+                    now.isoformat(),
+                ],
+                text=True,
+                timeout=15,
+            ).strip()
+        )
+
+    scheduler.register_callback("run", callback)
+    assert scheduler.run_due_jobs() == ["due"]
+    assert child == ["[]"]
+    stored = Scheduler(path, now_func=lambda: now)
+    due = stored.get_job("due")
+    unrelated = stored.get_job("unrelated")
+    assert due is not None and due.name == "Edited while running" and due.run_count == 1
+    assert unrelated is not None and unrelated.name == "Keep me"
+    assert stored.run_due_jobs() == []
+
+
+def test_scheduler_does_not_replay_after_failed_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rex import scheduler as scheduler_module
+
+    path = tmp_path / "jobs.json"
+    now = datetime(2026, 11, 24, 20, 0, tzinfo=UTC)
+    scheduler = Scheduler(path, now_func=lambda: now)
+    scheduler.add_job(job_id="due", name="Task", schedule="interval:60", callback_name="run")
+    now += timedelta(minutes=1)
+    calls = []
+
+    def refuse_write(_path, _content):
+        raise OSError("synthetic replacement failure")
+
+    def run(job):
+        calls.append(job.next_run)
+        patch.setattr(scheduler_module, "atomic_write_text", refuse_write)
+
+    scheduler.register_callback("run", run)
+    with monkeypatch.context() as patch:
+        assert scheduler.run_due_jobs() == []
+        metrics = scheduler.get_metrics()
+        assert metrics["successful_runs"] == 0
+        assert metrics["interrupted_runs"] == 1
+
+    restarted = Scheduler(path, now_func=lambda: now)
+    restarted.register_callback("run", lambda job: calls.append(job.next_run))
+    assert restarted.run_due_jobs() == []
+    assert calls == [now]
+    stored = restarted.get_job("due")
+    assert stored is not None
+    assert stored.last_interrupted_at == now
+    assert stored.last_run_at is None
+    assert stored.run_count == 0
+    assert stored.next_run == now + timedelta(minutes=1)
+    now += timedelta(minutes=1)
+    assert restarted.run_due_jobs() == ["due"]
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_scheduler_preserves_legacy_dispatch_without_counting_retired_occurrence_as_success(
+    tmp_path: Path, remove: bool
+) -> None:
+    path = tmp_path / "jobs.json"
+    now = datetime(2026, 11, 24, 20, 0, tzinfo=UTC)
+    scheduler = Scheduler(path, now_func=lambda: now)
+    editor = Scheduler(path, now_func=lambda: now)
+    scheduler.add_job(job_id="due", name="Original", schedule="interval:60", callback_name="run")
+    now += timedelta(minutes=1)
+
+    def retire_occurrence(_job):
+        if remove:
+            assert editor.remove_job("due")
+        else:
+            assert editor.update_job("due", schedule="interval:120") is not None
+
+    scheduler.register_callback("run", retire_occurrence)
+    assert scheduler.run_due_jobs() == ["due"]
+    current = editor.get_job("due")
+    if remove:
+        assert current is None
+    else:
+        assert current is not None
+        assert current.next_run == now + timedelta(minutes=2)
+        assert current.run_count == 0
+    metrics = scheduler.get_metrics()
+    assert metrics["successful_runs"] == 0
+    assert metrics["interrupted_runs"] == 1
+
+
+def test_scheduler_settles_a_paused_monitor_without_reporting_success(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.json"
+    now = datetime(2026, 11, 24, 20, 0, tzinfo=UTC)
+    scheduler = Scheduler(path, now_func=lambda: now)
+    editor = Scheduler(path, now_func=lambda: now)
+    job = scheduler.add_agent_monitor(
+        AgentMonitorBinding("alice", "monitor", "workspace", "a" * 64),
+        name="Synthetic monitor",
+        interval_seconds=3600,
+        check_registration=lambda: True,
+    )
+    assert job is not None
+    now += timedelta(hours=1)
+
+    def pause_occurrence(_job):
+        assert editor.update_job(job.job_id, enabled=False) is not None
+
+    scheduler.register_callback(AGENT_MONITOR_CALLBACK, pause_occurrence)
+    assert scheduler.run_due_jobs(agent_monitors_only=True) == []
+    current = editor.get_job(job.job_id)
+    assert current is not None and not current.enabled
+    assert current.last_interrupted_at == now
+    assert current.last_run_at is None
+    assert scheduler.get_metrics()["successful_runs"] == 0
+
+
+def test_scheduler_requires_a_persisted_claim_before_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rex import scheduler as scheduler_module
+
+    path = tmp_path / "jobs.json"
+    now = datetime(2026, 11, 24, 20, 0, tzinfo=UTC)
+    scheduler = Scheduler(path, now_func=lambda: now)
+    scheduler.add_job(job_id="due", name="Task", schedule="interval:60", callback_name="run")
+    now += timedelta(minutes=1)
+    calls = []
+    scheduler.register_callback("run", lambda job: calls.append(job.next_run))
+
+    def refuse_write(_path, _content):
+        raise OSError("synthetic replacement failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scheduler_module, "atomic_write_text", refuse_write)
+        with pytest.raises(OSError, match="Could not save scheduled jobs"):
+            scheduler.run_due_jobs()
+    assert calls == []
+    assert scheduler.run_due_jobs() == ["due"]
+    assert calls == [now]
+
+
+def test_scheduler_recovers_an_interrupted_child_process_without_replaying(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.json"
+    now = datetime(2026, 11, 24, 20, 0, tzinfo=UTC)
+    scheduler = Scheduler(path, now_func=lambda: now)
+    scheduler.add_job(job_id="due", name="Task", schedule="interval:60", callback_name="run")
+    now += timedelta(minutes=1)
+
+    stopped = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """from datetime import datetime
+import os
+from pathlib import Path
+import sys
+from rex.scheduler import Scheduler
+
+scheduler = Scheduler(Path(sys.argv[1]), now_func=lambda: datetime.fromisoformat(sys.argv[2]))
+scheduler.register_callback('run', lambda job: os._exit(17))
+scheduler.run_due_jobs()
+""",
+            str(path),
+            now.isoformat(),
+        ],
+        check=False,
+        timeout=15,
+    )
+    assert stopped.returncode == 17
+    calls = []
+    scheduler.register_callback("run", lambda job: calls.append(job.job_id))
+    assert scheduler.run_due_jobs() == []
+    assert calls == []
+    recovered = Scheduler(path).get_job("due")
+    assert recovered is not None and recovered.last_interrupted_at == now
+    assert recovered.next_run == now + timedelta(minutes=1)
 
 
 def _has_attr(obj: Any, name: str) -> bool:

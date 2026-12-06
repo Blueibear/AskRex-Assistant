@@ -1,15 +1,10 @@
-@import '@fontsource/inter';
 @import './tokens.css';
 
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss";
+@config "../../tailwind.config.ts";
 
-* {
-  margin: 0;
-  padding: 0;
-  box-sizing: border-box;
-}
+/* Tailwind Preflight owns the reset in the base layer. An unlayered reset
+   would override spacing utilities, collapsing cards, fields and buttons. */
 
 body {
   font-family: 'Inter', sans-serif;

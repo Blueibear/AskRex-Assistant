@@ -57,7 +57,7 @@ export function MemoriesPage(): React.ReactElement {
   const filtered = useMemo(() => {
     const q = search.toLowerCase()
     return memories.filter((m) => {
-      const matchesSearch = q === '' || m.text.toLowerCase().includes(q)
+      const matchesSearch = q === '' || (m.preview ?? m.text).toLowerCase().includes(q)
       const matchesCategory = categoryFilter === 'all' || m.category === categoryFilter
       return matchesSearch && matchesCategory
     })
@@ -369,6 +369,9 @@ function MemoryCard({
   const updatedLabel = relativeDate(memory.updatedAt)
   const createdLabel = relativeDate(memory.createdAt)
   const dateLabel = memory.updatedAt !== memory.createdAt ? `Updated ${updatedLabel}` : `Added ${createdLabel}`
+  let sourceLabel = 'Source unrecorded'
+  if (memory.creationSource === 'desktop') sourceLabel = 'Entered in the desktop app'
+  if (memory.creationSource === 'cli') sourceLabel = 'Entered with the CLI'
 
   // Focus textarea when entering edit mode
   useEffect(() => {
@@ -402,6 +405,7 @@ function MemoryCard({
   if (isEditing) {
     return (
       <div className="bg-surface border border-accent/60 rounded-lg p-4">
+        {memory.preview ? <p className="mb-2 break-words text-sm text-text-secondary">{memory.preview}</p> : null}
         <textarea
           ref={textareaRef}
           value={editState.text}
@@ -451,7 +455,9 @@ function MemoryCard({
       className="bg-surface border border-border rounded-lg p-4 hover:border-accent/40 transition-colors cursor-pointer text-left"
     >
       <div className="flex items-start gap-2">
-        <p className="flex-1 text-text-primary text-sm leading-relaxed line-clamp-2">{memory.text}</p>
+        <p className={`flex-1 text-text-primary text-sm leading-relaxed ${memory.preview ? 'break-words' : 'line-clamp-2'}`}>
+          {memory.preview ?? memory.text}
+        </p>
         {/* Delete button */}
         <button
           onClick={handleDeleteClick}
@@ -472,8 +478,9 @@ function MemoryCard({
           )}
         </button>
       </div>
-      <div className="flex items-center gap-2 mt-2">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-2">
         <Badge variant="default">{memory.category}</Badge>
+        <span className="text-xs text-text-secondary">{sourceLabel}</span>
         <span className="text-xs text-text-secondary">{dateLabel}</span>
       </div>
     </div>

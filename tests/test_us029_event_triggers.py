@@ -220,22 +220,26 @@ def test_unregister_unknown_trigger_returns_false(isolated_bus_and_registry):
 # ---------------------------------------------------------------------------
 
 
-def test_error_in_trigger_is_logged(isolated_bus_and_registry, caplog):
-    """Errors raised by a trigger are caught and logged, not propagated."""
+def test_trigger_diagnostics_keep_event_details_private(isolated_bus_and_registry, caplog):
     bus, registry = isolated_bus_and_registry
     registry.attach()
+    topic = "event.synthetic-owner"
 
     def bad_trigger(event: Event) -> None:
-        raise RuntimeError("trigger exploded")
+        raise RuntimeError(event.payload["message"])
 
-    registry.register("error.event", bad_trigger)
+    with caplog.at_level(logging.DEBUG, logger="rex.event_triggers"):
+        registry.register(topic, bad_trigger)
+        bus.publish(topic, {"message": "synthetic private event content"})
+        assert registry.unregister(topic, bad_trigger)
 
-    with caplog.at_level(logging.ERROR, logger="rex.event_triggers"):
-        bus.publish("error.event", {})
-
-    assert any(
-        "trigger exploded" in r.message or "bad_trigger" in r.message for r in caplog.records
-    )
+    errors = [record for record in caplog.records if record.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "RuntimeError" in errors[0].getMessage()
+    assert errors[0].exc_info is None
+    assert topic not in caplog.text
+    assert "bad_trigger" not in caplog.text
+    assert "synthetic private event content" not in caplog.text
 
 
 def test_error_in_one_trigger_does_not_stop_others(isolated_bus_and_registry):

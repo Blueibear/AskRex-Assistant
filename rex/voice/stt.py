@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 import threading
-from typing import Any, cast
+from contextlib import nullcontext
+from typing import TYPE_CHECKING, Any, cast
 
 from rex.assistant_errors import (
     AudioFormatError,
     SpeechToTextError,
 )
+from rex.runtime.foreground import foreground_to_thread
 from rex.voice._types import (
     _USE_CONFIG_LANGUAGE,
     AudioArray,
@@ -22,6 +23,9 @@ from rex.voice.audio_utils import (
 from rex.voice.transcripts import (
     _DEFAULT_STT_INITIAL_PROMPT,
 )
+
+if TYPE_CHECKING:
+    from rex.runtime.foreground import ForegroundActivity
 
 
 def _vl():
@@ -47,6 +51,7 @@ class SpeechToText:
         language: str | None | object = _USE_CONFIG_LANGUAGE,
         *,
         async_load: bool = False,
+        foreground: ForegroundActivity | None = None,
     ) -> None:
         whisper_module = _vl()._lazy_import_whisper()
         if whisper_module is None:
@@ -80,6 +85,7 @@ class SpeechToText:
         self._warm_component_name: str | None = None
         self._load_event = threading.Event()
         self._load_error: str | None = None
+        self._foreground = foreground
 
         if async_load:
             t = threading.Thread(target=self._load_model, daemon=True, name="stt-warmup")
@@ -99,26 +105,32 @@ class SpeechToText:
                 warm_component_key,
             )
 
-            manager = get_global_warm_runtime(_vl().settings)
-            whisper_module = self._whisper_module
-            model_name = self._model_name
-            device = self._device
-            component_name = warm_component_key("stt", model_name, device, id(whisper_module))
-            manager.register_if_absent(
-                WarmComponentSpec(
-                    name=component_name,
-                    loader=lambda: whisper_module.load_model(model_name, device=device),
-                    estimated_cost_mb=1024.0,
-                    idle_timeout_s=default_idle_timeout(),
+            with self._foreground.enter() if self._foreground is not None else nullcontext():
+                manager = get_global_warm_runtime(_vl().settings)
+                whisper_module = self._whisper_module
+                model_name = self._model_name
+                device = self._device
+                component_name = warm_component_key("stt", model_name, device, id(whisper_module))
+                manager.register_if_absent(
+                    WarmComponentSpec(
+                        name=component_name,
+                        loader=lambda: whisper_module.load_model(model_name, device=device),
+                        estimated_cost_mb=1024.0,
+                        idle_timeout_s=default_idle_timeout(),
+                    )
                 )
-            )
-            manager.warm(component_name)
-            self._warm_manager = manager
-            self._warm_component_name = component_name
-            _vl().logger.info("[STT] Model '%s' loaded on %s", self._model_name, self._device)
+                manager.warm(component_name)
+                self._warm_manager = manager
+                self._warm_component_name = component_name
+                _vl().logger.info("[STT] Model '%s' loaded on %s", self._model_name, self._device)
         except Exception as exc:
-            self._load_error = str(exc)
-            _vl().logger.error("[STT] Model load failed: %s", exc)
+            self._load_error = type(exc).__name__
+            _vl().logger.error(
+                "[STT] Model load failed",
+                extra=_voice_log_extra(
+                    event="stt_model_load_failed", error_code=type(exc).__name__
+                ),
+            )
         finally:
             self._load_event.set()
 
@@ -148,7 +160,7 @@ class SpeechToText:
         load_event = getattr(self, "_load_event", None)
         if load_event is not None and not load_event.is_set():
             _vl().logger.info("[STT] Waiting for model warm-up to complete...")
-            await asyncio.to_thread(load_event.wait)
+            await foreground_to_thread(load_event.wait)
 
         if self._load_error is not None:
             raise SpeechToTextError(f"Model failed to load: {self._load_error}")
@@ -217,7 +229,12 @@ class SpeechToText:
             return _transcribe_with_model(self._model)
 
         try:
-            return await asyncio.to_thread(_transcribe)
+            return await foreground_to_thread(_transcribe)
         except Exception as exc:
-            _vl().logger.error("[STT] Whisper failed: %s", exc, exc_info=True)
-            raise SpeechToTextError(str(exc)) from exc
+            _vl().logger.error(
+                "[STT] Whisper failed",
+                extra=_voice_log_extra(
+                    event="stt_transcription_failed", error_code=type(exc).__name__
+                ),
+            )
+            raise SpeechToTextError("Speech transcription failed") from exc

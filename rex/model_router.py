@@ -145,7 +145,8 @@ _AMBIGUOUS_TOOL_PATTERNS: Sequence[str] = [
     r"\bchoose\s+(?:the\s+)?(?:right|best)\s+tool\b",
 ]
 
-_CLOUD_PROVIDERS = frozenset({"openai", "openrouter", "anthropic"})
+CHATGPT_PLAN_PROVIDER = "chatgpt_plan"
+_CLOUD_PROVIDERS = frozenset({"openai", "openrouter", "anthropic", CHATGPT_PLAN_PROVIDER})
 
 _VISION_PATTERNS: Sequence[str] = [
     r"\bimage\b",
@@ -389,7 +390,12 @@ class ModelRouter:
         """Choose the first healthy configured provider in stable preference order."""
         evidence: list[str] = []
         fallback_reason: str | None = None
-        for index, candidate in enumerate(candidates):
+        automatic = (
+            candidate
+            for candidate in candidates
+            if candidate.provider.strip().lower() != CHATGPT_PLAN_PROVIDER
+        )
+        for index, candidate in enumerate(automatic):
             if not candidate.provider or not candidate.model:
                 continue
             status = self._reliability().status(candidate.provider)
@@ -414,6 +420,42 @@ class ModelRouter:
             model="",
             fallback_reason="all_providers_unavailable",
             evidence=tuple(evidence),
+        )
+
+    @staticmethod
+    def select_agent_local(
+        provider: str, model: str, *, routing_mode: str
+    ) -> ProviderRouteSelection:
+        """Allow only the configured local model for an isolated agent turn."""
+        if (
+            provider != "transformers"
+            or not model
+            or routing_mode
+            not in {
+                "local_only",
+                "local_preferred",
+            }
+        ):
+            return ProviderRouteSelection("", "", fallback_reason="agent_local_route_denied")
+        return ProviderRouteSelection(provider, model, evidence=("isolated_local_agent_selection",))
+
+    @staticmethod
+    def select_typed_plan_local(
+        provider: str, model: str, *, routing_mode: str
+    ) -> ProviderRouteSelection:
+        """Select only the configured in-process local planner, without fallback."""
+        local = ModelRouter.select_agent_local(provider, model, routing_mode=routing_mode)
+        if not local.provider:
+            return ProviderRouteSelection("", "", fallback_reason="typed_plan_local_route_denied")
+        return ProviderRouteSelection(provider, model, evidence=("typed_plan_local_selection",))
+
+    @staticmethod
+    def select_chatgpt_plan(model: str, *, routing_mode: str) -> ProviderRouteSelection:
+        """Route an explicit plan selection with no alternative provider or model."""
+        if routing_mode not in {"local_preferred", "cloud_only"}:
+            return ProviderRouteSelection("", "", fallback_reason="cloud_route_denied")
+        return ProviderRouteSelection(
+            CHATGPT_PLAN_PROVIDER, model, evidence=("explicit_plan_selection",)
         )
 
     # ------------------------------------------------------------------

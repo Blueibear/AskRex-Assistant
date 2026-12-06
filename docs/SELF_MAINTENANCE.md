@@ -36,6 +36,53 @@ The current repository already contains foundations that this feature must reuse
 
 These are building blocks, not proof that autonomous self-maintenance is already complete.
 
+## Forge candidate intake
+
+Forge can seal an internal candidate for review from a bounded set of file
+bytes. The package includes a versioned manifest, Python entrypoint,
+input and output schema documents, test source, and a README. The digest
+binds every exact file to the owner, workspace and original proposal.
+Intake validates the file inventory and keeps its files in memory as
+immutable bytes. It never extracts the files or imports the entrypoint.
+
+Every intake result is quarantined. Scope declarations are requests for
+review and carry zero authority. Schema presence and parseability do not
+establish argument compatibility or secure execution. Future steps must
+verify provenance, run sandboxed evaluation and obtain separate approval
+before registration. The optional Craft adapter must dispatch only a
+separately consented synthetic build context.
+
+The offline review reports source syntax, input schema, output schema and
+approved wheel results for the same sealed candidate digest. It rereads a
+passing wheel handoff and confirms that the scoped quarantine record still
+matches before reporting verdicts. Later evaluation must verify the bytes
+it actually uses. The version 2 review input pin binds the sealed candidate
+digest, publisher evidence digest, and every candidate file and wheel name
+and content hash. The receiver can recompute it from the reviewed byte
+snapshots without receiving the owner, workspace, proposal or publisher
+document. It must obtain the expected pin through the trusted review
+coordinator. A matching pin establishes input identity only. Isolated
+evaluation and separate approval remain required.
+
+`rex.forge.review_transfer` defines the private handoff for these snapshots.
+The trusted launcher must provision a fresh random 32-byte key and the
+independent version 2 pin to each receiving process over a private bootstrap
+channel. Keep them out of command arguments, environment, logs and the
+candidate payload. The frame uses `RFX1`, a four-byte big-endian body length,
+the two ASCII review digests, then the candidate and wheel inventories. Each
+inventory has a two-byte count. Each entry has a two-byte ASCII name length,
+a four-byte byte count and the exact name and file bytes. An HMAC-SHA256
+authenticates the header and body. The bounded receiver accepts one attempt,
+requires EOF and validates the received bytes against its independent pin.
+On failure the entire transfer is abandoned. A new attempt requires a fresh
+key and confirmed review inputs.
+
+The synthetic subprocess test exercises the byte transfer. Before any
+candidate evaluation, the launcher must enforce a deadline, resource limits,
+private handles, filesystem and process containment, no network and no
+inherited credentials. A trusted synthetic worker must verify these limits on
+the target OS. The production launcher and these containment checks remain open.
+
 ## Self-maintenance workflow
 
 ```text

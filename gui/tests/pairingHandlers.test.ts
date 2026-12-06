@@ -9,8 +9,16 @@ const { registeredHandlers, mockHandle } = vi.hoisted(() => {
   return { registeredHandlers, mockHandle }
 })
 
-const { mockSpawnSync } = vi.hoisted(() => ({ mockSpawnSync: vi.fn() }))
-vi.mock('electron', () => ({ ipcMain: { handle: mockHandle } }))
+const { mockSpawnSync, showMessageBox, fromWebContents } = vi.hoisted(() => ({
+  mockSpawnSync: vi.fn(),
+  showMessageBox: vi.fn(),
+  fromWebContents: vi.fn()
+}))
+vi.mock('electron', () => ({
+  ipcMain: { handle: mockHandle },
+  BrowserWindow: { fromWebContents },
+  dialog: { showMessageBox }
+}))
 vi.mock('child_process', () => ({ spawnSync: mockSpawnSync }))
 vi.mock('../src/main/bridgeResolver', () => ({
   resolvePythonCommand: () => 'python',
@@ -29,8 +37,11 @@ const session: ElectronSessionIdentity = {
 async function invoke(channel: string, ...args: unknown[]): Promise<unknown> {
   const handler = registeredHandlers.get(channel)
   if (!handler) throw new Error(`No handler registered for ${channel}`)
-  return handler(null, ...args)
+  return handler({ sender: { mainFrame: frame }, senderFrame: frame }, ...args)
 }
+
+const frame = {}
+const enrollment = { enrollment_id: 'enrollment-1', presence_key_id: 'a'.repeat(64) }
 
 describe('desktop pairing IPC authority', () => {
   beforeEach(() => {
@@ -40,14 +51,18 @@ describe('desktop pairing IPC authority', () => {
       stdout: JSON.stringify({ ok: true, requests: [] }),
       stderr: ''
     })
+    showMessageBox.mockReset().mockResolvedValue({ response: 0 })
+    fromWebContents.mockReset().mockReturnValue({ isDestroyed: () => false })
     registerPairingHandlers(session)
   })
 
   it('registers only desktop authority operations', () => {
     expect([...registeredHandlers.keys()].sort()).toEqual([
       'rex:approvePairing',
+      'rex:approvePresenceEnrollment',
       'rex:createPairingChallenge',
       'rex:denyPairing',
+      'rex:denyPresenceEnrollment',
       'rex:listPairedDevices',
       'rex:listPendingPairings',
       'rex:revokePairedDevice'
@@ -55,7 +70,7 @@ describe('desktop pairing IPC authority', () => {
   })
 
   it('binds challenge creation to the private AskRex session and approver identity', async () => {
-    await invoke('rex:createPairingChallenge', ['chat.send', 'voice.use'])
+    await invoke('rex:createPairingChallenge', ['chat.send', 'voice.use', 'audit.read'])
     expect(mockSpawnSync).toHaveBeenCalledTimes(1)
     const [python, args, options] = mockSpawnSync.mock.calls[0]
     expect(python).toBe('python')
@@ -63,7 +78,7 @@ describe('desktop pairing IPC authority', () => {
     const payload = JSON.parse(options.input)
     expect(payload).toMatchObject({
       action: 'create_challenge',
-      scopes: ['chat.send', 'voice.use'],
+      scopes: ['chat.send', 'voice.use', 'audit.read'],
       user: 'alice',
       session_id: 'session-1',
       data_scope: 'private',
@@ -100,5 +115,44 @@ describe('desktop pairing IPC authority', () => {
     await invoke('rex:revokePairedDevice', 'device-1')
     payload = JSON.parse(mockSpawnSync.mock.calls[1][2].input)
     expect(payload).toMatchObject({ action: 'revoke', device_id: 'device-1' })
+  })
+
+  it.each([
+    ['approvePresenceEnrollment', 'approve_presence_enrollment'],
+    ['denyPresenceEnrollment', 'deny_presence_enrollment']
+  ])('confirms %s in the native dialog before sending a private decision', async (channel, action) => {
+    mockSpawnSync.mockReturnValueOnce({
+      status: 0,
+      stdout: JSON.stringify({ ok: true, enrollments: [enrollment] })
+    })
+    showMessageBox.mockImplementationOnce(async (_window, options) => {
+      expect(mockSpawnSync).toHaveBeenCalledTimes(1)
+      expect(options).toMatchObject({ defaultId: 0, cancelId: 0 })
+      expect(options.detail).toContain('aaaaaaaaaaaa')
+      return { response: 1 }
+    })
+
+    await invoke(`rex:${channel}`, enrollment.enrollment_id, { user: 'other' })
+    expect(JSON.parse(mockSpawnSync.mock.calls[1][2].input)).toMatchObject({
+      action,
+      enrollment_id: enrollment.enrollment_id,
+      user: session.userId,
+      approver: session.userId,
+      session_id: session.sessionId,
+      data_scope: 'private'
+    })
+  })
+
+  it('does not write a decision when the request cannot be found or the owner cancels', async () => {
+    await invoke('rex:approvePresenceEnrollment', enrollment.enrollment_id)
+    expect(showMessageBox).not.toHaveBeenCalled()
+
+    mockSpawnSync.mockClear().mockReturnValueOnce({
+      status: 0,
+      stdout: JSON.stringify({ ok: true, enrollments: [enrollment] })
+    })
+    await invoke('rex:approvePresenceEnrollment', enrollment.enrollment_id)
+    expect(showMessageBox).toHaveBeenCalledTimes(1)
+    expect(mockSpawnSync).toHaveBeenCalledTimes(1)
   })
 })

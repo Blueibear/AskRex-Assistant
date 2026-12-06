@@ -25,6 +25,7 @@ from typing import Any
 
 import pytest
 
+from rex.email_accounts import EmailAccountAccessError
 from rex.email_service import EmailService
 
 ALICE = "alice"
@@ -601,7 +602,7 @@ class TestScheduledTriage:
         _run_email_triage(FakeEmail())
         assert calls == [ALICE, BOB]
 
-    def test_one_owner_failure_does_not_affect_others(self, monkeypatch):
+    def test_one_owner_failure_does_not_affect_others(self, monkeypatch, caplog):
         import rex.config_manager as config_manager
         from rex.services import _run_email_triage
 
@@ -613,11 +614,14 @@ class TestScheduledTriage:
             def triage_unread(self, limit: int = 10, *, user_id=None, account_id=None):
                 calls.append(user_id)
                 if user_id == ALICE:
-                    raise RuntimeError("alice IMAP down")
+                    raise RuntimeError("private-provider-response")
                 return []
 
         _run_email_triage(FakeEmail())  # must not raise
         assert calls == [ALICE, BOB]
+        assert "RuntimeError" in caplog.text
+        assert "private-provider-response" not in caplog.text
+        assert ALICE not in caplog.text
 
     def test_legacy_job_without_owners_runs_default_only(self, monkeypatch):
         import rex.config_manager as config_manager
@@ -792,6 +796,52 @@ class TestElectronBridgeIdentity:
 
 
 class TestServiceRecreationPersistence:
+    @pytest.mark.parametrize("change", ["before_read", "during_read", "revoked_during_read"])
+    def test_mailbox_reads_use_current_definition(self, monkeypatch, fake_creds, change):
+        import rex.config_manager as config_manager
+        import rex.email_accounts as email_accounts
+
+        prior = _two_user_raw_config()
+        replacement = _two_user_raw_config()
+        replacement["email"]["accounts"][0] = _account_def(
+            "alice-work", "replacement", "email:replacement"
+        )
+        if change == "revoked_during_read":
+            del replacement["users"][ALICE]
+        configs = [prior, replacement]
+        generation = 0
+        svc = _make_service(monkeypatch, prior, fake_creds)
+        monkeypatch.setattr(config_manager, "load_config", lambda *a, **k: configs[generation])
+        monkeypatch.setattr(email_accounts, "config_stamp", lambda: generation)
+        published = []
+        svc._event_bus = SimpleNamespace(publish=lambda topic, event: published.append(topic))
+        assert [m.subject for m in svc.fetch_unread(user_id=ALICE)] == [f"mail-via-{ALICE_HOST}"]
+        published.clear()
+
+        if change == "before_read":
+            generation = 1
+        else:
+            original_fetch = FakeImapBackend.fetch_unread
+
+            def change_source_during_read(backend, limit):
+                nonlocal generation
+                generation = 1
+                return original_fetch(backend, limit)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(FakeImapBackend, "fetch_unread", change_source_during_read)
+                assert svc.fetch_unread(user_id=ALICE, account_id="alice-work") == []
+            assert published == []
+        if change == "revoked_during_read":
+            with pytest.raises(EmailAccountAccessError):
+                svc.fetch_unread(user_id=ALICE, account_id="alice-work")
+            assert fake_creds.lookups == [ALICE_CRED_REF]
+            return
+
+        messages = svc.fetch_unread(user_id=ALICE, account_id="alice-work")
+        assert [m.subject for m in messages] == ["mail-via-imap.replacement.example.com"]
+        assert fake_creds.lookups == [ALICE_CRED_REF, "email:replacement"]
+
     def test_ownership_and_defaults_survive_service_recreation(self, monkeypatch, fake_creds):
         """A restarted process (new service over the same config) preserves
         account ownership and per-user default selection."""

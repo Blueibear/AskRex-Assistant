@@ -12,10 +12,19 @@ upload, and TTS.  ``chat``/``chat_streaming`` are code-complete and tested;
 ``voice_upload`` requires Whisper + ffmpeg + a locally cached model;
 ``tts`` requires the configured engine's dependency.
 
-``live_voice``, ``notifications``, ``approvals``, and ``home_assistant``
-remain false: their complete server-authoritative mobile paths are not
-implemented.  A configured Home Assistant integration alone does not make
-the mobile ``home_assistant`` capability true.
+``attachments`` (US-086 slice) covers ``POST /mobile/attachments`` and the
+``attachment_ids``/``attachments`` chat fields.  It has no optional ML
+runtime dependency: private per-conversation storage is always available
+once the gateway process starts, so it is reported unconditionally true,
+like ``authentication``.
+
+``notifications`` covers the owner-scoped inbox (list and read state); it has
+no optional runtime dependency. Push delivery is not part of it.
+``approval_reviews`` covers read-only pending workflow reviews. ``approvals``
+continues to represent the full mobile decision path. The public ``home_assistant``
+aggregate stays false and does not disclose household configuration or
+provider health. A paired session with live Home permissions can check
+inventory availability at ``GET /mobile/home/entities``.
 """
 
 from __future__ import annotations
@@ -74,10 +83,15 @@ def resolve_features(services: MobileApiServices | None = None) -> dict[str, boo
         "websocket_chat": chat and bool(services and services.websocket_registered),
         "voice_upload": chat and voice_upload,
         "tts": tts,
+        "attachments": True,
         # Not implemented as complete server-authoritative mobile paths:
         "live_voice": False,
-        "notifications": False,
+        # Owner-scoped inbox records with list and read state (combined.5).
+        # Push delivery is a separate, unimplemented channel.
+        "notifications": True,
+        "approval_reviews": True,
         "approvals": False,
+        # Inventory availability belongs to the authenticated Home route.
         "home_assistant": False,
     }
 

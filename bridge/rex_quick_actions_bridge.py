@@ -122,22 +122,22 @@ def main() -> None:
                 from rex.assistant import Assistant
                 from rex.logging_utils import configure_logging
                 from rex.plugins import load_plugins, shutdown_plugins
+                from rex.runtime.foreground import track_runtime_foreground
                 from rex.runtime.invocation import turn_invocation
                 from rex.runtime.turn import TurnSource
                 from rex.services import initialize_services
 
-                configure_logging()
-                initialize_services()
-                plugin_specs = load_plugins()
-                # Run the action as the already-resolved bridge user (issue
-                # #303): Assistant no longer invents an identity on its own.
-                assistant = Assistant(user_id=user_id)
-                try:
-                    with turn_invocation(TurnSource.ELECTRON):
-                        reply = asyncio.run(assistant.generate_reply(command_text))
-                    sys.stdout.write(json.dumps({"status": "attempted", "detail": str(reply)}))
-                finally:
-                    shutdown_plugins(plugin_specs)
+                with track_runtime_foreground():
+                    configure_logging()
+                    initialize_services()
+                    plugin_specs = load_plugins()
+                    try:
+                        assistant = Assistant(user_id=user_id)
+                        with turn_invocation(TurnSource.ELECTRON):
+                            reply = asyncio.run(assistant.generate_reply(command_text))
+                        print(json.dumps({"status": "attempted", "detail": str(reply)}), flush=True)
+                    finally:
+                        shutdown_plugins(plugin_specs)
             except Exception as exc:
                 sys.stdout.write(json.dumps({"status": "failed", "detail": str(exc)}))
 

@@ -47,13 +47,48 @@ def compute_embedding(audio_frame: np.ndarray, *, bins: int = DEFAULT_EMBEDDING_
     return cast("np.ndarray", resized)
 
 
+def _numpy_array_safe_globals() -> list[Any]:
+    """The numpy pickle globals of a plain array, and nothing executable."""
+    if np is None:
+        return []
+    multiarray = getattr(getattr(np, "core", None), "multiarray", None)
+    reconstruct = getattr(multiarray, "_reconstruct", None)
+    allowed: list[Any] = [np.ndarray, np.dtype, type(np.dtype(np.float32))]
+    if reconstruct is not None:
+        allowed.append(reconstruct)
+    return allowed
+
+
+def _safe_torch_load(path: Path) -> Any:
+    """Load with torch's restricted unpickler only.
+
+    Tensors and plain containers load directly.  Legacy embeddings saved as a
+    pickled numpy float32 array are allowed through an explicit allowlist of
+    numpy's array-reconstruction globals; any other global is refused.
+    """
+    torch = _torch
+    if torch is None:
+        raise RuntimeError("torch is not available")
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:
+        safe_globals = getattr(getattr(torch, "serialization", None), "safe_globals", None)
+        if safe_globals is None:
+            raise
+        with safe_globals(_numpy_array_safe_globals()):
+            return torch.load(path, map_location="cpu", weights_only=True)
+
+
 def load_embedding(path: str | Path) -> np.ndarray:
     if np is None:
         raise RuntimeError("numpy is required to load embedding files")
 
     if _torch is not None:
         try:
-            data: Any = _torch.load(Path(path), map_location="cpu", weights_only=False)
+            # Never unpickle arbitrary objects: a custom wake-word asset is
+            # untrusted input, and unrestricted unpickling would execute code
+            # embedded in the file.
+            data: Any = _safe_torch_load(Path(path))
             if isinstance(data, dict) and "embedding" in data:
                 data = data["embedding"]
 
@@ -90,7 +125,9 @@ def save_embedding(path: str | Path, embedding: np.ndarray) -> None:
         raise RuntimeError("numpy is required to save embedding files")
 
     if _torch is not None:
-        _torch.save(embedding, Path(path))
+        # Save a plain float32 tensor so loading never needs numpy globals.
+        array = np.ascontiguousarray(np.asarray(embedding, dtype=np.float32))
+        _torch.save(_torch.from_numpy(array), Path(path))
     else:
         with open(path, "wb") as f:
             np.save(f, embedding)

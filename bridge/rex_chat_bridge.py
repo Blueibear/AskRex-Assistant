@@ -16,6 +16,7 @@ import os
 import sys
 
 from rex.bridge_utils import bridge_error_response
+from rex.runtime.foreground import track_runtime_foreground
 
 
 def main() -> None:
@@ -23,8 +24,25 @@ def main() -> None:
         payload = json.loads(sys.stdin.read())
         message = str(payload.get("message", ""))
         user_id = str(payload.get("user") or "")
+        conversation_id = payload.get("conversation_id")
         if payload.get("data_scope") != "private":
             raise PermissionError("Chat requires private Electron data scope")
+        from rex.actions.desktop_plan import desktop_plan_objective
+
+        objective = desktop_plan_objective(message)
+        if conversation_id and objective is None:
+            from rex.history_store import HistoryStore  # type: ignore[import]
+            from rex.identity import validate_user_id  # type: ignore[import]
+            from rex.runtime_paths import household_data_path  # type: ignore[import]
+
+            user_id = validate_user_id(user_id)
+            if not any(
+                item["id"] == str(conversation_id)
+                for item in HistoryStore(household_data_path("history.db")).list_conversations(
+                    user_id
+                )
+            ):
+                raise PermissionError("Unknown private conversation")
     except Exception as exc:
         print(json.dumps({"ok": False, "error": f"Bad input: {exc}"}), flush=True)
         sys.exit(1)
@@ -39,6 +57,10 @@ def main() -> None:
             return "AskRex installed artifact chat verified"
 
         from rex import settings  # type: ignore[import]
+        from rex.actions.desktop_plan import (
+            desktop_plan_visit,
+            run_desktop_plan,
+        )
         from rex.assistant import Assistant  # type: ignore[import]
         from rex.identity import validate_user_id  # type: ignore[import]
         from rex.logging_utils import configure_logging  # type: ignore[import]
@@ -46,6 +68,16 @@ def main() -> None:
         from rex.runtime.invocation import turn_invocation  # type: ignore[import]
         from rex.runtime.turn import TurnSource  # type: ignore[import]
         from rex.services import initialize_services  # type: ignore[import]
+
+        if objective is not None:
+            is_current = desktop_plan_visit(user_id, payload.get("selection_epoch"))
+            with turn_invocation(TurnSource.ELECTRON):
+                reply = await run_desktop_plan(
+                    objective, owner=user_id, settings=settings, is_current=is_current
+                )
+            if not is_current():
+                raise PermissionError("Desktop selection expired")
+            return reply
 
         configure_logging()
         initialize_services()
@@ -56,6 +88,7 @@ def main() -> None:
             history_limit=settings.max_memory_items,
             plugins=plugin_specs,
             user_id=validate_user_id(user_id),
+            conversation_id=str(conversation_id) if conversation_id else None,
         )
         try:
             with turn_invocation(TurnSource.ELECTRON):
@@ -65,8 +98,9 @@ def main() -> None:
             shutdown_plugins(plugin_specs)
 
     try:
-        reply = asyncio.run(run())
-        print(json.dumps({"ok": True, "reply": reply}), flush=True)
+        with track_runtime_foreground():
+            reply = asyncio.run(run())
+            print(json.dumps({"ok": True, "reply": reply}), flush=True)
     except Exception as exc:
         print(json.dumps(bridge_error_response(exc)), flush=True)
         sys.exit(1)

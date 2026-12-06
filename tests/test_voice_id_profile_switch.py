@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -100,7 +101,7 @@ def test_active_user_profile_injected_in_prompt(tmp_path):
 
     assistant._llm.generate.side_effect = fake_generate
 
-    with patch("rex.memory_utils.MEMORY_ROOT", tmp_path):
+    with patch.dict(os.environ, {"ASKREX_MEMORY_DIR": str(tmp_path)}):
         asyncio.run(assistant.generate_reply("hello", active_user_id="alice"))
 
     assert captured_prompt, "LLM was never called"
@@ -124,7 +125,7 @@ def test_second_user_gets_different_profile(tmp_path):
     assistant._llm.generate.side_effect = fake_generate
 
     # US-014: _prepare_model_input delegates to ContextBuilder.build(); wrap that.
-    with patch("rex.memory_utils.MEMORY_ROOT", tmp_path):
+    with patch.dict(os.environ, {"ASKREX_MEMORY_DIR": str(tmp_path)}):
         original_build = assistant._context_builder.build
 
         def capturing_build_alice(user_message, **kwargs):
@@ -154,7 +155,7 @@ def test_user_id_restored_after_call(tmp_path):
     assistant = _make_assistant(tmp_path)
     assert assistant._user_id == "default"
 
-    with patch("rex.memory_utils.MEMORY_ROOT", tmp_path):
+    with patch.dict(os.environ, {"ASKREX_MEMORY_DIR": str(tmp_path)}):
         asyncio.run(assistant.generate_reply("hello", active_user_id="carol"))
 
     assert assistant._user_id == "default"

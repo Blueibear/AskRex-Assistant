@@ -180,7 +180,14 @@ class TestRunWorkflowCommand:
                 workflow_id=workflow_id,
                 title="Blocked Workflow",
                 status="blocked",
-                steps=[],
+                steps=[
+                    WorkflowStep(
+                        step_id="step_001",
+                        description="Needs approval",
+                        requires_approval=True,
+                        approval_id="apr_resume_pending",
+                    )
+                ],
                 blocking_approval_id="apr_resume_pending",
             )
             workflows_dir = Path(tmpdir) / "workflows"
@@ -192,6 +199,7 @@ class TestRunWorkflowCommand:
                 workflow_id=workflow_id,
                 step_id="step_001",
                 status="pending",
+                step_description="Needs approval",
             )
             approval.save(approvals_dir)
 
@@ -207,6 +215,37 @@ class TestRunWorkflowCommand:
             assert result == 0
             captured = capsys.readouterr()
             assert "blocked on approval" in captured.out.lower()
+
+
+def test_executor_resume_dispatches_approved_workflow_once(tmp_path, capsys, monkeypatch):
+    from rex.workflow_runner import WorkflowRunner, approve_workflow
+
+    workflow_dir = tmp_path / "workflows"
+    approval_dir = tmp_path / "approvals"
+    monkeypatch.setattr("rex.workflow.DEFAULT_WORKFLOW_DIR", workflow_dir)
+    monkeypatch.setattr("rex.workflow_runner.DEFAULT_WORKFLOW_DIR", workflow_dir)
+    monkeypatch.setattr("rex.workflow_runner.DEFAULT_APPROVAL_DIR", approval_dir)
+    workflow = Workflow(
+        title="Resume via CLI",
+        steps=[
+            WorkflowStep(
+                description="Get time",
+                tool_call=ToolCall(tool="time_now", args={}),
+                requires_approval=True,
+            )
+        ],
+    )
+    pending = WorkflowRunner(workflow).run()
+    assert pending.blocking_approval_id is not None
+    assert approve_workflow(pending.blocking_approval_id, approval_dir=approval_dir)
+
+    args = create_parser().parse_args(["executor", "resume", workflow.workflow_id])
+    with mock.patch("rex.workflow_runner.execute_tool", return_value={"ok": True}) as execute:
+        assert args.func(args) == 0
+        assert "Status: completed" in capsys.readouterr().out
+        assert args.func(args) == 1
+
+    execute.assert_called_once()
 
 
 class TestApprovalsCommand:

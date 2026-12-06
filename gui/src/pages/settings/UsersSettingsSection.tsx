@@ -3,10 +3,12 @@ import type { Memory, Settings, VoiceEnrollment } from '../../types/ipc'
 import { PageLoadingFallback } from '../../components/ui/PageLoadingFallback'
 import { SkeletonLine } from '../../components/ui/SkeletonLine'
 import { useToast } from '../../components/ui/Toast'
+import { useMicrophoneCapture } from '../../components/voice/useMicrophoneCapture'
 import { ENROLLMENT_MIN_RMS, ENROLLMENT_PROMPT_PHRASE, ENROLLMENT_SAMPLE_RATE, ENROLLMENT_SAMPLE_TARGET, captureEnrollmentSample, computeRms, runEnrollmentCountdown, sleep } from './voice/voiceHelpers'
 
 export function UsersSettingsSection(): React.ReactElement {
   const addToast = useToast()
+  const beginCapture = useMicrophoneCapture()
   const [enrollments, setEnrollments] = useState<VoiceEnrollment[]>([])
   const [activeUserId, setActiveUserId] = useState('default')
   const [userNames, setUserNames] = useState<Record<string, string>>({})
@@ -102,34 +104,39 @@ export function UsersSettingsSection(): React.ReactElement {
   }
 
   async function handleEnroll(userId: string): Promise<void> {
+    const capture = beginCapture({ audio: true })
+    if (!capture) return
+    const { signal } = capture
     setEnrollingUserId(userId)
     setEnrollmentCountdown(0)
     setCapturedSamples(0)
     setEnrollmentMessage(null)
     setEnrollmentError(null)
 
-    let stream: MediaStream | null = null
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const stream = await capture.stream
       const samples: number[][] = []
       let i = 0
       while (i < ENROLLMENT_SAMPLE_TARGET) {
         setEnrollmentMessage(
           `Sample ${i + 1} of ${ENROLLMENT_SAMPLE_TARGET}: say the phrase below when recording starts.`
         )
-        await runEnrollmentCountdown(setEnrollmentCountdown)
-        const sample = await captureEnrollmentSample(stream)
+        await runEnrollmentCountdown(setEnrollmentCountdown, signal)
+        const sample = await captureEnrollmentSample(stream, signal)
+        signal.throwIfAborted()
         const rms = computeRms(sample)
         const durationOk = sample.length >= ENROLLMENT_SAMPLE_RATE * 0.5
         if (!durationOk) {
           setEnrollmentError('Sample too short — please hold the microphone closer and try again.')
           await sleep(1500)
+          signal.throwIfAborted()
           setEnrollmentError(null)
           continue
         }
         if (rms < ENROLLMENT_MIN_RMS) {
           setEnrollmentError('Too quiet — please speak louder when recording starts.')
           await sleep(1500)
+          signal.throwIfAborted()
           setEnrollmentError(null)
           continue
         }
@@ -138,20 +145,25 @@ export function UsersSettingsSection(): React.ReactElement {
         setCapturedSamples(i)
         setEnrollmentMessage(`Sample ${i} of ${ENROLLMENT_SAMPLE_TARGET} captured.`)
         await sleep(250)
+        signal.throwIfAborted()
       }
       const result = await window.rex.enrollVoice(userId, samples)
+      signal.throwIfAborted()
       if (!result.ok) throw new Error(result.error ?? 'Voice enrollment failed')
       setEnrollmentMessage(`Voice enrollment saved for ${userId}.`)
       addToast('Voice enrollment saved', 'success')
       loadEnrollments()
     } catch (err) {
+      if (signal.aborted) return
       const msg = err instanceof Error ? err.message : 'Voice enrollment failed'
       setEnrollmentError(msg)
       addToast(msg, 'error')
     } finally {
-      setEnrollingUserId(null)
-      setEnrollmentCountdown(0)
-      stream?.getTracks().forEach((t) => t.stop())
+      if (!signal.aborted) {
+        setEnrollingUserId(null)
+        setEnrollmentCountdown(0)
+      }
+      capture.close()
     }
   }
 
@@ -378,7 +390,7 @@ export function UsersSettingsSection(): React.ReactElement {
                               <span className="inline-block mr-1.5 rounded bg-surface-raised px-1.5 py-0.5 font-medium text-text-secondary">
                                 {mem.category}
                               </span>
-                              <span className="text-text-primary">{mem.text}</span>
+                              <span className="break-words text-text-primary">{mem.preview ?? mem.text}</span>
                             </div>
                           ))}
                         </div>

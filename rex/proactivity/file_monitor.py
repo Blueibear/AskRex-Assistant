@@ -1,0 +1,236 @@
+"""Resident observation and private Agent Runtime admission for one reviewed file per owner."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sqlite3
+from collections.abc import Callable
+from concurrent.futures import CancelledError
+from time import monotonic
+from typing import TypeVar
+
+from rex.agents.lifecycle import AgentLifecycle
+from rex.agents.run import AgentOccurrenceClaimed
+from rex.agents.runtime import AgentAdmissionDenied, AgentRuntime
+from rex.agents.store import AgentDefinitionStore, definition_revision
+from rex.proactivity.file_observation import (
+    FILE_CHANGE_MAX_AGE,
+    BoundedFileObserver,
+    FileObservation,
+)
+from rex.proactivity.unattended import FileAgentApproval, UnattendedAuthority
+from rex.runtime.cancellation import TurnCancelledError
+from rex.runtime.turn import (
+    AuthorizationSnapshotRef,
+    ResponseMode,
+    TurnContext,
+    TurnScope,
+    TurnSource,
+)
+from rex.scheduler import FILE_AGENT_JOB_ID, ScheduledJob, ScheduledJobInterrupted, Scheduler
+
+_SCHEDULE = "interval:60"
+_POLL_BUDGET_SECONDS = 8
+logger = logging.getLogger(__name__)
+T = TypeVar("T")
+
+
+def install_resident_file_monitor(
+    scheduler: Scheduler,
+    core_loop: asyncio.AbstractEventLoop,
+    runtime: AgentRuntime[T],
+    definitions: AgentDefinitionStore,
+    authority: UnattendedAuthority,
+    *,
+    read_workspaces: Callable[[str], frozenset[str]],
+    is_stopping: Callable[[], bool],
+) -> None:
+    """Connect only the protected, owner-approved source to the existing scheduler."""
+    if os.name != "nt":
+        return
+    with scheduler.store_transaction():
+        if scheduler.get_job(FILE_AGENT_JOB_ID) is None:
+            scheduler.add_job(
+                job_id=FILE_AGENT_JOB_ID,
+                name="Resident private file checks",
+                schedule=_SCHEDULE,
+                callback_name=FILE_AGENT_JOB_ID,
+            )
+    observer = BoundedFileObserver()
+    baselines: dict[str, FileObservation] = {}
+    pending: dict[str, FileObservation] = {}
+    last_owner = ""
+
+    def poll(job: ScheduledJob) -> None:
+        nonlocal last_owner
+        generation = scheduler.file_poll_generation(job)
+        deadline = monotonic() + _POLL_BUDGET_SECONDS
+
+        def registration_current() -> bool:
+            return (
+                generation is not None
+                and job.schedule == _SCHEDULE
+                and not is_stopping()
+                and core_loop.is_running()
+                and scheduler.file_poll_generation(job) == generation
+            )
+
+        previous, retries = baselines.copy(), pending.copy()
+        baselines.clear()
+        pending.clear()
+        if generation is None or not registration_current():
+            raise ScheduledJobInterrupted()
+        owners = sorted(
+            authority.file_agent_candidates(), key=lambda owner: (owner <= last_owner, owner)
+        )
+        for owner in owners:
+            if monotonic() >= deadline or not registration_current():
+                break
+            last_owner = owner
+            try:
+                poll_owner(
+                    owner,
+                    generation,
+                    previous.get(owner),
+                    retries.get(owner),
+                    registration_current,
+                    deadline,
+                )
+            except Exception as exc:
+                logger.warning("Resident file agent check failed (%s)", type(exc).__name__)
+        if not registration_current():
+            baselines.clear()
+            pending.clear()
+            raise ScheduledJobInterrupted()
+
+    def poll_owner(
+        owner: str,
+        generation: str,
+        previous: FileObservation | None,
+        retry: FileObservation | None,
+        registration_current: Callable[[], bool],
+        deadline: float,
+    ) -> None:
+        approval = authority.file_agent_approval(owner, is_current=registration_current)
+        if approval is None:
+            authority.expire_file_agent_consent(owner, is_current=registration_current)
+            return
+        source = approval.source
+        target = source.target
+
+        def grant_is_current() -> bool:
+            return registration_current() and authority.file_agent_approval_is_current(
+                owner, approval
+            )
+
+        def has_workspace() -> bool:
+            if not grant_is_current():
+                return False
+            workspaces = read_workspaces(owner)
+            return (
+                isinstance(workspaces, frozenset)
+                and target.workspace_scope in workspaces
+                and grant_is_current()
+            )
+
+        def require_workspace() -> None:
+            if not has_workspace():
+                raise PermissionError("file agent workspace access changed")
+
+        require_workspace()
+        definition = definitions.get(
+            owner, target.agent_id, actor_user_id=owner, require_current_access=require_workspace
+        )
+        if (
+            definition is None
+            or definition.lifecycle_status is not AgentLifecycle.ACTIVE
+            or definition.workspace_scope != target.workspace_scope
+            or definition_revision(definition) != target.definition_digest
+        ):
+            return
+
+        def can_observe() -> bool:
+            if monotonic() >= deadline or not has_workspace():
+                return False
+            definitions.require_current_definition(
+                definition, actor_user_id=owner, authorize=has_workspace
+            )
+            return monotonic() < deadline and has_workspace()
+
+        metadata = observer.observe(source, is_current=can_observe)
+        if metadata is None:
+            return
+        now = scheduler.monitor_clock()
+        if not can_observe():
+            return
+        sample = FileObservation(
+            approval.grant.grant_id, approval.revision, generation, now, monotonic(), metadata
+        )
+        baselines[owner] = sample
+        if previous is None:
+            return
+        change = sample if sample.records_change_from(previous) else None
+        if (
+            change is None
+            and retry is not None
+            and sample.follows(previous)
+            and metadata == retry.metadata
+        ):
+            change = retry
+        if change is not None and not _settle_file_change(
+            core_loop, runtime, owner, approval, change, has_workspace
+        ):
+            pending[owner] = change
+
+    scheduler.register_callback(FILE_AGENT_JOB_ID, poll)
+
+
+def _settle_file_change(
+    core_loop: asyncio.AbstractEventLoop,
+    runtime: AgentRuntime[T],
+    owner: str,
+    approval: FileAgentApproval,
+    observation: FileObservation,
+    source_is_current: Callable[[], bool],
+) -> bool:
+    def eligible() -> bool:
+        age = monotonic() - observation.captured_monotonic
+        return 0 <= age <= FILE_CHANGE_MAX_AGE.total_seconds() and source_is_current()
+
+    try:
+        if not eligible():
+            return True
+        runtime.reconcile_interrupted(owner)
+        if not eligible():
+            return True
+    except (OSError, sqlite3.Error):
+        return False
+    context = TurnContext.create(
+        user_id=owner,
+        scope=TurnScope.USER,
+        source=TurnSource.ASSISTANT,
+        device_id=None,
+        response_mode=ResponseMode.AUTOMATION,
+        authorization=AuthorizationSnapshotRef("file-agent-monitor", "live-owner-grant"),
+        timeout_seconds=30,
+    )
+    work = runtime.invoke_file_monitor(
+        context, approval=approval, observation=observation, source_is_current=source_is_current
+    )
+    try:
+        future = asyncio.run_coroutine_threadsafe(work, core_loop)
+    except RuntimeError:
+        work.close()
+        return False
+    try:
+        future.result(timeout=35)
+    except TimeoutError:
+        context.cancellation.cancel("file_monitor_timeout")
+        future.cancel()
+    except AgentAdmissionDenied:
+        return False
+    except (AgentOccurrenceClaimed, PermissionError, TurnCancelledError, CancelledError):
+        pass
+    return True

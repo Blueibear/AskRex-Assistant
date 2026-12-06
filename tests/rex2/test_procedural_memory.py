@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -14,8 +16,10 @@ from rex.procedural_memory import (
     ProcedureRevalidationPolicy,
     ProcedureScope,
     ProcedureStatus,
+    ProcedureStoreError,
 )
 from rex.tools.execution import ToolOperation, ToolRisk
+from tests.procedure_fixtures import seed_verified_procedure
 
 
 def _definition(**overrides) -> ProcedureDefinition:
@@ -59,15 +63,16 @@ def test_only_verified_outcomes_can_create_procedure_candidates(tmp_path) -> Non
     for status in ("completed", "attempted_unverified", "failed", "confirmation_required"):
         outcome = lifecycle_from_legacy_status(status, action_id=f"action-{status}")
         with pytest.raises(ProcedurePromotionError, match="verified"):
-            memory.learn_from_verified_outcome(
+            seed_verified_procedure(
+                memory,
                 outcome,
                 _definition(),
                 owner_id="james",
                 scope=ProcedureScope.USER,
             )
 
-    learned = memory.learn_from_verified_outcome(
-        _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
+    learned = seed_verified_procedure(
+        memory, _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
     )
 
     assert learned.status is ProcedureStatus.ACTIVE
@@ -76,12 +81,86 @@ def test_only_verified_outcomes_can_create_procedure_candidates(tmp_path) -> Non
     assert learned.provenance.audit_id == "audit:action-1"
 
 
+def test_procedure_publication_holds_the_cross_process_store_lock(tmp_path, monkeypatch) -> None:
+    memory = ProceduralMemory(base_dir=tmp_path)
+    write = memory._write
+
+    def check_lock_then_write(path, records, **kwargs):
+        peer = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys\n"
+                "from rex.file_transactions import FileLockTimeoutError, file_transaction\n"
+                "try:\n"
+                "    with file_transaction(sys.argv[1], timeout=0):\n"
+                "        sys.exit(1)\n"
+                "except FileLockTimeoutError:\n"
+                "    sys.exit(0)\n",
+                str(path),
+            ],
+            check=False,
+            timeout=15,
+        )
+        assert peer.returncode == 0, "a separate process bypassed the procedure store writer"
+        write(path, records, **kwargs)
+
+    monkeypatch.setattr(memory, "_write", check_lock_then_write)
+    learned = seed_verified_procedure(
+        memory, _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
+    )
+    assert memory.get(learned.procedure_id, requester_user_id="james") == learned
+
+
+def test_procedure_approval_preserves_a_concurrent_revocation(tmp_path, monkeypatch) -> None:
+    memory = ProceduralMemory(base_dir=tmp_path)
+    learned = seed_verified_procedure(
+        memory,
+        _verified(),
+        _definition(operation=ToolOperation.MUTATION),
+        owner_id="james",
+        scope=ProcedureScope.USER,
+    )
+    _, revision = memory.review_approval(learned.procedure_id, requester_user_id="james")
+    replace = memory._replace
+
+    def revoke_before_replace(*args, **kwargs):
+        peer = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys\n"
+                "from rex.procedural_memory import ProceduralMemory\n"
+                "memory = ProceduralMemory(base_dir=sys.argv[1])\n"
+                "memory.revoke(sys.argv[2], requester_user_id='james')\n",
+                str(tmp_path),
+                learned.procedure_id,
+            ],
+            check=False,
+            timeout=15,
+        )
+        assert peer.returncode == 0
+        return replace(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "_replace", revoke_before_replace)
+    with pytest.raises(ProcedureStoreError, match="changed"):
+        memory.approve(
+            learned.procedure_id,
+            requester_user_id="james",
+            approver_user_id="james",
+            confirmed=True,
+            expected_revision=revision,
+        )
+    persisted = memory.get(learned.procedure_id, requester_user_id="james")
+    assert persisted.status is ProcedureStatus.REVOKED
+
+
 def test_procedure_records_required_provenance_policy_and_counters(tmp_path) -> None:
     now = datetime(2026, 8, 14, 12, 0, tzinfo=UTC)
     memory = ProceduralMemory(base_dir=tmp_path, clock=lambda: now)
 
-    learned = memory.learn_from_verified_outcome(
-        _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
+    learned = seed_verified_procedure(
+        memory, _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
     )
 
     assert learned.owner_id == "james"
@@ -110,8 +189,8 @@ def test_mutation_and_elevated_risk_require_explicit_human_approval(tmp_path) ->
         steps=("home_assistant.call_service",),
     )
 
-    learned = memory.learn_from_verified_outcome(
-        _verified(), definition, owner_id="james", scope=ProcedureScope.USER
+    learned = seed_verified_procedure(
+        memory, _verified(), definition, owner_id="james", scope=ProcedureScope.USER
     )
 
     assert learned.status is ProcedureStatus.PENDING_APPROVAL
@@ -132,11 +211,14 @@ def test_mutation_and_elevated_risk_require_explicit_human_approval(tmp_path) ->
             confirmed=False,
         )
 
+    reviewed, revision = memory.review_approval(learned.procedure_id, requester_user_id="james")
+    assert reviewed == learned
     approved = memory.approve(
         learned.procedure_id,
         requester_user_id="james",
         approver_user_id="james",
         confirmed=True,
+        expected_revision=revision,
     )
     assert approved.status is ProcedureStatus.ACTIVE
     assert approved.approved_by == "james"
@@ -149,12 +231,43 @@ def test_mutation_and_elevated_risk_require_explicit_human_approval(tmp_path) ->
     )
 
 
+def test_pending_review_expiry_before_replacement_preserves_record(tmp_path, monkeypatch) -> None:
+    current = [datetime(2026, 8, 14, 12, 0, tzinfo=UTC)]
+    memory = ProceduralMemory(base_dir=tmp_path, clock=lambda: current[0])
+    learned = seed_verified_procedure(
+        memory,
+        _verified(),
+        _definition(operation=ToolOperation.MUTATION, risk=ToolRisk.SENSITIVE),
+        owner_id="james",
+        scope=ProcedureScope.USER,
+    )
+    _, revision = memory.review_approval(learned.procedure_id, requester_user_id="james")
+    write = memory._write
+
+    def expire_then_write(path, records, **kwargs):
+        current[0] += timedelta(days=1)
+        return write(path, records, **kwargs)
+
+    monkeypatch.setattr(memory, "_write", expire_then_write)
+    with pytest.raises(PermissionError, match="review has expired"):
+        memory.approve(
+            learned.procedure_id,
+            requester_user_id="james",
+            approver_user_id="james",
+            confirmed=True,
+            expected_revision=revision,
+        )
+    assert memory.list(requester_user_id="james") == [learned]
+    with pytest.raises(PermissionError, match="review has expired"):
+        memory.review_approval(learned.procedure_id, requester_user_id="james")
+
+
 def test_prohibited_procedure_can_never_be_activated(tmp_path) -> None:
     memory = ProceduralMemory(base_dir=tmp_path)
     definition = _definition(risk=ToolRisk.PROHIBITED)
 
-    learned = memory.learn_from_verified_outcome(
-        _verified(), definition, owner_id="james", scope=ProcedureScope.USER
+    learned = seed_verified_procedure(
+        memory, _verified(), definition, owner_id="james", scope=ProcedureScope.USER
     )
 
     assert learned.status is ProcedureStatus.REVOKED
@@ -174,8 +287,8 @@ def test_prohibited_procedure_can_never_be_activated(tmp_path) -> None:
 
 def test_repeated_failure_disables_without_erasing_audit_history(tmp_path) -> None:
     memory = ProceduralMemory(base_dir=tmp_path)
-    learned = memory.learn_from_verified_outcome(
-        _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
+    learned = seed_verified_procedure(
+        memory, _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
     )
     initial_events = len(learned.audit_history)
 
@@ -204,8 +317,8 @@ def test_repeated_failure_disables_without_erasing_audit_history(tmp_path) -> No
 
 def test_dependency_drift_disables_pending_revalidation_and_keeps_history(tmp_path) -> None:
     memory = ProceduralMemory(base_dir=tmp_path)
-    learned = memory.learn_from_verified_outcome(
-        _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
+    learned = seed_verified_procedure(
+        memory, _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
     )
 
     checked = memory.validate_for_execution(
@@ -225,7 +338,8 @@ def test_expired_or_due_for_revalidation_procedure_is_not_executable(tmp_path) -
     now = datetime(2026, 8, 14, 12, 0, tzinfo=UTC)
     current = [now]
     memory = ProceduralMemory(base_dir=tmp_path, clock=lambda: current[0])
-    learned = memory.learn_from_verified_outcome(
+    learned = seed_verified_procedure(
+        memory,
         _verified(),
         _definition(
             revalidation=ProcedureRevalidationPolicy(
@@ -254,8 +368,8 @@ def test_expired_or_due_for_revalidation_procedure_is_not_executable(tmp_path) -
 
 def test_active_procedure_never_grants_permissions_or_capabilities(tmp_path) -> None:
     memory = ProceduralMemory(base_dir=tmp_path)
-    learned = memory.learn_from_verified_outcome(
-        _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
+    learned = seed_verified_procedure(
+        memory, _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
     )
 
     assert not memory.can_execute(
@@ -281,7 +395,8 @@ def test_active_procedure_never_grants_permissions_or_capabilities(tmp_path) -> 
 
 def test_risky_revalidation_cannot_bypass_initial_human_approval(tmp_path) -> None:
     memory = ProceduralMemory(base_dir=tmp_path)
-    learned = memory.learn_from_verified_outcome(
+    learned = seed_verified_procedure(
+        memory,
         _verified(),
         _definition(operation=ToolOperation.MUTATION, risk=ToolRisk.SENSITIVE),
         owner_id="james",
@@ -303,8 +418,8 @@ def test_risky_revalidation_cannot_bypass_initial_human_approval(tmp_path) -> No
 
 def test_procedures_persist_across_store_restart(tmp_path) -> None:
     first = ProceduralMemory(base_dir=tmp_path)
-    learned = first.learn_from_verified_outcome(
-        _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
+    learned = seed_verified_procedure(
+        first, _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
     )
 
     restarted = ProceduralMemory(base_dir=tmp_path)
@@ -316,8 +431,8 @@ def test_procedures_persist_across_store_restart(tmp_path) -> None:
 
 def test_version_drift_disables_pending_revalidation(tmp_path) -> None:
     memory = ProceduralMemory(base_dir=tmp_path)
-    learned = memory.learn_from_verified_outcome(
-        _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
+    learned = seed_verified_procedure(
+        memory, _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
     )
 
     checked = memory.validate_for_execution(
@@ -343,8 +458,8 @@ def test_procedure_definition_rejects_executable_payload_fields() -> None:
 
 def test_disabled_procedure_requires_new_verified_evidence_for_revalidation(tmp_path) -> None:
     memory = ProceduralMemory(base_dir=tmp_path)
-    learned = memory.learn_from_verified_outcome(
-        _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
+    learned = seed_verified_procedure(
+        memory, _verified(), _definition(), owner_id="james", scope=ProcedureScope.USER
     )
     disabled = memory.validate_for_execution(
         learned.procedure_id,

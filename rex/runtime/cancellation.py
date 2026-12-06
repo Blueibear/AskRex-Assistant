@@ -95,9 +95,22 @@ async def await_with_cancellation(awaitable: Awaitable[T], *, poll_seconds: floa
             await asyncio.sleep(poll_seconds)
         cancellation.raise_if_cancelled()
         return await work
+    except (TurnCancelledError, asyncio.CancelledError):
+        # The caller may abandon the worker before its cancellation cleanup.
+        # Retrieve any exception without delaying the owning turn.
+        if work.done():
+            _consume_abandoned_work(work)
+        else:
+            work.add_done_callback(_consume_abandoned_work)
+        raise
     finally:
-        if cancellation.cancelled and not work.done():
+        if not work.done():
             work.cancel()
+
+
+def _consume_abandoned_work(work: asyncio.Future[T]) -> None:
+    if not work.cancelled():
+        work.exception()
 
 
 __all__ = [

@@ -3,7 +3,14 @@ from __future__ import annotations
 import pytest
 
 from rex.context.location_policy import LocationGrantStore
-from rex.context.source_policy import ContextSourcePolicyStore, ContextSourceType
+from rex.context.source_policy import (
+    PROCEDURAL_MEMORY_SOURCE_ID,
+    STRUCTURED_MEMORY_SOURCE_ID,
+    AudienceScope,
+    ContextSourcePolicyStore,
+    ContextSourceType,
+    DisclosurePolicy,
+)
 from rex.knowledge_base import KnowledgeBase
 
 
@@ -125,14 +132,14 @@ def test_owner_can_toggle_connected_source_and_proactivity(tmp_path):
         bound_user_id="james",
     )
     pref_body, pref_code = handle_context_policy_request(
-        {"command": "set_proactive_assistance", "enabled": False},
+        {"command": "set_proactive_assistance", "enabled": True},
         service=service,
         bound_user_id="james",
     )
 
     assert source_code == 0 and source_body["source"]["context_enabled"] is False
-    assert pref_code == 0 and pref_body["proactive_assistance"] is False
-    assert preferences.get("james").proactive_assistance is False
+    assert pref_code == 0 and pref_body["proactive_assistance"] is True
+    assert preferences.get("james").proactive_assistance is True
 
 
 def test_state_lists_safe_owned_context_metadata(tmp_path):
@@ -161,10 +168,44 @@ def test_state_lists_safe_owned_context_metadata(tmp_path):
 
     assert code == 0 and body["ok"] is True
     assert body["location"]["location_assist"] is True
-    assert body["proactive_assistance"] is True
+    assert body["proactive_assistance"] is False
     assert body["uploads"][0]["title"] == "Private Trip"
     assert "secret contents" not in repr(body)
     assert any(item["source_id"] == "integration:calendar" for item in body["sources"])
+
+
+def test_contextual_frequency_updates_only_the_authenticated_owners_preference(tmp_path):
+    from bridge.rex_context_policy_bridge import handle_context_policy_request
+    from rex.context.privacy import ContextPrivacyPreferenceStore
+
+    service, _policy, _location, _knowledge, preferences = _service(tmp_path)
+    root = tmp_path / "preferences"
+    legacy = root / "james" / "context_preferences.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(
+        '{"version": 1, "owner_user_id": "james", "proactive_assistance": true}', encoding="utf-8"
+    )
+    assert service.get_state("james")["contextual_daily_limit"] == 2
+
+    request = {"command": "set_contextual_daily_limit", "limit": 1, "user_id": "james"}
+    _, denied = handle_context_policy_request(request, service=service, bound_user_id="cole")
+    assert denied != 0
+    for invalid in (True, 0, 3, 1.0, "1", None):
+        _, denied = handle_context_policy_request(
+            {**request, "limit": invalid}, service=service, bound_user_id="james"
+        )
+        assert denied != 0
+    assert preferences.get("james").contextual_daily_limit == 2
+
+    body, code = handle_context_policy_request(request, service=service, bound_user_id="james")
+    assert code == 0 and body == {"ok": True, "contextual_daily_limit": 1}
+    assert service.get_state("james")["contextual_daily_limit"] == 1
+    restarted = ContextPrivacyPreferenceStore(root)
+    assert restarted.get("james").proactive_assistance
+    restarted.set_proactive_assistance(owner_user_id="james", actor_user_id="james", enabled=False)
+    assert not preferences.get("james").proactive_assistance
+    assert preferences.get("james").contextual_daily_limit == 1
+    assert preferences.get("cole").contextual_daily_limit == 2
 
 
 def test_privacy_service_rejects_foreign_actor_even_without_transport(tmp_path):
@@ -200,3 +241,34 @@ def test_privileged_caller_labels_never_widen_privacy_authority(tmp_path, caller
     assert code != 0
     assert body["ok"] is False
     assert location.get("cole").location_assist is False
+
+
+@pytest.mark.parametrize("source_id", [STRUCTURED_MEMORY_SOURCE_ID, PROCEDURAL_MEMORY_SOURCE_ID])
+def test_private_memory_source_is_off_until_the_desktop_owner_enables_it(tmp_path, source_id):
+    from bridge.rex_context_policy_bridge import handle_context_policy_request
+
+    service, policy, _location, _knowledge, _preferences = _service(tmp_path)
+    source = next(
+        row for row in service.get_state("james")["sources"] if row["source_id"] == source_id
+    )
+    assert source["context_enabled"] is False
+    assert policy.get(source_id, subject_user_id="james") is None
+    request = {
+        "command": "set_source_context",
+        "source_id": source_id,
+        "enabled": True,
+    }
+    _, denied = handle_context_policy_request(
+        {**request, "user_id": "james"}, service=service, bound_user_id="cole"
+    )
+    assert denied != 0
+    body, code = handle_context_policy_request(request, service=service, bound_user_id="james")
+    assert code == 0 and body["source"]["context_enabled"] is True
+    stored = policy.get(source_id, subject_user_id="james")
+    assert stored is not None and stored.audience_scope is AudienceScope.PRIVATE
+    assert stored.disclosure_policy is DisclosurePolicy.OWNER_ONLY
+    assert policy.get(source_id, subject_user_id="cole") is None
+    body, code = handle_context_policy_request(
+        {**request, "enabled": False}, service=service, bound_user_id="james"
+    )
+    assert code == 0 and body["source"]["context_enabled"] is False

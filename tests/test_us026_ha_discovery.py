@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
 
 import pytest
 
@@ -32,12 +35,12 @@ _FAKE_STATES = [
 ]
 
 
-def _mock_urlopen(raw_list: list[dict]):
-    """Return a context-manager mock whose .read() yields *raw_list* as JSON."""
+def _mock_response(raw_body: object):
+    """Return a context-manager mock whose .read() yields the supplied body as JSON."""
     cm = MagicMock()
     cm.__enter__ = MagicMock(return_value=cm)
     cm.__exit__ = MagicMock(return_value=False)
-    cm.read = MagicMock(return_value=json.dumps(raw_list).encode())
+    cm.read = MagicMock(return_value=json.dumps(raw_body).encode())
     return cm
 
 
@@ -63,8 +66,8 @@ def reset_cache():
 
 def test_discover_returns_entity_list():
     """discover_devices() returns correct list shape when HA responds."""
-    urlopen_mock = _mock_urlopen(_FAKE_STATES)
-    with patch("urllib.request.urlopen", return_value=urlopen_mock):
+    response_mock = _mock_response(_FAKE_STATES)
+    with patch("urllib.request.OpenerDirector.open", return_value=response_mock):
         results = disc.discover_devices(
             base_url="http://ha.local:8123",
             token="tok",
@@ -80,8 +83,8 @@ def test_discover_returns_entity_list():
 
 def test_discover_parses_domain_from_entity_id():
     """domain field is derived from the prefix of entity_id."""
-    urlopen_mock = _mock_urlopen(_FAKE_STATES)
-    with patch("urllib.request.urlopen", return_value=urlopen_mock):
+    response_mock = _mock_response(_FAKE_STATES)
+    with patch("urllib.request.OpenerDirector.open", return_value=response_mock):
         results = disc.discover_devices(
             base_url="http://ha.local:8123",
             token="tok",
@@ -96,8 +99,8 @@ def test_discover_parses_domain_from_entity_id():
 
 def test_discover_falls_back_to_entity_id_when_no_friendly_name():
     """friendly_name falls back to entity_id when attribute is absent."""
-    urlopen_mock = _mock_urlopen(_FAKE_STATES)
-    with patch("urllib.request.urlopen", return_value=urlopen_mock):
+    response_mock = _mock_response(_FAKE_STATES)
+    with patch("urllib.request.OpenerDirector.open", return_value=response_mock):
         results = disc.discover_devices(
             base_url="http://ha.local:8123",
             token="tok",
@@ -127,19 +130,19 @@ def test_not_configured_missing_token_returns_empty():
 
 def test_cache_hit_avoids_second_request():
     """Second call within TTL returns cached data without hitting HA."""
-    urlopen_mock = _mock_urlopen(_FAKE_STATES)
-    with patch("urllib.request.urlopen", return_value=urlopen_mock) as mock_open:
+    response_mock = _mock_response(_FAKE_STATES)
+    with patch("urllib.request.OpenerDirector.open", return_value=response_mock) as mock_open:
         disc.discover_devices(base_url="http://ha.local:8123", token="tok", cache_ttl=300)
         disc.discover_devices(base_url="http://ha.local:8123", token="tok", cache_ttl=300)
 
-    # urlopen should have been called exactly once (cache hit on second call)
+    # The configured endpoint should have been called exactly once (cache hit on second call)
     assert mock_open.call_count == 1
 
 
 def test_cache_miss_after_clear():
     """After clear_cache() the next call re-fetches from HA."""
-    urlopen_mock = _mock_urlopen(_FAKE_STATES)
-    with patch("urllib.request.urlopen", return_value=urlopen_mock) as mock_open:
+    response_mock = _mock_response(_FAKE_STATES)
+    with patch("urllib.request.OpenerDirector.open", return_value=response_mock) as mock_open:
         disc.discover_devices(base_url="http://ha.local:8123", token="tok", cache_ttl=300)
         disc.clear_cache()
         disc.discover_devices(base_url="http://ha.local:8123", token="tok", cache_ttl=300)
@@ -148,12 +151,12 @@ def test_cache_miss_after_clear():
 
 
 def test_http_error_returns_empty_and_logs(caplog):
-    """Returns [] and logs an error when urlopen raises."""
+    """Returns [] and logs an error when the request raises."""
     import logging
     import urllib.error
 
     with patch(
-        "urllib.request.urlopen",
+        "urllib.request.OpenerDirector.open",
         side_effect=urllib.error.URLError("connection refused"),
     ):
         with caplog.at_level(logging.ERROR, logger="rex.ha.discovery"):
@@ -165,3 +168,42 @@ def test_http_error_returns_empty_and_logs(caplog):
 
     assert result == []
     assert any("failed to fetch" in msg for msg in caplog.messages)
+
+
+def test_live_inventory_bypasses_cache_and_surfaces_provider_failure():
+    with patch("urllib.request.OpenerDirector.open", return_value=_mock_response(_FAKE_STATES)):
+        assert disc.discover_devices("http://ha.local:8123", "tok")
+    with patch("urllib.request.OpenerDirector.open", side_effect=TimeoutError):
+        with pytest.raises(TimeoutError):
+            disc.read_devices("http://ha.local:8123", "tok")
+
+
+@pytest.mark.parametrize("body", [{"error": "unavailable"}, [{"entity_id": "light.room"}]])
+def test_live_inventory_rejects_malformed_responses(body):
+    with patch("urllib.request.OpenerDirector.open", return_value=_mock_response(body)):
+        with pytest.raises(ValueError, match="invalid state inventory"):
+            disc.read_devices("http://ha.local:8123", "tok")
+
+
+def test_inventory_refuses_redirects(monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    observations = []
+
+    class RedirectingHomeAssistant(BaseHTTPRequestHandler):
+        def do_GET(self):
+            observations.append((self.path, self.headers.get("Authorization")))
+            self.send_response(302)
+            self.send_header("Location", "/elsewhere")
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), RedirectingHomeAssistant) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with pytest.raises(HTTPError) as error:
+                disc.read_devices(f"http://127.0.0.1:{server.server_port}", "fixture-token")
+            assert error.value.code == 302
+            assert observations == [("/api/states", "Bearer fixture-token")]
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)

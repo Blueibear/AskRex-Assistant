@@ -253,7 +253,10 @@ def test_assistant_non_training_message_uses_llm(tmp_path: Path) -> None:
     """Normal messages must still reach the LLM."""
     assistant = _make_assistant(tmp_path)
 
-    response = asyncio.run(assistant.generate_reply("what is the weather today"))
+    # A live-weather request now requires an authorized retrieval and never
+    # reaches the LLM without one, so use an ordinary conversational message.
+    assistant._llm.generate.return_value = "Hello! How can I help?"
+    response = asyncio.run(assistant.generate_reply("hello rex"))
 
-    assert response == "Mock reply."
+    assert response == "Hello! How can I help?"
     assistant._llm.generate.assert_called_once()

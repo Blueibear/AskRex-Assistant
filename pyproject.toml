@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=78.1.1", "wheel"]  # setuptools>=78.1.1 fixes PYSEC-2025-49
+requires = ["setuptools>=84.1.0", "wheel"]  # GHSA-xmj3-9gf7-h52w Windows legacy-wheel fix
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -40,26 +40,35 @@ dependencies = [
 
     # Security-Critical Dependencies (minimum versions with CVE fixes)
     "cryptography>=46.0.5",  # CVE-2026-26007 fixed in 46.0.5
-    "setuptools>=78.1.1",    # Fixes: PYSEC-2025-49 (path traversal)
+    "setuptools>=84.1.0",    # GHSA-xmj3-9gf7-h52w
     "werkzeug>=3.1.6",       # CVE-2024-34069, CVE-2024-49766, CVE-2024-49767, CVE-2025-66221, CVE-2026-21860, CVE-2026-27199 fixed in 3.1.x
     "jinja2>=3.1.6",         # CVE-2024-56201, CVE-2024-56326, CVE-2025-27516 fixed in 3.1.6
-    "pillow>=12.1.1",        # CVE-2026-25990 fixed in 12.1.1
+    "pillow>=13.0.0",        # Five critical 2026 Pillow advisories fixed in 13.0.0
     "idna>=3.15",            # CVE-2026-45409 fixed in 3.15
-    "urllib3>=2.7.0",        # CVE-2025-50181, CVE-2025-50182, CVE-2025-66418, CVE-2025-66471, CVE-2026-21441 fixed in 2.6.x; PYSEC-2026-141, PYSEC-2026-142 fixed in 2.7.0
-    "certifi>=2024.2.2",     # Certificate validation fixes
+    "urllib3>=2.8.0",        # Current high urllib3 advisories GHSA-8988-9cw3-xx77 and GHSA-vxq7-64xx-v4gw are fixed in 2.8.0.
+    # GHSA-6q48-6c7w-9gw2 is fixed in 2026.10.18.  Keep source installs on
+    # the same reviewed certificate bundle floor as the Pipenv and packaged
+    # Electron runtime paths.
+    "certifi>=2026.10.23",
     "aiosqlite>=0.20.0",
 
     # Auth
     "bcrypt>=4.0.0",
-    "PyJWT>=2.8.0",
+    "PyJWT>=2.15.0",         # Current PyJWT advisories include fixes first released in 2.15.0
 
     # TTS backends (lightweight, cross-platform)
     "edge-tts>=6.1.9",
     "pyttsx3>=2.90",
 
-    # Windows-only OS-backed credential vault (S4): DPAPI via pywin32.
-    # No effect on macOS/Linux installs (see rex/credential_vault.py).
+    # Windows DPAPI backend; macOS uses the native Keychain via keyring below.
     "pywin32>=311; sys_platform == 'win32'",
+    # Native macOS Keychain backend. The marker keeps it out of Windows/Linux installs.
+    "keyring>=25.6.0; sys_platform == 'darwin'",
+
+    # OpenAI SDK: required base dependency, not an ML-only extra. It backs
+    # both the cloud OpenAI/OpenRouter providers and the OpenAI-compatible
+    # LM Studio endpoint, all of which work without local Transformers/torch.
+    "openai>=1.3.0",
 ]
 
 [project.optional-dependencies]
@@ -73,13 +82,15 @@ audio = [
 
 ml = [
     # AI / ML Models - CPU-only by default (GPU versions via requirements-gpu*.txt)
-    # Note: torch 2.6.0 has local DoS CVEs (GHSA-3749-ghw9-m3mg, GHSA-887c-mr87-cxwp), fixed in 2.8.0
-    "torch>=2.6.0,<2.13.0",
-    "torchvision>=0.17.0,<0.28.0",
-    "torchaudio>=2.6.0,<2.13.0",
-    "transformers>=4.38.0",
-    "TTS==0.22.0",
-    "openai>=1.3.0",
+    # CPU profiles use this published mutually compatible release set.
+    "torch==2.15.0",
+    "torchvision==0.29.2",
+    "torchaudio==2.11.1",
+    "torchcodec==0.17.0",
+    "transformers>=5.22.2,<6.0",
+    "coqui-tts==0.28.0",
+    "six>=1.17,<2",  # Coqui XTTS imports six but its wheel does not declare it.
+    # openai is a base dependency (see [project.dependencies]).
     "ollama>=0.4.0",
     "openai-whisper>=20230124",
     "openwakeword>=0.6.0",
@@ -136,12 +147,14 @@ full = [
     "soundfile>=0.12.0",
     "simpleaudio>=1.0.4; platform_system!='Windows'",
     # ml / voice
-    "torch>=2.6.0,<2.13.0",
-    "torchvision>=0.17.0,<0.28.0",
-    "torchaudio>=2.6.0,<2.13.0",
-    "transformers>=4.38.0",
-    "TTS==0.22.0",
-    "openai>=1.3.0",
+    "torch==2.15.0",
+    "torchvision==0.29.2",
+    "torchaudio==2.11.1",
+    "torchcodec==0.17.0",
+    "transformers>=5.22.2,<6.0",
+    "coqui-tts==0.28.0",
+    "six>=1.17,<2",  # Coqui XTTS imports six but its wheel does not declare it.
+    "openai>=1.3.0",  # also a base dependency; kept here for [full] extra completeness
     "ollama>=0.4.0",
     "openai-whisper>=20230124",
     "openwakeword>=0.6.0",
@@ -149,7 +162,7 @@ full = [
     "twilio>=9.0.0",
 ]
 
-# GPU-accelerated PyTorch: use requirements-gpu-cu124.txt or requirements-gpu.txt
+# GPU-accelerated PyTorch: use requirements-gpu.txt
 # instead of extras, because CUDA wheels require --extra-index-url from PyTorch.
 
 [project.scripts]

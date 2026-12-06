@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from collections.abc import Callable
+from contextlib import closing
 from enum import StrEnum
 from pathlib import Path
 
+from rex.identity import validate_user_id
 from rex.runtime_paths import household_data_path
 
 logger = logging.getLogger(__name__)
@@ -153,6 +156,127 @@ def get_permissions(user_id: str) -> list[str]:
     return [r["permission"] for r in rows]
 
 
+def list_home_permission_owners() -> tuple[str, ...]:
+    """Find candidate owners for a resident Home poll without opening private profiles."""
+    with closing(_open_db()) as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT user_id FROM user_permissions WHERE permission IN (?, ?) ORDER BY user_id",
+            (Permission.ha_control, Permission.admin),
+        ).fetchall()
+    owners: list[str] = []
+    for row in rows:
+        try:
+            owners.append(validate_user_id(row["user_id"]))
+        except (ValueError, TypeError):
+            continue
+    return tuple(owners)
+
+
+def read_agent_workspace_grants(owner_user_id: str) -> frozenset[str]:
+    """Read current workspace admission grants for an already validated principal."""
+    from rex.agents.definition import validate_workspace_scope
+
+    owner = validate_user_id(owner_user_id)
+    path = _get_db_path().absolute()
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return frozenset()
+
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+        has_grants = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_workspace_grants'"
+        ).fetchone()
+        if not has_grants:
+            return frozenset()
+        rows = conn.execute(
+            "SELECT workspace_scope FROM agent_workspace_grants WHERE owner_user_id = ?",
+            (owner,),
+        )
+        return frozenset(validate_workspace_scope(row[0]) for row in rows)
+
+
+def _init_agent_workspace_grants(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS agent_workspace_grants (
+            owner_user_id TEXT NOT NULL,
+            workspace_scope TEXT NOT NULL,
+            PRIMARY KEY (owner_user_id, workspace_scope)
+        )
+    """)
+
+
+def create_first_agent_workspace_grant(
+    owner_user_id: str,
+    workspace_scope: str,
+    *,
+    actor_user_id: str,
+    visit_open: Callable[[], bool],
+) -> bool:
+    """Create the first grant atomically after a trusted owner confirmation."""
+    from rex.agents.definition import validate_workspace_scope
+
+    owner = validate_user_id(owner_user_id)
+    if owner != validate_user_id(actor_user_id):
+        raise PermissionError("workspace grants require the owner")
+    workspace = validate_workspace_scope(workspace_scope)
+    with closing(_open_db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _init_agent_workspace_grants(conn)
+        if not visit_open():
+            raise PermissionError("Workspace confirmation is no longer current")
+        inserted = conn.execute(
+            """
+            INSERT INTO agent_workspace_grants (owner_user_id, workspace_scope)
+            SELECT ?, ? WHERE NOT EXISTS (
+                SELECT 1 FROM agent_workspace_grants WHERE owner_user_id = ? OR workspace_scope = ?
+            )
+            """,
+            (owner, workspace, owner, workspace),
+        ).rowcount
+        if not visit_open():
+            raise PermissionError("Workspace confirmation is no longer current")
+        return inserted == 1
+
+
+def set_agent_workspace_grant(
+    owner_user_id: str,
+    workspace_scope: str,
+    *,
+    actor_user_id: str,
+    allowed: bool,
+    visit_open: Callable[[], bool] | None = None,
+) -> None:
+    """Persist a grant or revocation from a trusted owner management boundary."""
+    from rex.agents.definition import validate_workspace_scope
+
+    owner = validate_user_id(owner_user_id)
+    if owner != validate_user_id(actor_user_id):
+        raise PermissionError("workspace grants require the owner")
+    workspace = validate_workspace_scope(workspace_scope)
+    if type(allowed) is not bool:
+        raise ValueError("workspace grant decision must be a boolean")
+
+    with closing(_open_db()) as conn, conn:
+        if visit_open is not None:
+            conn.execute("BEGIN IMMEDIATE")
+        _init_agent_workspace_grants(conn)
+        if visit_open is not None and not visit_open():
+            raise PermissionError("Workspace confirmation is no longer current")
+        if allowed:
+            conn.execute(
+                "INSERT OR IGNORE INTO agent_workspace_grants VALUES (?, ?)",
+                (owner, workspace),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM agent_workspace_grants WHERE owner_user_id = ? AND workspace_scope = ?",
+                (owner, workspace),
+            )
+        if visit_open is not None and not visit_open():
+            raise PermissionError("Workspace confirmation is no longer current")
+
+
 def bootstrap_admin_if_first_user(user_id: str) -> None:
     """Grant ``admin`` to *user_id* if no admins exist yet.
 
@@ -182,5 +306,7 @@ __all__ = [
     "check_permission",
     "get_permissions",
     "grant_permission",
+    "read_agent_workspace_grants",
     "revoke_permission",
+    "set_agent_workspace_grant",
 ]

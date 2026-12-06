@@ -572,9 +572,11 @@ class MobileSessionStore:
             family_id=family_id,
         )
 
-    def get_session(self, session_id: str) -> sqlite3.Row | None:
-        """Return the session row for *session_id*, or None."""
-        conn = self._connect()
+    def get_session(
+        self, session_id: str, *, connection: sqlite3.Connection | None = None
+    ) -> sqlite3.Row | None:
+        """Return the session row, optionally using the caller's transaction."""
+        conn = connection if connection is not None else self._connect()
         try:
             row: sqlite3.Row | None = conn.execute(
                 "SELECT * FROM mobile_sessions WHERE session_id = ?",
@@ -582,7 +584,8 @@ class MobileSessionStore:
             ).fetchone()
             return row
         finally:
-            conn.close()
+            if connection is None:
+                conn.close()
 
     def touch_session(self, session_id: str) -> None:
         """Update the session's last-seen timestamp."""

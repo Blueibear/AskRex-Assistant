@@ -93,12 +93,15 @@ def _make_assistant(monkeypatch, settings_obj, llm, *, available_models: set[str
 
     monkeypatch.setattr(assistant_module, "LanguageModel", _LLMFactory)
 
-    # Suppress the real Ollama HTTP probe and optionally inject known models.
-    def _fake_fetch(self) -> None:
-        if available_models is not None:
-            self._available_ollama_models = available_models
+    # Patch only the constructor used by this Assistant.  ModelRouter starts
+    # daemon refresh threads for local targets; changing the base method would
+    # let an earlier test's router observe this test's replacement.
+    class _TestRouter(ModelRouter):
+        def _fetch_ollama_models(self) -> None:
+            if available_models is not None:
+                self._available_ollama_models = available_models
 
-    monkeypatch.setattr(ModelRouter, "_fetch_ollama_models", _fake_fetch)
+    monkeypatch.setattr(assistant_module, "ModelRouter", _TestRouter)
 
     a = assistant_module.Assistant(
         settings_obj=settings_obj,
@@ -230,21 +233,27 @@ def test_no_network_call_for_openai_models(monkeypatch):
 
     fetch_called = []
 
-    def _track_fetch(self) -> None:
-        fetch_called.append(True)
-
-    monkeypatch.setattr(ModelRouter, "_fetch_ollama_models", _track_fetch)
+    class _TrackedOpenAIRouter(ModelRouter):
+        def _fetch_ollama_models(self) -> None:
+            fetch_called.append(True)
 
     class _LLMFactory:
         def __new__(cls, *args, **kwargs):
             return llm
 
     monkeypatch.setattr(assistant_module, "LanguageModel", _LLMFactory)
-    assistant_module.Assistant(
+    monkeypatch.setattr(assistant_module, "ModelRouter", _TrackedOpenAIRouter)
+    assistant = assistant_module.Assistant(
         settings_obj=settings,
         transcripts_dir="transcripts",
+        # Assistant instances are deliberately unbound unless the caller
+        # supplies an identity.  This routing-only construction is still a
+        # user-scoped application path, so model the explicit entrypoint
+        # binding instead of relying on the deprecated settings fallback.
+        user_id="test",
     )
 
+    assert not assistant._router._needs_ollama
     assert not fetch_called, "Ollama was probed even though all routing targets are OpenAI models"
 
 

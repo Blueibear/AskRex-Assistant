@@ -55,6 +55,8 @@ def resolve_backend(
 def build_backend_for_account(
     account: EmailAccountConfig,
     credential_getter: object | None = None,
+    *,
+    require_account_login: bool = False,
 ) -> EmailBackend | None:
     """Build a real backend for one already-authorized account definition.
 
@@ -68,19 +70,14 @@ def build_backend_for_account(
     """
     cred_token = _get_credential(account.credential_ref, credential_getter)
     if cred_token is None:
-        logger.warning(
-            "No credential found for ref '%s' (account '%s')",
-            account.credential_ref,
-            account.id,
-        )
+        logger.warning("No credential found for configured email account")
         return None
 
     username, password = _parse_credential_token(cred_token, account)
     if not username or not password:
-        logger.warning(
-            "Credential for '%s' could not be parsed into username:password",
-            account.credential_ref,
-        )
+        logger.warning("Configured email credential has an unsupported format")
+        return None
+    if require_account_login and username != account.address:
         return None
 
     from rex.email_backends.imap_smtp import ImapSmtpEmailBackend
@@ -105,7 +102,7 @@ def _get_credential(
     try:
         return credential_getter(credential_ref)  # type: ignore[no-any-return, operator]
     except Exception as exc:
-        logger.debug("credential_getter(%r) raised: %s", credential_ref, exc)
+        logger.debug("Email credential lookup failed (%s)", type(exc).__name__)
         return None
 
 

@@ -600,6 +600,41 @@ class CredentialManager:
 
         return credential.token
 
+    def contextual_vault_reference(
+        self, logical_name: str, *, integration: str, account: str, slot: str
+    ) -> str | None:
+        """Resolve an exact configured reference without opening the vault."""
+        context = self._vault_context_for_service(
+            logical_name, integration=integration, account=account, slot=slot
+        )
+        return context[0] if context is not None else None
+
+    def get_contextual_vault_reference(
+        self, logical_name: str, *, integration: str, account: str, slot: str
+    ) -> str | None:
+        """Read the live reference for one exact context without opening the vault."""
+        context = self._vault_context_for_service(
+            logical_name, integration=integration, account=account, slot=slot
+        )
+        return context[0] if context is not None else None
+
+    def get_contextual_vault_secret(
+        self, logical_name: str, *, integration: str, account: str, slot: str, expected_ref: str
+    ) -> str | None:
+        """Read one exact vault context without cached or legacy credentials."""
+        context = self._vault_context_for_service(
+            logical_name, integration=integration, account=account, slot=slot
+        )
+        if context is None or context[0] != expected_ref:
+            return None
+        vault = self._get_vault()
+        if vault is None or context != self._vault_context_for_service(
+            logical_name, integration=integration, account=account, slot=slot
+        ):
+            return None
+        ref, integration, bound_account, slot = context
+        return vault.get_secret(ref, integration=integration, account=bound_account, slot=slot)
+
     def set_token(
         self,
         service_name: str,

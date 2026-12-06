@@ -7,7 +7,10 @@ import json
 from io import StringIO
 from unittest.mock import patch
 
-from rex.credential_vault import InMemoryCredentialVault
+import pytest
+
+from rex.credential_vault import CHATGPT_SUBSCRIPTION_INTEGRATION, InMemoryCredentialVault
+from rex.proactivity.webhook_binding import WEBHOOK_INTEGRATION
 
 MODULE_NAME = "rex_credential_vault_bridge"
 REF = "cred_" + "B" * 32
@@ -119,3 +122,32 @@ def test_invalid_json_and_unknown_action_are_secret_free_errors():
     result = _run({"action": "bogus"})
     assert result["ok"] is False
     assert "traceback" not in result
+
+
+@pytest.mark.parametrize("integration", (CHATGPT_SUBSCRIPTION_INTEGRATION, WEBHOOK_INTEGRATION))
+def test_generic_bridge_cannot_discover_or_modify_lifecycle_credentials(integration):
+    vault = InMemoryCredentialVault(scope="user", user_id="alice")
+    context = {**CONTEXT, "integration": integration, "slot": "private-slot"}
+    vault.set_secret(
+        REF,
+        "synthetic-session",
+        integration=context["integration"],
+        account=context["account"],
+        slot=context["slot"],
+    )
+    with patch("rex.credential_vault.get_credential_vault", return_value=vault) as load_vault:
+        assert _run({"action": "list", **context}) == {"ok": True, "entries": []}
+        load_vault.reset_mock()
+        for action in ("get", "has", "set", "delete"):
+            result = _run({"action": action, "key": REF, "value": "replacement", **context})
+            assert result == {"ok": False, "error": "Credential vault request is not permitted"}
+        load_vault.assert_not_called()
+    assert (
+        vault.get_secret(
+            REF,
+            integration=context["integration"],
+            account=context["account"],
+            slot=context["slot"],
+        )
+        == "synthetic-session"
+    )

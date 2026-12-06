@@ -6,10 +6,61 @@ from unittest.mock import MagicMock
 import pytest
 
 import rex.voice_loop as _rvl
-from rex.assistant_errors import AudioDeviceError, AudioFormatError, SpeechToTextError
+from rex.assistant_errors import (
+    AudioDeviceError,
+    AudioFormatError,
+    SpeechToTextError,
+    TextToSpeechError,
+)
+from rex.voice.microphone import _resample_mono
 from rex.voice_loop import AsyncMicrophone, TextToSpeech, VoiceLoop
 
 np = pytest.importorskip("numpy")
+
+
+@pytest.mark.unit
+def test_microphone_resamples_negotiated_capture_rate_to_pipeline_rate():
+    captured = np.array([0.0, 1.0, 0.0, -1.0], dtype=np.float32)
+
+    resampled = _resample_mono(captured, 4, 2)
+
+    assert resampled.dtype == np.float32
+    assert resampled.tolist() == pytest.approx([0.0, 0.0])
+
+
+@pytest.mark.unit
+def test_async_microphone_captures_at_negotiated_rate_then_resamples(monkeypatch):
+    class _SoundDevice:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        def rec(self, frames: int, **kwargs):
+            self.calls.append({"frames": frames, **kwargs})
+            return np.array([[0.0], [1.0], [0.0], [-1.0]], dtype=np.float32)
+
+    sounddevice = _SoundDevice()
+    monkeypatch.setattr(_rvl, "sd", sounddevice)
+    microphone = AsyncMicrophone(
+        sample_rate=2,
+        capture_sample_rate=4,
+        detection_seconds=1.0,
+        capture_seconds=1.0,
+        device_index=7,
+    )
+
+    captured = asyncio.run(microphone._record(1.0))
+
+    assert sounddevice.calls == [
+        {
+            "frames": 4,
+            "samplerate": 4,
+            "channels": 1,
+            "dtype": "float32",
+            "device": 7,
+            "blocking": True,
+        }
+    ]
+    assert captured.tolist() == pytest.approx([0.0, 0.0])
 
 
 class DummyListener:
@@ -151,48 +202,6 @@ def test_async_microphone_primes_overlapping_detection_buffer():
 
 
 @pytest.mark.unit
-def test_async_microphone_resamples_native_rate_capture(monkeypatch):
-    import rex.voice.microphone as microphone_module
-
-    class FakeSoundDevice:
-        def check_input_settings(self, *, device, channels, dtype, samplerate):
-            assert device == 14
-            assert channels == 1
-            assert dtype == "float32"
-            if float(samplerate) == 16000.0:
-                raise RuntimeError("Invalid sample rate")
-
-        def query_devices(self, device, kind):
-            assert device == 14
-            assert kind == "input"
-            return {"default_samplerate": 48000.0}
-
-        def rec(self, frames, *, samplerate, channels, dtype, device, blocking):
-            assert frames == 480
-            assert samplerate == 48000.0
-            assert channels == 1
-            assert dtype == "float32"
-            assert device == 14
-            assert blocking is True
-            return np.linspace(-0.5, 0.5, frames, dtype=np.float32).reshape(-1, 1)
-
-    monkeypatch.setattr(microphone_module, "_require_sounddevice", lambda: FakeSoundDevice())
-    mic = AsyncMicrophone(
-        sample_rate=16000,
-        detection_seconds=1.0,
-        capture_seconds=1.0,
-        device_index=14,
-    )
-
-    audio = asyncio.run(mic._record(0.01))
-
-    assert audio.dtype == np.float32
-    assert audio.shape == (160,)
-    assert audio[0] == pytest.approx(-0.5)
-    assert audio[-1] == pytest.approx(0.5)
-
-
-@pytest.mark.unit
 def test_async_microphone_adaptive_phrase_capture_extends_until_silence(monkeypatch):
     monkeypatch.setattr(_rvl.settings, "command_min_capture_seconds", 0.5, raising=False)
     monkeypatch.setattr(_rvl.settings, "command_max_capture_seconds", 2.0, raising=False)
@@ -247,6 +256,106 @@ def test_voice_loop_processes_interaction():
 
     assert assistant.calls == ["hello world"]
     assert spoken == ["ok."]  # Voice loop adds period for TTS
+
+
+@pytest.mark.unit
+def test_voice_loop_diagnostics_do_not_log_transcript_or_response_content(caplog):
+    transcript_marker = "private command marker zeta"
+    response_marker = "private response marker omega"
+
+    class PrivateAssistant(DummyAssistant):
+        async def generate_reply(self, transcript, *, voice_mode: bool = False):
+            self.calls.append(transcript)
+            return response_marker
+
+    assistant = PrivateAssistant()
+    listener = DummyListener()
+
+    async def transcribe_private(_: np.ndarray) -> str:
+        return transcript_marker
+
+    async def fail_speak(_: str) -> None:
+        raise TextToSpeechError("bounded synthesis failure")
+
+    loop = VoiceLoop(
+        assistant,
+        wake_listener=listener,
+        detection_source=_constant_frame,
+        record_phrase=_record_phrase,
+        transcribe=transcribe_private,
+        speak=fail_speak,
+        acknowledge=_ack,
+    )
+
+    with caplog.at_level("INFO"):
+        asyncio.run(loop.run(max_interactions=1))
+
+    assert assistant.calls == [transcript_marker]
+    serialized_logs = caplog.text + repr([record.__dict__ for record in caplog.records])
+    assert transcript_marker not in serialized_logs
+    assert response_marker not in serialized_logs
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure_stage", ["stt", "tts"])
+def test_voice_loop_error_diagnostics_do_not_log_exception_content(caplog, failure_stage):
+    private_marker = "private exception marker sigma"
+    assistant = DummyAssistant()
+    listener = DummyListener()
+
+    async def transcribe(_: np.ndarray) -> str:
+        if failure_stage == "stt":
+            raise SpeechToTextError(private_marker)
+        return "hello rex"
+
+    async def speak(_: str) -> None:
+        if failure_stage == "tts":
+            raise TextToSpeechError(private_marker)
+
+    loop = VoiceLoop(
+        assistant,
+        wake_listener=listener,
+        detection_source=_constant_frame,
+        record_phrase=_record_phrase,
+        transcribe=transcribe,
+        speak=speak,
+        acknowledge=_ack,
+    )
+
+    with caplog.at_level("INFO"):
+        asyncio.run(loop.run(max_interactions=1))
+
+    serialized_logs = caplog.text + repr([record.__dict__ for record in caplog.records])
+    assert private_marker not in serialized_logs
+
+
+@pytest.mark.unit
+def test_wake_priming_diagnostic_does_not_log_exception_content(caplog):
+    private_marker = "private priming path marker tau"
+
+    class DetectionSource:
+        async def prime_detection_buffer(self, *, reason: str) -> None:
+            raise RuntimeError(f"{private_marker}: {reason}")
+
+        async def read(self) -> np.ndarray:
+            return await _constant_frame()
+
+    source = DetectionSource()
+    loop = VoiceLoop(
+        DummyAssistant(),
+        wake_listener=DummyListener(),
+        detection_source=source.read,
+        record_phrase=_record_phrase,
+        transcribe=_transcribe,
+        speak=_speak,
+        acknowledge=_ack,
+    )
+
+    with caplog.at_level("INFO"):
+        asyncio.run(loop._prime_wake_detection(reason="privacy-test"))
+
+    serialized_logs = caplog.text + repr([record.__dict__ for record in caplog.records])
+    assert private_marker not in serialized_logs
 
 
 @pytest.mark.unit
@@ -698,7 +807,10 @@ def test_voice_loop_handles_audio_format_error(caplog):
         asyncio.run(loop.run(max_interactions=1))
 
     assert assistant.calls == []
-    assert "STT error: Expected WAV, got ID3" in caplog.text
+    assert "Expected WAV, got ID3" not in caplog.text
+    assert any(
+        getattr(record, "error_code", None) == "AudioFormatError" for record in caplog.records
+    )
 
 
 @pytest.mark.unit
@@ -868,3 +980,46 @@ def test_temp_wav_cleaned_up_even_on_synthesis_error(monkeypatch, tmp_path):
 
     leftover = list(tmp_path.glob("*.wav"))
     assert leftover == [], f"Leftover .wav files after error: {leftover}"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("device_index", [14, None])
+def test_async_microphone_resamples_native_rate_capture(monkeypatch, device_index):
+    import rex.voice.microphone as microphone_module
+
+    class FakeSoundDevice:
+        def check_input_settings(self, *, device, channels, dtype, samplerate):
+            assert device == device_index
+            assert channels == 1
+            assert dtype == "float32"
+            if float(samplerate) == 16000.0:
+                raise RuntimeError("Invalid sample rate")
+
+        def query_devices(self, device, kind):
+            assert device == device_index
+            assert kind == "input"
+            return {"default_samplerate": 48000.0}
+
+        def rec(self, frames, *, samplerate, channels, dtype, device, blocking):
+            assert frames == 480
+            assert samplerate == 48000.0
+            assert channels == 1
+            assert dtype == "float32"
+            assert device == device_index
+            assert blocking is True
+            return np.linspace(-0.5, 0.5, frames, dtype=np.float32).reshape(-1, 1)
+
+    monkeypatch.setattr(microphone_module, "_require_sounddevice", lambda: FakeSoundDevice())
+    mic = AsyncMicrophone(
+        sample_rate=16000,
+        detection_seconds=1.0,
+        capture_seconds=1.0,
+        device_index=device_index,
+    )
+
+    audio = asyncio.run(mic._record(0.01))
+
+    assert audio.dtype == np.float32
+    assert audio.shape == (160,)
+    assert audio[0] == pytest.approx(-0.5)
+    assert audio[-1] == pytest.approx(-0.5 + 477 / 479)

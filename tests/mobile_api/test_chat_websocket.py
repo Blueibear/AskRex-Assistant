@@ -78,6 +78,69 @@ def _run(services, frames: list, remote: str = "10.0.0.1") -> FakeWs:
     return ws
 
 
+@pytest.mark.parametrize("disconnect_at", ["ack", "token", None])
+def test_chat_foreground_tracks_delivery_and_close(
+    client, services, tmp_path, monkeypatch, disconnect_at
+) -> None:
+    from rex.mobile_api import idempotency as idem
+    from rex.mobile_api import websocket
+    from rex.runtime.foreground import ForegroundActivity
+
+    foreground = services.foreground = ForegroundActivity(tmp_path)
+    idle = foreground.capture_idle()
+    assert idle is not None
+    user_id, token = _login(client)
+    payload = chat_payload()
+    observations: list[str] = []
+
+    def stream(message, **kwargs):
+        assert kwargs["device_id"]
+        assert foreground.capture_idle() is None
+        try:
+            observations.append("started")
+            yield "first"
+            observations.append("resumed")
+        finally:
+            assert foreground.capture_idle() is None
+            observations.append("closed")
+
+    class Socket(FakeWs):
+        def send(self, data: str) -> None:
+            kind = json.loads(data)["type"]
+            if kind == disconnect_at:
+                raise BrokenPipeError
+            if kind == "message_done":
+                assert foreground.capture_idle() is None
+            super().send(data)
+
+    monkeypatch.setattr(
+        websocket, "_is_connection_closed", lambda exc: isinstance(exc, BrokenPipeError)
+    )
+    monkeypatch.setattr(services.chat_service, "stream", stream)
+    ws = Socket([_auth_frame(token), json.dumps({"type": "chat", **payload})])
+    MobileWebSocketServer(services).handle(ws, "127.0.0.1")
+    assert foreground.capture_idle() is not None
+
+    replay = services.message_store.reserve(
+        user_id,
+        payload["message_id"],
+        payload["conversation_id"],
+        idem.compute_request_hash(websocket.parse_chat_payload(payload).semantic_fields()),
+    )
+    if disconnect_at == "ack":
+        assert observations == [] and idle()
+    else:
+        assert not idle()
+        assert observations == (
+            ["started", "closed"] if disconnect_at else ["started", "resumed", "closed"]
+        )
+    if disconnect_at:
+        assert replay.outcome == idem.DUPLICATE_FAILED
+        assert replay.error_code == idem.CLIENT_DISCONNECTED
+    else:
+        assert replay.outcome == idem.DUPLICATE_COMPLETED
+
+
 class TestAuthentication:
     def test_valid_auth_gets_auth_ok(self, client, services) -> None:
         """WS-002: snake_case auth_ok with session and user projection."""

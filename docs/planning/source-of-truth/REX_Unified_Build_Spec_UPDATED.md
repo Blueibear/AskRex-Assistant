@@ -300,6 +300,42 @@ Rex cannot be smart if every request starts from zero.
 
 Rex should not depend on one model for everything.
 
+### Optional ChatGPT subscription connection (MODEL-SUB-01)
+
+Offer Continue with ChatGPT in the locally hosted installation beside the
+existing local model and separately billed OpenAI API key choices. Require
+official browser sign-in, eligible plan-use authorization, per-user secure
+storage and current account-specific model discovery. Apply existing
+cloud-context policy and canonical tool permissions. No automatic switch
+to a different account, provider, API billing, or credits. The desktop
+Settings composer supports local review and guarded reply presentation.
+Live sending requires supported included-usage evidence, and the owner
+operates browser sign-in for acceptance.
+
+### AirLLM feasibility evaluation (AIRLLM-EVAL)
+
+Evaluate AirLLM as an optional local inference candidate after the current
+security and runtime work. Use a separately isolated Windows Python 3.11 CUDA
+environment, pinned model and package revisions, and synthetic prompts.
+Start with Qwen2.5 0.5B. Advance to 7 to 8B and then a 30B mixture-of-experts
+model only when disk, memory, and measured speed permit. Compare equivalent
+workloads with an existing healthy local provider, including cancellation,
+quality, peak resources, and contention with speech workloads.
+
+Product integration requires useful measured gains, enforceable resource and
+privacy boundaries, and separate owner authorization. The existing model
+choices and defaults govern production.
+
+Decision recorded November 24, 2026. Defer AirLLM for interactive and routine
+background use on the current desktop. The separate NVMe 7B trial took
+112.799 seconds for four BF16 AirLLM tokens and missed the arithmetic answer.
+A different, GPU-resident Q4_K_M runtime answered correctly in 0.197 seconds
+and failed the two strict raw-JSON cases. The result is limited to those test
+conditions. Cancellation, speech coexistence and larger models remain
+unevaluated. Revisit only with a defined offline workload and acceptable
+latency and quality budgets, or a material change in offload performance or
+hardware.
+
 ### Required model roles
 
 | Model Role | Purpose |
@@ -771,6 +807,14 @@ This is non-negotiable.
 
 ---
 
+### December 4 security and cryptographic readiness
+
+Prioritize confirmed critical and high findings and cryptographic inventory before migration. Apply this to Core, Windows Desktop, the iPhone companion, and their assembled runtimes. Map each cryptographic use to its purpose, sensitive lifetime, owner, trust boundary, resolved library and migration dependency. Review lockfiles, build provenance and installed artifacts with revision-bound evidence under SEC-REPO and IR-07.
+
+Keep proven platform credential protection and require owner-bound, versioned, recoverable migrations for sensitive storage. Test tampering, wrong owner, missing keys, interrupted rotation and safe restore with synthetic data. Use supported libraries and verify actual negotiated key establishment before considering hybrid TLS 1.3. Keep certificate validation, pinning, pairing and independently approved presence authoritative. Evaluate signing migration independently of transport and preserve current platform signing requirements.
+
+Use current owner, workspace and device grants at dispatch, including for agents, MCP and Forge. Keep untrusted content separate from approval and privilege. Require the established isolation and independent verification before third-party execution. Reuse the existing audit, incident recovery and release gates. Installed Windows, signed iPhone, live-provider and deployment acceptance require their own designated evidence.
+
 ## 19. UX and Response Layer
 
 Rex needs to be understandable, not just powerful.
@@ -1188,6 +1232,27 @@ If Rex cannot pass its most common real-world requests, then "smart" is just a c
 9. Plugin manager
 10. Guided setup flow
 
+### November 27 intelligence and performance milestones
+
+Keep the four phases above, the November 22 C1-C10 work, and the M0-M6 personal-pilot-first rollout. Retain an immutable M0/M1 candidate for designated testing once its own gates pass. The wider household release and these milestones have their own acceptance gates.
+
+PERF-01, PERF-02, and PERF-03 are the owner's priorities in that order after their dependencies. PERF-01 through PERF-10 are planning aliases. Reuse the existing requirements for implementation and acceptance. Each item starts with a small, opt-in local slice and an explicit disable path.
+
+| Milestone | Existing work | Remaining work and acceptance |
+| --- | --- | --- |
+| PERF-01 Procedural Reflex Engine | M1/M5, ranked procedural memory, AgentDefinition references, C2/C3 | Match reviewed, versioned owner procedures with typed arguments. Recheck dependency freshness, permissions and outcome evidence at use time. Start with 10 synthetic Home Assistant requests and extend to 30 tasks and paraphrases with denial, stale records, ambiguity and tool failure. Proposed routing p95 is under 250 ms after the final transcript, with no inference on a valid match. Use the existing TurnEngine path or clarification otherwise. |
+| PERF-02 Executable Reasoning Engine | M4/M5, Agent Runtime, canonical workflows, C3 | Extend the existing plan executor with bounded typed dependencies, variables, branches, safe parallelism, postconditions, deadlines, cancellation and idempotency. Compare against the current executor on a five-step synthetic file task and matched multi-step fixtures. Aim for at least 50 percent fewer inference calls at comparable completion accuracy, with safe recovery from injected failures and independent verification. |
+| PERF-03 Self-Improving Capability Factory | M5, Forge, GHX-01/GHX-02, C2/C3 | Resolve approved capabilities first. Require a synthetic or reviewed redacted repro, verified zero-authority generation and evaluation, independent publisher and regression evidence, digest-bound approval, separate activation and rollback. Exercise five unsupported synthetic requests and verify rejection of untrusted candidates. Third-party MCP execution needs installed isolation and live canonical policy before activation. |
+| PERF-04 Digital Nervous System | M1-M3, canonical events and scheduler, PRX-03, US-123, C4/C9/C10 | Use bounded owner and device scoped subscribed state with freshness, coalescing, backpressure and reconnect reconciliation. Exercise synthetic Home Assistant bursts, duplicates, reordered events and disconnects. Measure idle resource use and recheck current device state before mutations. |
+| PERF-05 Digital Object Permanence | M1-M3, canonical active context and source policy under US-123, scoped memory | Use expiring opaque references for authorized files, apps, devices, tasks and conversations. Require owner, workspace and live source checks. Aim for 95 percent on unambiguous fixtures and exercise ambiguity, revocation, expiration, rename and deletion with zero unauthorized disclosure or action. |
+| PERF-06 Personal Decision Constitution | M1/M3/M5, context and privacy settings, PRX-02, workspace permissions | Add editable scoped defaults with precedence, explanations, proposed corrections and withdrawal. Apply 20 owner-approved test rules to 30 cases including conflicts, denied access, distinct owners and required confirmation. Preferences confer no permission. |
+| PERF-07 Interruptible Intelligence | M2/M5, Agent Runtime, cancellation, C5/C7/C10 | Use bounded priority queues and cooperative checkpoints, with safe cancellation and exactly-once effects on resumable steps. Measure foreground p95 latency and background progress under contention. Keep GPU admission dependent on real resource evidence and actual backend capabilities. |
+| PERF-08 Mathematical Co-processors | M4, canonical tool registry, earlier narrow M1 utility where verified | Validate typed input and units for deterministic arithmetic, statistics and constrained planning. Compare exact answers and feasible schedules with model-only results, including conflicting oven use. Test infeasible and timed-out cases. Exclude arbitrary expressions from untrusted input. |
+| PERF-09 Simulated Reality | M4/M5, GHX-02 dry runs, C3, Forge | Preview supported operations against bounded snapshots, identify conflicts, require confirmation and revalidate against current state before executing. Exercise 100 disposable files with collisions, missing paths and changed state. Compare the simulation with isolated observed execution. |
+| PERF-10 Anticipatory Intelligence | M2 or later, streaming voice, C5/C6/C7/C10, canonical cancellation | Try opt-in partial speech only for bounded, currently authorized, read-only work. Retire stale results and recheck the final intent and permissions. Measure elapsed time from final speech to meaningful output, discarded work and added resource use. Enable only with measured benefit and zero unauthorized access or actions. |
+
+Retain local-only fail-closed routing, owner privacy, explicit confirmation, independent verification, and content-free auditing. Compare fixed revisions and matched workloads on the existing desktop under cold, warm and contended conditions. Record accuracy, p50/p95 stage latency, model calls, CPU/RAM/VRAM, disk I/O, missed deadlines and cancellation. Warm routine voice below 1.5 seconds p95 to first meaningful audible output is a proposed target. Synthetic, installed, physical and live-provider results have separate evidence. Feature rollout retains the existing review and release gates.
+
 ---
 
 ## 24. Non-Negotiable Acceptance Standard
@@ -1228,3 +1293,15 @@ This standard should apply everywhere:
 ### Household voice completion standard
 
 Rex is not complete as a household voice assistant if normal wake-word use depends on the desktop GUI or mobile app being open. Final consumer release must independently verify the packaged clean-install, background runtime, reboot/sign-in recovery, screenless wake-word round trip, listening privacy controls, and at least one additional paired room endpoint defined in `docs/architecture/end-user-installation-and-voice-runtime.md`.
+
+---
+
+## 25. Agent Runtime, MCP, Skills, and Controlled Self-Extension Amendment
+
+The 2026-09-14 Agent Runtime/MCP program is an evolutionary extension of Rex Core, not a replacement architecture. The accepted decision record is `docs/architecture/ADR-AGENT-RUNTIME-MCP-001.md`; detailed design is `docs/superpowers/specs/2026-09-14-agent-runtime-mcp-skills-design.md`; implementation acceptance is tracked in `docs/planning/source-of-truth/REX_AGENT_RUNTIME_MCP_CHECKLIST.md` and S36-S58 in `docs/planning/AGENT_RUNTIME_MCP_INTEGRATED_BACKLOG.md`.
+
+Canonical rule: AgentDefinition is persistent configuration/policy. It may narrow but never widen the authority supplied by the authenticated principal, workspace/data scope, capability policy, and current Rex security policy. All agent execution enters TurnEngine and reuses canonical identity, permissions, credentials, memory, ModelRouter, CapabilityRegistry/ToolRegistry, ToolExecutionLifecycle, verification, audit, scheduling/automation, and current self-maintenance controls.
+
+MCP supplies external tools/resources/prompts/schemas and standard transports. It does not become Rex's identity, permission, credential, risk, internal coordination, verification, or software-development system. Native tools remain native where appropriate; MCP tools normalize into the shared logical capability model. Skills migrate toward reusable procedures/capability requirements rather than arbitrary executable authority. Generated executable capabilities flow through existing CapabilityGapResolver, Forge/self-maintenance, and Ralph/supervisor verification/promotion controls.
+
+Do not advertise Agent Runtime, MCP, skills-v2, delegation, Agent Manager, or autonomous self-extension as implemented until the corresponding stories and production evidence gates are independently verified.

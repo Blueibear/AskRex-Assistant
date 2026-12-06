@@ -237,6 +237,7 @@ def test_workflow_step_does_not_promote_unverified_tool_result_to_success(
 ) -> None:
     from rex.actions.lifecycle import lifecycle_from_legacy_status
     from rex.contracts import ToolCall
+    from rex.policy import PolicyDecision
     from rex.workflow import Workflow, WorkflowStep
     from rex.workflow_runner import WorkflowRunner
 
@@ -246,9 +247,7 @@ def test_workflow_step_does_not_promote_unverified_tool_result_to_success(
     )
     workflow = Workflow(title="Unverified mutation", steps=[step])
     policy = SimpleNamespace(
-        decide=lambda _call, _metadata: SimpleNamespace(
-            denied=False, requires_approval=False, reason="allowed"
-        )
+        decide=lambda _call, _metadata: PolicyDecision(allowed=True, reason="Fixture allows call")
     )
     lifecycle = lifecycle_from_legacy_status(
         "attempted_unverified", action_id="workflow-action", plan_id=workflow.workflow_id

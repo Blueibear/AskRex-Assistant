@@ -57,6 +57,36 @@ def test_parse_timer_management_commands() -> None:
     assert renamed.new_name == "sauce"
 
 
+@pytest.mark.parametrize(
+    ("text", "action"),
+    [
+        ("cancel the timer", "cancel_timer"),
+        ("stop the timer", "cancel_timer"),
+        ("pause the timer", "pause_timer"),
+        ("resume the timer", "resume_timer"),
+        ("cancel the alarm", "cancel_alarm"),
+        ("dismiss the alarm", "dismiss_alarm"),
+        ("disable the alarm", "disable_alarm"),
+    ],
+)
+def test_a_bare_article_names_no_timer_or_alarm(text: str, action: str) -> None:
+    command = parse_timekeeping_command(text, user_timezone=TZ, now=NOW)
+    assert command is not None
+    assert command.action == action
+    assert command.reference is None
+
+
+def test_names_that_start_like_an_article_are_kept() -> None:
+    for text, name in (
+        ("cancel the theory timer", "theory"),
+        ("stop my mystery timer", "mystery"),
+        ("pause the mythic timer", "mythic"),
+        ("dismiss the themed alarm", "themed"),
+    ):
+        command = parse_timekeeping_command(text, user_timezone=TZ, now=NOW)
+        assert command is not None and command.reference == name, text
+
+
 def test_parse_timer_queries() -> None:
     all_timers = parse_timekeeping_command(
         "how much time is left on my timers", user_timezone=TZ, now=NOW

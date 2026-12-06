@@ -92,10 +92,21 @@ def cmd_run_workflow(args: argparse.Namespace) -> int:
         except ValueError as e:
             print(f"Error: {e}")
             return 1
+        except OSError:
+            print(
+                "Error: Workflow progress could not be saved. Check its persisted status before retrying."
+            )
+            return 1
     else:
         print("Running workflow...")
         print("-" * 60)
-        result = runner.run()  # type: ignore[assignment]
+        try:
+            result = runner.run()  # type: ignore[assignment]
+        except (OSError, ValueError):
+            print(
+                "Error: Workflow progress could not be saved. Check its persisted status before retrying."
+            )
+            return 1
 
     print()
     print("-" * 60)
@@ -130,7 +141,7 @@ def cmd_approvals(args: argparse.Namespace) -> int:
         if approve_workflow(approval_id, decided_by="cli_user", reason=args.reason):
             print(f"Approved: {approval_id}")
             return 0
-        print(f"Error: Approval not found: {approval_id}")
+        print("Error: Approval not found, no longer pending, or could not be saved.")
         return 1
 
     if args.deny:
@@ -139,7 +150,7 @@ def cmd_approvals(args: argparse.Namespace) -> int:
         if deny_workflow(approval_id, decided_by="cli_user", reason=reason):
             print(f"Denied: {approval_id}")
             return 0
-        print(f"Error: Approval not found: {approval_id}")
+        print("Error: Approval not found, no longer pending, or could not be saved.")
         return 1
 
     if args.show:
@@ -294,7 +305,13 @@ def cmd_plan(args: argparse.Namespace) -> int:
         print("-" * 60)
 
         runner = WorkflowBridge(workflow)
-        result = runner.run()
+        try:
+            result = runner.run()
+        except (OSError, ValueError):
+            print(
+                "Error: Workflow progress could not be saved. Check its persisted status before retrying."
+            )
+            return 1
 
         print()
         print("-" * 60)
@@ -352,7 +369,11 @@ def cmd_executor_resume(args: argparse.Namespace) -> int:
     print("-" * 60)
 
     runner = WorkflowBridge(workflow)
-    result = runner.run()
+    try:
+        result = runner.resume()
+    except (OSError, ValueError):
+        print("Error: Workflow could not resume. Check its persisted status before retrying.")
+        return 1
 
     print()
     print("-" * 60)

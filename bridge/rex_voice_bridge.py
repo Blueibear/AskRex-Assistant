@@ -31,7 +31,7 @@ from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 _VOICE_BRIDGE_SESSION_ID = (
-    f"voice-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}-" f"{uuid.uuid4().hex[:8]}"
+    f"voice-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 )
 logger = logging.getLogger(__name__)
 _SESSION_USER_ID: str | None = None
@@ -54,8 +54,7 @@ _TIME_REPLY_RE = re.compile(
 
 def _configured_input_device_index(active_settings: Any) -> int | None:
     """Return the microphone selected through canonical nested audio config."""
-    audio_settings = getattr(active_settings, "audio", None)
-    device_index = getattr(audio_settings, "input_device", None)
+    device_index = getattr(getattr(active_settings, "audio", None), "input_device", None)
     return (
         device_index
         if isinstance(device_index, int) and not isinstance(device_index, bool)
@@ -138,6 +137,12 @@ class _LazyAsyncResource:
             self._task = asyncio.create_task(self._load())
             self._task.add_done_callback(self._observe_completion)
 
+    def _load_resource(self) -> _ResourceT:
+        from rex.runtime.foreground import track_runtime_foreground
+
+        with track_runtime_foreground():
+            return self._factory()
+
     async def _load(self) -> _ResourceT:
         started_at = time.perf_counter()
         logger.info(
@@ -149,7 +154,7 @@ class _LazyAsyncResource:
             },
         )
         try:
-            resource = await asyncio.to_thread(self._factory)
+            resource = await asyncio.to_thread(self._load_resource)
         except Exception:
             logger.exception(
                 "Optional %s warmup failed",
@@ -192,7 +197,10 @@ class _LazyAsyncResource:
 
 class _DeferredAssistant:
     def __init__(
-        self, factory: Callable[[], Any], *, event_observer: Callable[[Any], None] | None = None
+        self,
+        factory: Callable[[], Any],
+        *,
+        event_observer: Callable[[Any], None] | None = None,
     ) -> None:
         self._resource = _LazyAsyncResource("assistant", factory)
         self._event_observer = event_observer
@@ -419,10 +427,14 @@ async def _run_real_loop() -> None:
     emit({"type": "status", "status": "importing_assistant"})
     from rex import config as rex_config_module
     from rex.assistant import Assistant
-    from rex.audio_config import resolve_input_device_index_by_name
+    from rex.audio_config import (
+        resolve_input_capture_rate,
+        resolve_input_device_index_by_name,
+    )
     from rex.config import load_config as load_runtime_config
     from rex.logging_utils import configure_logging
     from rex.plugins import load_plugins
+    from rex.runtime.foreground import configured_foreground_activity
     from rex.runtime.status import TurnStatusProjector
     from rex.services import initialize_services
 
@@ -486,6 +498,14 @@ async def _run_real_loop() -> None:
         if microphone_label
         else configured_device_index
     )
+    capture_sample_rate = (
+        resolve_input_capture_rate(microphone_device_index, sample_rate)
+        if (
+            isinstance(microphone_device_index, int)
+            and not isinstance(microphone_device_index, bool)
+        )
+        else None
+    )
 
     logger.info(
         "GUI voice bridge runtime configuration resolved",
@@ -493,6 +513,7 @@ async def _run_real_loop() -> None:
             "event": "voice_bridge_config",
             "voice_bridge_session_id": _VOICE_BRIDGE_SESSION_ID,
             "sample_rate": sample_rate,
+            "capture_sample_rate": capture_sample_rate,
             "detection_frame_seconds": detection_seconds,
             "detection_hop_seconds": detection_hop_seconds,
             "capture_seconds": capture_seconds,
@@ -577,6 +598,7 @@ async def _run_real_loop() -> None:
         detection_hop_seconds=detection_hop_seconds,
         capture_seconds=capture_seconds,
         device_index=microphone_device_index,
+        capture_sample_rate=capture_sample_rate,
     )
 
     emit({"type": "status", "status": "loading_wakeword_detector"})
@@ -604,11 +626,13 @@ async def _run_real_loop() -> None:
     )
 
     emit({"type": "status", "status": "initializing_stt"})
+    foreground = configured_foreground_activity()
     stt = SpeechToText(
         model_name=whisper_model,
         device=device,
         language=language,
         async_load=True,
+        foreground=foreground,
     )
     emit({"type": "status", "status": "initializing_tts"})
     tts = _DeferredTextToSpeech(lambda: TextToSpeech(language=language))
@@ -790,7 +814,12 @@ async def _run_real_loop() -> None:
             )
             emit({"type": "state", "state": "followup_listening"})
         elif status == "error":
-            emit({"type": "error", "error": "Voice pipeline error; see logs for details."})
+            emit(
+                {
+                    "type": "error",
+                    "error": "Voice pipeline error; see logs for details.",
+                }
+            )
             emit({"type": "state", "state": "idle"})
 
     voice_loop = VoiceLoop(
@@ -804,6 +833,7 @@ async def _run_real_loop() -> None:
         post_stt_acknowledge=wrapped_post_stt_ack,
         state_callback=emit_voice_loop_state,
         diagnostic_callback=emit_audio_diagnostic,
+        foreground=foreground,
     )
 
     # Start stdin watcher after startup. On Windows, reading a live stdin pipe

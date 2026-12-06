@@ -157,7 +157,7 @@ class TestIdentityRequired:
         with pytest.raises(CalendarIdentityError):
             svc.get_all_events(user_id=None)
         # No backend was built for anyone.
-        assert svc._user_backends == {}
+        assert svc._ics_stores == {}
 
     def test_connect_fails_closed_without_identity(self):
         svc = CalendarService(mock_events=[_event("X")], owner_user_id=ALICE)
@@ -251,22 +251,42 @@ class TestAccountBackedIsolation:
         assert alice_titles == ["Alice Meeting"]
         assert bob_titles == ["Bob Meeting"]
 
-    def test_backend_for_alice_is_not_reused_for_bob(self, tmp_path):
+    def test_cached_feed_for_alice_is_not_reused_for_bob(self, tmp_path):
         svc = CalendarService(account_resolver=_two_user_ics_resolver(tmp_path))
         svc.get_all_events(user_id=ALICE)
         svc.get_all_events(user_id=BOB)
-        keys = set(svc._user_backends)
+        keys = set(svc._ics_stores)
         assert (ALICE, "alice-cal") in keys
         assert (BOB, "bob-cal") in keys
-        assert svc._user_backends[(ALICE, "alice-cal")] is not svc._user_backends[(BOB, "bob-cal")]
+        assert svc._ics_stores[(ALICE, "alice-cal")][1] is not svc._ics_stores[(BOB, "bob-cal")][1]
 
-    def test_same_user_backend_reuse_is_safe(self, tmp_path):
+    def test_same_user_reuses_cached_feed_for_unchanged_account(self, tmp_path):
         svc = CalendarService(account_resolver=_two_user_ics_resolver(tmp_path))
         svc.get_all_events(user_id=ALICE)
-        backend_first = svc._user_backends[(ALICE, "alice-cal")]
+        first = svc._ics_stores[(ALICE, "alice-cal")]
         svc.get_all_events(user_id=ALICE)
-        assert svc._user_backends[(ALICE, "alice-cal")] is backend_first
-        assert len([k for k in svc._user_backends if k[0] == ALICE]) == 1
+        assert svc._ics_stores[(ALICE, "alice-cal")] is first
+        assert len([k for k in svc._ics_stores if k[0] == ALICE]) == 1
+
+    def test_expired_ics_snapshot_observes_same_source_update_and_outage(
+        self, tmp_path, monkeypatch
+    ):
+        now = 0.0
+        monkeypatch.setattr("rex.calendar_service.monotonic", lambda: now)
+        svc = CalendarService(account_resolver=_two_user_ics_resolver(tmp_path))
+        assert [e.title for e in svc.get_all_events(user_id=ALICE)] == ["Alice Meeting"]
+        _ics_file(tmp_path, "alice.ics", "Updated meeting")
+        now = 59
+        assert [e.title for e in svc.get_all_events(user_id=ALICE)] == ["Alice Meeting"]
+        now = 60
+        assert [e.title for e in svc.get_all_events(user_id=ALICE)] == ["Updated meeting"]
+
+        (tmp_path / "alice.ics").unlink()
+        now = 120
+        assert svc.get_all_events(user_id=ALICE) == []
+        assert [e.title for e in svc.get_all_events(user_id=BOB)] == ["Bob Meeting"]
+        _ics_file(tmp_path, "alice.ics", "Recovered calendar")
+        assert [e.title for e in svc.get_all_events(user_id=ALICE)] == ["Recovered calendar"]
 
     def test_explicit_foreign_account_raises_generic_error(self, tmp_path):
         svc = CalendarService(account_resolver=_two_user_ics_resolver(tmp_path))
@@ -277,8 +297,8 @@ class TestAccountBackedIsolation:
         assert str(foreign.value).replace("bob-cal", "X") == str(missing.value).replace(
             "no-such", "X"
         )
-        # Bob's backend was never built for Alice's request.
-        assert (ALICE, "bob-cal") not in svc._user_backends
+        # Bob's feed was never cached for Alice's request.
+        assert (ALICE, "bob-cal") not in svc._ics_stores
 
     def test_unassigned_named_user_fails_closed_not_first_account(self, tmp_path):
         """A named user with no assignment gets nothing — not the global or
@@ -325,6 +345,50 @@ class TestAccountBackedIsolation:
 
 
 class TestRevocation:
+    @pytest.mark.parametrize("change_during_read", [False, True])
+    def test_ics_read_uses_current_source_for_same_account(
+        self, tmp_path, monkeypatch, change_during_read
+    ):
+        from rex.calendar_backends.ics_backend import ICSCalendarBackend
+
+        sources = [
+            _ics_file(tmp_path, "prior.ics", "Prior calendar"),
+            _ics_file(tmp_path, "current.ics", "Current calendar"),
+        ]
+        resolvers = [
+            CalendarAccountResolver.from_raw_config(
+                {
+                    "calendar": {"accounts": [{"id": "work", "ics": {"source": source}}]},
+                    "users": {ALICE: {"calendar_accounts": ["work"]}},
+                }
+            )
+            for source in sources
+        ]
+        current = 0
+        monkeypatch.setattr("rex.calendar_accounts.config_stamp", lambda: current)
+        monkeypatch.setattr(
+            CalendarAccountResolver, "load", classmethod(lambda cls: resolvers[current])
+        )
+        service = CalendarService()
+
+        if change_during_read:
+            connect = ICSCalendarBackend.connect
+
+            def replace_after_read(backend):
+                nonlocal current
+                result = connect(backend)
+                current = 1
+                return result
+
+            with monkeypatch.context() as read:
+                read.setattr(ICSCalendarBackend, "connect", replace_after_read)
+                assert service.get_all_events(user_id=ALICE) == []
+        else:
+            assert [e.title for e in service.get_all_events(user_id=ALICE)] == ["Prior calendar"]
+            current = 1
+
+        assert [e.title for e in service.get_all_events(user_id=ALICE)] == ["Current calendar"]
+
     def test_revoking_assignment_takes_effect_without_restart(self, tmp_path, monkeypatch):
         resolver_with_alice = _two_user_ics_resolver(tmp_path)
         resolver_revoked = CalendarAccountResolver.from_raw_config(

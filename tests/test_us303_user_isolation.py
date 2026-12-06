@@ -345,7 +345,7 @@ class TestGenerateReplySuggestionIsolation:
 
         reply = asyncio.run(a.generate_reply("yes", active_user_id="alice"))
 
-        assert "set that up" in reply.lower()
+        assert "draft" in reply.lower() and "set that up" not in reply.lower()
         assert not engine.has_pending("alice")
         saved = json.loads((tmp_path / "automations.json").read_text(encoding="utf-8"))
         assert saved[0]["user_id"] == "alice"

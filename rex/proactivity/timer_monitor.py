@@ -1,0 +1,187 @@
+"""Resident, read-only agent admission from committed timer expiries."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable
+from concurrent.futures import CancelledError
+from datetime import datetime
+from typing import TypeVar
+
+from rex.agents.lifecycle import AgentLifecycle
+from rex.agents.run import (
+    TIMER_AGENT_SOURCE,
+    AgentOccurrenceClaimed,
+    AgentRunStore,
+    MonitorOccurrence,
+)
+from rex.agents.runtime import AgentRuntime
+from rex.agents.store import AgentDefinitionStore, definition_revision
+from rex.proactivity.unattended import TimerAgentApproval, UnattendedAuthority
+from rex.runtime.cancellation import TurnCancelledError
+from rex.runtime.turn import (
+    AuthorizationSnapshotRef,
+    ResponseMode,
+    TurnContext,
+    TurnScope,
+    TurnSource,
+)
+from rex.scheduler import TIMER_AGENT_JOB_ID, ScheduledJob, ScheduledJobInterrupted, Scheduler
+from rex.timekeeping.models import TimerRecord
+from rex.timekeeping.runtime import get_timekeeping_service
+
+logger = logging.getLogger(__name__)
+T = TypeVar("T")
+_SCHEDULE = "interval:60"
+
+
+def committed_timer_occurrence(
+    approval: TimerAgentApproval, timer: TimerRecord | None, now: datetime
+) -> MonitorOccurrence | None:
+    grant = approval.grant
+    target = grant.timer_agent_target
+    if (
+        grant.source != TIMER_AGENT_SOURCE
+        or target is None
+        or timer is None
+        or timer.user_id != grant.owner_user_id
+        or timer.timer_id != target.timer_id
+        or timer.schedule_revision != target.schedule_revision
+        or timer.status != "fired"
+        or timer.fired_deadline_at != target.deadline
+        or timer.fired_at is None
+        or not grant.created_at < target.deadline <= timer.fired_at <= now
+        or not grant.active(now)
+    ):
+        return None
+    return MonitorOccurrence(
+        TIMER_AGENT_SOURCE, target.occurrence_key(grant.owner_user_id), target.deadline
+    )
+
+
+def install_resident_timer_monitor(
+    scheduler: Scheduler,
+    core_loop: asyncio.AbstractEventLoop,
+    runtime: AgentRuntime[T],
+    runs: AgentRunStore,
+    definitions: AgentDefinitionStore,
+    authority: UnattendedAuthority,
+    *,
+    read_workspaces: Callable[[str], frozenset[str]],
+    is_stopping: Callable[[], bool],
+) -> None:
+    """Poll the named timer only under live, exact owner consent."""
+    with scheduler.store_transaction():
+        if scheduler.get_job(TIMER_AGENT_JOB_ID) is None:
+            scheduler.add_job(
+                job_id=TIMER_AGENT_JOB_ID,
+                name="Resident timer expiry checks",
+                schedule=_SCHEDULE,
+                callback_name=TIMER_AGENT_JOB_ID,
+            )
+
+    def poll(job: ScheduledJob) -> None:
+        def registration_current() -> bool:
+            return (
+                not is_stopping()
+                and core_loop.is_running()
+                and job.schedule == _SCHEDULE
+                and scheduler.timer_poll_is_current(job)
+            )
+
+        if not registration_current():
+            raise ScheduledJobInterrupted()
+        for owner in authority.timer_agent_candidates():
+            if not registration_current():
+                raise ScheduledJobInterrupted()
+            try:
+                if poll_owner(owner, registration_current):
+                    break
+            except Exception as exc:
+                logger.warning("Resident timer agent check failed (%s)", type(exc).__name__)
+        if not registration_current():
+            raise ScheduledJobInterrupted()
+
+    def poll_owner(owner: str, registration_current: Callable[[], bool]) -> bool:
+        approval = authority.timer_agent_approval(owner)
+        if approval is None or (target := approval.grant.timer_agent_target) is None:
+            return False
+        if target.deadline > scheduler.monitor_clock():
+            return False
+
+        def access_current() -> bool:
+            if not registration_current() or authority.timer_agent_approval(owner) != approval:
+                return False
+            workspaces = read_workspaces(owner)
+            return (
+                isinstance(workspaces, frozenset)
+                and target.agent.workspace_scope in workspaces
+                and registration_current()
+                and authority.timer_agent_approval(owner) == approval
+            )
+
+        def require_access() -> None:
+            if not access_current():
+                raise PermissionError("Timer agent access changed")
+
+        require_access()
+        definition = definitions.get(
+            owner, target.agent.agent_id, actor_user_id=owner, require_current_access=require_access
+        )
+        if (
+            definition is None
+            or definition.lifecycle_status is not AgentLifecycle.ACTIVE
+            or definition.workspace_scope != target.agent.workspace_scope
+            or definition_revision(definition) != target.agent.definition_digest
+        ):
+            return False
+
+        def read_occurrence() -> MonitorOccurrence | None:
+            if not access_current():
+                return None
+            timers = get_timekeeping_service()
+            if not access_current():
+                return None
+            timer = timers.get_timer(target.timer_id, owner)
+            if not access_current():
+                return None
+            return committed_timer_occurrence(approval, timer, scheduler.monitor_clock())
+
+        occurrence = read_occurrence()
+        if occurrence is None or runs.has_timer_occurrence(occurrence, actor_user_id=owner):
+            return False
+        require_access()
+        runtime.reconcile_interrupted(owner)
+        if read_occurrence() != occurrence:
+            return False
+        context = TurnContext.create(
+            user_id=owner,
+            scope=TurnScope.USER,
+            source=TurnSource.ASSISTANT,
+            device_id=None,
+            response_mode=ResponseMode.AUTOMATION,
+            authorization=AuthorizationSnapshotRef("timer-agent-monitor", "live-owner-grant"),
+            timeout_seconds=30,
+        )
+        work = runtime.invoke_timer_monitor(
+            context,
+            approval=approval,
+            occurrence=occurrence,
+            source_is_current=lambda: read_occurrence() == occurrence,
+        )
+        try:
+            future = asyncio.run_coroutine_threadsafe(work, core_loop)
+        except RuntimeError:
+            work.close()
+            raise
+        try:
+            future.result(timeout=35)
+        except TimeoutError:
+            context.cancellation.cancel("timer_monitor_timeout")
+            future.cancel()
+        except (AgentOccurrenceClaimed, PermissionError, TurnCancelledError, CancelledError):
+            pass
+        return True
+
+    scheduler.register_callback(TIMER_AGENT_JOB_ID, poll)

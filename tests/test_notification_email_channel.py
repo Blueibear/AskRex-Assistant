@@ -177,6 +177,7 @@ class TestNotificationEmailChannel:
             title="Digest Item",
             body="Something",
             channel_preferences=["email"],
+            metadata={"to_email": "owner@example.invalid", "email_user_id": "fixture-owner"},
         )
         notifier.send(notif)
 

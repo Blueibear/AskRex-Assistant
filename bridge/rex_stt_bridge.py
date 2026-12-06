@@ -26,6 +26,7 @@ import tempfile
 from pathlib import Path
 
 from rex.bridge_utils import bridge_error_response
+from rex.runtime.foreground import track_runtime_foreground
 
 
 def emit(obj: dict) -> None:  # type: ignore[type-arg]
@@ -78,7 +79,8 @@ def main() -> None:
             device = "cpu"
 
     try:
-        model = whisper.load_model(model_name, device=device)
+        with track_runtime_foreground():
+            model = whisper.load_model(model_name, device=device)
     except Exception as exc:
         emit({"type": "error", "error": f"Failed to load Whisper '{model_name}': {exc}"})
         sys.exit(1)
@@ -101,22 +103,23 @@ def main() -> None:
                 emit({"ok": False, "error": "Missing audio_base64", "request_id": request_id})
                 continue
 
-            audio_bytes = base64.b64decode(audio_b64)
+            with track_runtime_foreground():
+                audio_bytes = base64.b64decode(audio_b64)
 
-            # Write audio to a temporary WAV file and transcribe.
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-                tmp.write(audio_bytes)
-                tmp_path = tmp.name
+                # Write audio to a temporary WAV file and transcribe.
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                    tmp.write(audio_bytes)
+                    tmp_path = tmp.name
 
-            try:
-                result = model.transcribe(tmp_path, language="en", fp16=False)
-                transcript = str(result.get("text", "")).strip()
-                emit({"ok": True, "transcript": transcript, "request_id": request_id})
-            finally:
                 try:
-                    Path(tmp_path).unlink()
-                except OSError:
-                    pass
+                    result = model.transcribe(tmp_path, language="en", fp16=False)
+                    transcript = str(result.get("text", "")).strip()
+                    emit({"ok": True, "transcript": transcript, "request_id": request_id})
+                finally:
+                    try:
+                        Path(tmp_path).unlink()
+                    except OSError:
+                        pass
 
         except Exception as exc:
             emit({**bridge_error_response(exc), "request_id": request_id})

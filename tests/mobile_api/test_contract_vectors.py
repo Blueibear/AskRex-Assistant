@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.check_speech_contract_vectors import CONTRACT_VERSION
 from tests.mobile_api.conftest import (
     auth_header,
     create_user,
@@ -43,11 +44,88 @@ def _assert_snake_case_keys(value, path: str = "$") -> None:
             _assert_snake_case_keys(child, f"{path}[{index}]")
 
 
+def _assert_mobile_speech_keys(value: dict) -> None:
+    """The shared vector matches the mobile client's historical field casing."""
+    assert set(value) == {
+        "request_id",
+        "transcript",
+        "response",
+        "status",
+        "toolUsed",
+        "ttsBase64",
+    }
+
+
 class TestVectorHygiene:
     def test_every_wire_key_is_snake_case(self, vectors) -> None:
-        """camelCase drift anywhere in the contract fails here."""
-        _assert_snake_case_keys(vectors["http"])
+        """Only the established mobile speech fields are camelCase."""
+        http = dict(vectors["http"])
+        voice_response = http.pop("voice_response")
+        _assert_snake_case_keys(http)
         _assert_snake_case_keys(vectors["websocket"])
+        _assert_mobile_speech_keys(voice_response)
+
+    def test_speech_vectors_match_the_published_s35_contract(self, vectors) -> None:
+        """Speech section is the explicitly published wire 2026-09-16.s35.1.
+
+        A voice turn is a conversational reply ("completed"); the action
+        vocabulary never applies to it.  Playback carries the producing voice
+        and the requested voice, and both speech vectors carry the same
+        published 48-byte silent WAV.
+        """
+        import base64
+        import hashlib
+
+        voice_response = vectors["http"]["voice_response"]
+        tts_response = vectors["http"]["tts_response"]
+        lineage = vectors["contract_lineage"]
+        assert lineage["speech_wire_contract_version"] == "2026-09-16.s35.1"
+        assert voice_response["status"] == vectors["statuses"]["voice_turn"] == "completed"
+        assert voice_response["toolUsed"] is None
+        assert set(tts_response) == {"request_id", "audio_url", "voice", "requested_voice"}
+        assert tts_response["voice"] and tts_response["requested_voice"]
+        mime, payload = tts_response["audio_url"].split(",", 1)
+        assert mime.startswith("data:audio/") and mime.endswith(";base64")
+        assert payload == voice_response["ttsBase64"]
+        audio = base64.b64decode(payload, validate=True)
+        assert len(audio) == 48
+        assert hashlib.sha256(audio).hexdigest() == lineage["speech_audio_vector_sha256"]
+        assert (
+            lineage["speech_audio_vector_sha256"]
+            == "93bef78ec2fb0694560ab8a8cb26c1d914799f6a11db73335d3e0f74ab3fc2ae"
+        )
+
+    def test_conversational_completed_is_distinct_from_action_verification(self, vectors) -> None:
+        statuses = vectors["statuses"]
+        assert statuses["normal_chat"] == "completed"
+        assert statuses["voice_turn"] == "completed"
+        # "completed" is also a truthful read-only action outcome, but a
+        # conversational reply may never use the mutation/uncertainty statuses.
+        for conversational in (statuses["normal_chat"], statuses["voice_turn"]):
+            assert conversational not in {"attempted", "verified", "failed", "needs_confirmation"}
+        assert "verified" in statuses["action_statuses"]
+
+    def test_combined_revision_preserves_both_lineages(self, vectors) -> None:
+        """323.7 security/session/attachment additions survive the S35 merge."""
+        lineage = vectors["contract_lineage"]
+        assert vectors["contract_version"] == CONTRACT_VERSION
+        assert lineage["owner"] == "backend"
+        assert lineage["merged_from"] == ["2026-09-25.323.7", "2026-09-16.s35.1"]
+        session = vectors["http"]["session_response"]
+        for key in (
+            "paired",
+            "device_id",
+            "grant_id",
+            "grant_version",
+            "desktop_id",
+            "scopes",
+            "strong_auth_at",
+        ):
+            assert key in session
+        assert vectors["http"]["capabilities_response"]["features"]["attachments"] is True
+        strong_auth = vectors["http"]["strong_auth"]
+        assert strong_auth["challenge_response"]["transcript_version"] == 2
+        assert strong_auth["home_command_response"]["approval_consumed"] is True
 
     def test_auth_frame_type_is_auth_not_authenticate(self, vectors) -> None:
         assert vectors["websocket"]["auth_frame"]["type"] == "auth"
@@ -66,6 +144,30 @@ class TestVectorHygiene:
         assert vectors["statuses"]["normal_chat"] == "completed"
         assert vectors["http"]["chat_response"]["status"] == "completed"
         assert vectors["websocket"]["message_done"]["status"] == "completed"
+
+    def test_attachment_contract_is_explicit_and_content_free(self, vectors) -> None:
+        attachment = vectors["http"]["attachments"]["upload_response"]["attachment"]
+        attachments = vectors["http"]["attachments"]
+        assert attachments["upload_path"] == "/mobile/attachments"
+        assert attachments["upload_fields"] == [
+            "conversation_id",
+            "attachment",
+        ]
+        assert attachments["chat_attachment_ids_max_count"] == 5
+        assert attachments["chat_attachment_ids_overflow"] == {
+            "http_status": 413,
+            "error_code": "PAYLOAD_TOO_LARGE",
+        }
+        assert set(attachment) == {
+            "attachment_id",
+            "conversation_id",
+            "filename",
+            "media_type",
+            "size_bytes",
+        }
+        assert "path" not in attachment
+        assert vectors["http"]["chat_request"]["attachment_ids"] == []
+        assert vectors["http"]["chat_response"]["attachments"] == []
 
     def test_close_codes(self, vectors) -> None:
         from rex.mobile_api import websocket as ws
@@ -240,6 +342,71 @@ class TestLiveResponseConformance:
         assert response.status_code == 200
         assert set(response.get_json().keys()) == set(vectors["http"]["voice_response"].keys())
 
+    def test_limits_bind_backend_tts_size_to_the_native_receive_cap(self, vectors) -> None:
+        """R4: the largest backend TTS payload fits the mobile pinned transport."""
+        from rex.mobile_api.voice import MAX_TTS_AUDIO_BYTES
+
+        limits = vectors["http"]["limits"]
+        assert limits["tts_max_audio_bytes"] == MAX_TTS_AUDIO_BYTES
+        assert limits["tts_max_base64_bytes"] == 4 * ((MAX_TTS_AUDIO_BYTES + 2) // 3)
+        assert limits["native_max_response_bytes"] >= (
+            limits["tts_max_base64_bytes"] + limits["json_metadata_allowance_bytes"]
+        )
+
+    def test_captured_responses_match_the_live_gateway(self, client, services, vectors) -> None:
+        """The fixture's captured_responses are what the backend actually returns.
+
+        Mobile runs its production parsers over this section, so this is the
+        backend half of the cross-repository response test.  To regenerate after
+        an intentional change, run
+        ``python scripts/check_speech_contract_vectors.py --update-captured``.
+        """
+        import os
+
+        from tests.mobile_api.contract_capture import capture_contract_responses
+
+        captured = capture_contract_responses(client, services, vectors)
+        output = os.environ.get("ASKREX_CONTRACT_CAPTURE_OUTPUT")
+        if output:
+            # Explicit developer capture into an untracked path; never the fixture.
+            Path(output).write_text(json.dumps(captured, indent=2) + "\n", encoding="utf-8")
+            return
+        assert captured == vectors["captured_responses"]
+
+    def test_captured_workflow_reviews_match_gateway(self, client, services, vectors) -> None:
+        import os
+
+        from tests.mobile_api.contract_capture import capture_workflow_reviews
+
+        owner = create_user("james", "pw-123456")
+        tokens = paired_login_tokens(
+            client, "james", "pw-123456", scopes=["tasks.read", "approvals.read", "workflows.read"]
+        )
+        captured = capture_workflow_reviews(
+            client, services, vectors["http"], owner, auth_header(tokens["access_token"])
+        )
+        output = os.environ.get("ASKREX_CONTRACT_CAPTURE_OUTPUT")
+        if output:
+            Path(output).write_text(json.dumps(captured, indent=2) + "\n", encoding="utf-8")
+            return
+        assert captured == {key: vectors["captured_responses"][key] for key in captured}
+
+    def test_captured_speech_and_chat_statuses_stay_conversational(self, vectors) -> None:
+        """A voice turn and a chat reply are "completed", never action statuses."""
+        captured = vectors["captured_responses"]
+        action_statuses = set(vectors["statuses"]["action_statuses"]) - {"completed"}
+        assert captured["voice_upload"]["body"]["status"] == vectors["statuses"]["voice_turn"]
+        assert vectors["statuses"]["voice_turn"] == "completed"
+        assert captured["chat_http"]["body"]["status"] == "completed"
+        assert captured["chat_websocket"]["frames"][-1]["status"] == "completed"
+        assert captured["voice_upload"]["body"]["status"] not in action_statuses
+        assert set(captured["tts_playback"]["body"]) == {
+            "request_id",
+            "audio_url",
+            "voice",
+            "requested_voice",
+        }
+
     def test_capabilities_conform_and_unimplemented_stay_false(self, client, vectors) -> None:
         response = client.get("/mobile/capabilities")
         body = response.get_json()
@@ -247,5 +414,46 @@ class TestLiveResponseConformance:
         assert set(body.keys()) == set(vector.keys())
         assert set(body["features"].keys()) == set(vector["features"].keys())
         assert body["api_version"] == vectors["api_version"]
-        for feature in ("live_voice", "notifications", "approvals", "home_assistant"):
+        for feature in ("live_voice", "approvals", "home_assistant"):
             assert body["features"][feature] is False
+        # combined.5: the owner-scoped inbox is a real server path.
+        assert body["features"]["notifications"] is True
+        assert vector["features"]["notifications"] is True
+        assert body["features"]["approval_reviews"] is True
+        assert vector["features"]["approval_reviews"] is True
+
+    def test_notification_inbox_responses_conform_to_vector(
+        self, client, vectors, services, tmp_path
+    ):
+        from datetime import UTC, datetime
+
+        from rex.notifications.models import Notification, NotificationStore
+        from tests.mobile_api.conftest import auth_header, create_user, paired_login_tokens
+
+        contract = vectors["http"]["notifications"]
+        example = contract["list_response"]["notifications"][0]
+        services.notifications_db_path = tmp_path / "notifications.db"
+        owner = create_user("james", "correct-horse")
+        NotificationStore(services.notifications_db_path, owner_user_id=owner).add(
+            Notification(
+                id=example["id"],
+                title=example["title"],
+                body=example["body"],
+                source="system",
+                priority="high",
+                created_at=datetime(2026, 11, 22, 12, tzinfo=UTC),
+            )
+        )
+        tokens = paired_login_tokens(
+            client, "james", "correct-horse", scopes=[contract["required_scope"]]
+        )
+        headers = auth_header(tokens["access_token"])
+        listed = client.get(contract["list_path"], headers=headers)
+        assert listed.get_json() == contract["list_response"]
+        assert set(contract["type_values"]) >= {example["type"]}
+        read = client.post(contract["read_path"], json=contract["read_request"], headers=headers)
+        assert read.get_json() == contract["read_response"]
+        bad = client.get(
+            f"{contract['list_path']}?limit={contract['max_limit'] + 1}", headers=headers
+        )
+        assert bad.status_code == contract["errors"]["invalid_cursor_or_limit"]["status"]

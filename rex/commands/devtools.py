@@ -273,6 +273,12 @@ def cmd_gh(args: argparse.Namespace) -> int:
     if subcommand == "issue-create":
         try:
             labels = args.labels.split(",") if args.labels else None
+            if getattr(args, "dry_run", False):
+                return _print_github_preview(
+                    service.preview_create_issue(
+                        args.repo, args.title, args.body, labels, user_id=_preview_user(args)
+                    )
+                )
             issue = service.create_issue(args.repo, args.title, args.body, labels)
 
             print("Issue created successfully!")
@@ -288,6 +294,17 @@ def cmd_gh(args: argparse.Namespace) -> int:
 
     if subcommand == "pr-create":
         try:
+            if getattr(args, "dry_run", False):
+                return _print_github_preview(
+                    service.preview_create_pr(
+                        args.repo,
+                        args.head,
+                        args.base,
+                        args.title,
+                        args.body,
+                        user_id=_preview_user(args),
+                    )
+                )
             pr = service.create_pr(
                 args.repo,
                 args.head,
@@ -309,6 +326,39 @@ def cmd_gh(args: argparse.Namespace) -> int:
 
     print("Unknown gh subcommand. Use 'rex gh --help'")
     return 1
+
+
+def _preview_user(args: argparse.Namespace) -> str:
+    """The profile a dry run evaluates for (``--user``, else the active profile)."""
+    from rex.identity import resolve_entrypoint_user_id
+
+    return resolve_entrypoint_user_id(explicit_user=getattr(args, "user", None))
+
+
+def _print_github_preview(preview: object) -> int:
+    """Print a content-free dry-run summary.
+
+    Exit status: 0 allowed, 2 needs human approval, 1 denied.
+    """
+    import json
+
+    summary = preview.summary()  # type: ignore[attr-defined]
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return {"allow": 0, "require_approval": 2}.get(str(summary["decision"]), 1)
+
+
+def _add_github_dry_run_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Check the write against current grants and policy and show what would need "
+            "approval, without a credential, network call or approval use"
+        ),
+    )
+    parser.add_argument(
+        "--user", type=str, default=None, help="Profile the dry run is evaluated for"
+    )
 
 
 def cmd_code(args: argparse.Namespace) -> int:
@@ -553,6 +603,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     gh_issue_create.add_argument("--title", type=str, required=True, help="Issue title")
     gh_issue_create.add_argument("--body", type=str, required=True, help="Issue body")
     gh_issue_create.add_argument("--labels", type=str, help="Comma-separated list of labels")
+    _add_github_dry_run_arguments(gh_issue_create)
     gh_issue_create.set_defaults(func=_cli().cmd_gh, gh_command="issue-create")
 
     gh_pr_create = gh_subparsers.add_parser(
@@ -565,6 +616,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     gh_pr_create.add_argument("--base", type=str, required=True, help="Base branch")
     gh_pr_create.add_argument("--title", type=str, required=True, help="PR title")
     gh_pr_create.add_argument("--body", type=str, required=True, help="PR body")
+    _add_github_dry_run_arguments(gh_pr_create)
     gh_pr_create.set_defaults(func=_cli().cmd_gh, gh_command="pr-create")
 
     gh_parser.set_defaults(func=_cli().cmd_gh, gh_command="repos")

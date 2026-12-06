@@ -15,6 +15,7 @@ from rex.output_routing.runtime import get_output_routing_service
 from .models import AlarmRecord, TimerRecord
 from .parser import Action, TimekeepingCommand, parse_timekeeping_command
 from .runtime import ensure_timekeeping_runtime, get_timekeeping_service
+from .voice_selection import current_voice_timer_selection
 
 _MUTATION_ACTIONS = {
     "create_timer",
@@ -33,6 +34,65 @@ _MUTATION_ACTIONS = {
 }
 _READ_ACTIONS = {"list_timers", "query_timer", "list_alarms", "query_alarm_route"}
 _ACTIVE_REF_TTL_SECONDS = 300.0
+_CLARIFICATION_NAME_LIMIT = 4
+_CLARIFICATION_NAME_CHARS = 40
+
+
+class TimekeepingAmbiguityError(ValueError):
+    """More than one of the owner's records matches; nothing was changed.
+
+    Carries only the bounded display names of the requesting owner's matching
+    records so a caller can ask which one was meant instead of guessing.
+    """
+
+    def __init__(self, record_type: str, records: list[TimerRecord] | list[AlarmRecord]) -> None:
+        super().__init__(
+            f"Multiple {record_type}s match. Use the {record_type} name or ID to choose one"
+        )
+        self.record_type = record_type
+        self.records = tuple(records) if len(records) <= _CLARIFICATION_NAME_LIMIT else ()
+        distinct: dict[str, str] = {}
+        for record in records:
+            if record.name and record.name.strip():
+                distinct.setdefault(record.name.strip().casefold(), record.name.strip())
+        named = sorted(distinct.values(), key=str.casefold)
+        self.names = tuple(name[:_CLARIFICATION_NAME_CHARS] for name in named)
+        self.unnamed = sum(1 for record in records if not (record.name and record.name.strip()))
+        self.total = len(records)
+
+
+def clarification_question(
+    record_type: str, names: tuple[str, ...], unnamed: int, total: int | None = None
+) -> str:
+    """Ask the owner which of their matching timers or alarms they meant.
+
+    Names are offered only when they can tell the matches apart; duplicate
+    names or too many matches get a count instead of an unanswerable list.
+    """
+    count = len(names) + unnamed if total is None else total
+    options = list(names)
+    if unnamed == 1:
+        options.append(f"an unnamed {record_type}")
+    elif unnamed > 1:
+        options.append(f"one of {unnamed} unnamed {record_type}s")
+    duplicated = len(names) + unnamed < count
+    if not options or duplicated or len(names) > _CLARIFICATION_NAME_LIMIT:
+        return f"Which {record_type} do you mean? You have {count} matching {record_type}s."
+    if len(options) == 1:
+        return f"Which {record_type} do you mean: {options[0]}?"
+    return f"Which {record_type} do you mean: {', '.join(options[:-1])} or {options[-1]}?"
+
+
+def _ambiguity_output(exc: TimekeepingAmbiguityError) -> dict[str, Any]:
+    """A truthful, non-mutating outcome: the owner must choose before any change."""
+    return {
+        "status": "failed",
+        "detail": str(exc),
+        "clarification": {
+            "record_type": exc.record_type,
+            "question": clarification_question(exc.record_type, exc.names, exc.unnamed, exc.total),
+        },
+    }
 
 
 def resolve_user_timezone(user_id: str) -> str:
@@ -105,13 +165,12 @@ def _command_from_request(
     return command
 
 
-def _timer_payload(record: TimerRecord) -> dict[str, Any]:
-    service = get_timekeeping_service()
+def _timer_payload(record: TimerRecord, *, now: datetime) -> dict[str, Any]:
     return {
         "timer_id": record.timer_id,
         "name": record.name,
         "status": record.status,
-        "remaining_seconds": service.remaining_seconds(record.timer_id, record.user_id),
+        "remaining_seconds": record.remaining_seconds(now),
         "deadline_at": record.deadline_at.isoformat() if record.deadline_at else None,
         "output_target_id": record.output_target_id,
     }
@@ -217,7 +276,7 @@ def _require_one_timer(user_id: str, reference: str | None, statuses: set[str]) 
     if not matches:
         raise ValueError("No matching timer was found for this user")
     if len(matches) > 1:
-        raise ValueError("Multiple timers match. Use the timer name or ID to choose one")
+        raise TimekeepingAmbiguityError("timer", matches)
     return matches[0]
 
 
@@ -226,7 +285,7 @@ def _require_one_alarm(user_id: str, reference: str | None, statuses: set[str]) 
     if not matches:
         raise ValueError("No matching alarm was found for this user")
     if len(matches) > 1:
-        raise ValueError("Multiple alarms match. Use the alarm name or ID to choose one")
+        raise TimekeepingAmbiguityError("alarm", matches)
     return matches[0]
 
 
@@ -248,7 +307,9 @@ def timekeeping_read(
         raise ValueError("This request changes a timer or alarm; use timekeeping_manage")
     service = get_timekeeping_service()
     if command.action == "list_timers":
-        return {"timers": [_timer_payload(record) for record in service.list_timers(owner)]}
+        timers = service.list_timers(owner)
+        now = service.now_utc()
+        return {"timers": [_timer_payload(record, now=now) for record in timers]}
     if command.action == "list_alarms":
         records = [
             record
@@ -271,14 +332,22 @@ def timekeeping_read(
     matches = _matching_timers(owner, command.reference, {"active", "paused"})
     if not matches:
         return {"found": False, "details": "No matching active timer was found."}
+    now = service.now_utc()
     if len(matches) > 1:
+        ambiguity = TimekeepingAmbiguityError("timer", matches)
         return {
             "ambiguous": True,
             "message": "Multiple timers match. Choose one by name or ID.",
-            "matches": [_timer_payload(record) for record in matches],
+            "matches": [_timer_payload(record, now=now) for record in matches],
+            "clarification": {
+                "record_type": "timer",
+                "question": clarification_question(
+                    "timer", ambiguity.names, ambiguity.unnamed, ambiguity.total
+                ),
+            },
         }
     _publish_timekeeping_ref(matches[0])
-    return {"found": True, "timer": _timer_payload(matches[0])}
+    return {"found": True, "timer": _timer_payload(matches[0], now=now)}
 
 
 def _mutation_output(
@@ -286,7 +355,11 @@ def _mutation_output(
 ) -> dict[str, Any]:
     dumped = record.model_dump(mode="json")
     record_id = record.timer_id if isinstance(record, TimerRecord) else record.alarm_id
-    payload = _timer_payload(record) if isinstance(record, TimerRecord) else _alarm_payload(record)
+    payload = (
+        _timer_payload(record, now=get_timekeeping_service().now_utc())
+        if isinstance(record, TimerRecord)
+        else _alarm_payload(record)
+    )
     return {
         "record_type": record_type,
         "record_id": record_id,
@@ -353,6 +426,21 @@ def timekeeping_manage(
     )
     if command.action not in _MUTATION_ACTIONS:
         raise ValueError("This request only reads timer/alarm state; use timekeeping_read")
+    selection = current_voice_timer_selection.get()
+    selected_id: str | None = None
+    if selection is not None:
+        chosen = selection.selected
+        expected_name = chosen.name if chosen is not None else None
+        if (
+            not selection.is_current(owner)
+            or command.action != f"{selection.action}_timer"
+            or command.reference != expected_name
+        ):
+            return {"status": "failed", "code": "timer_selection_expired"}
+        if chosen is not None:
+            selected_id = selection.choices.get(chosen.name)
+            if selected_id is None:
+                return {"status": "failed", "code": "timer_selection_expired"}
     ensure_timekeeping_runtime()
     service = get_timekeeping_service()
 
@@ -365,6 +453,7 @@ def timekeeping_manage(
             command.duration_seconds,
             name=command.reference,
             output_target_id=output_target_id,
+            unique_name=True,
         )
         return _mutation_output(
             "timer", record, "status", "name", "deadline_at", "output_target_id"
@@ -384,18 +473,43 @@ def timekeeping_manage(
             "rename_timer": {"active", "paused"},
             "adjust_timer": {"active", "paused"},
         }[command.action]
-        timer_record = _require_one_timer(owner, command.reference, statuses)
+        if selection is not None and selected_id is not None:
+            timer_record = service.get_timer(selected_id, owner)
+            if (
+                timer_record is None
+                or timer_record.status not in statuses
+                or (timer_record.name or "").lower() != command.reference
+                or not selection.is_current(owner)
+            ):
+                return {"status": "failed", "code": "timer_selection_expired"}
+        else:
+            try:
+                timer_record = _require_one_timer(owner, command.reference, statuses)
+            except TimekeepingAmbiguityError as exc:
+                output = _ambiguity_output(exc)
+                if selection is not None:
+                    selection.offer(
+                        [record for record in exc.records if isinstance(record, TimerRecord)],
+                        output["clarification"]["question"],
+                    )
+                return output
+            if selection is not None and not selection.is_current(owner):
+                return {"status": "failed", "code": "timer_selection_expired"}
         if command.action == "pause_timer":
             updated = service.pause_timer(timer_record.timer_id, owner)
         elif command.action == "resume_timer":
             updated = service.resume_timer(timer_record.timer_id, owner)
         elif command.action == "cancel_timer":
-            service.cancel_timer(timer_record.timer_id, owner)
+            canceled = service.cancel_timer(timer_record.timer_id, owner)
+            if selection is not None and not canceled:
+                return {"status": "failed", "code": "timer_selection_expired"}
             updated = service.get_timer(timer_record.timer_id, owner)
         elif command.action == "rename_timer":
             if not command.new_name:
                 raise ValueError("new timer name is required")
-            updated = service.rename_timer(timer_record.timer_id, owner, command.new_name)
+            updated = service.rename_timer(
+                timer_record.timer_id, owner, command.new_name, unique_name=True
+            )
         else:
             if command.delta_seconds is None:
                 raise ValueError("timer adjustment is required")
@@ -418,6 +532,7 @@ def timekeeping_manage(
             weekdays=command.weekdays,
             name=command.reference,
             output_target_id=output_target_id,
+            unique_name=True,
         )
         return _mutation_output(
             "alarm", alarm_record, "status", "enabled", "name", "next_fire_at", "output_target_id"
@@ -431,7 +546,10 @@ def timekeeping_manage(
         "disable_alarm": {"active", "ringing"},
         "cancel_alarm": {"active", "ringing"},
     }
-    alarm_record = _require_one_alarm(owner, command.reference, alarm_statuses[command.action])
+    try:
+        alarm_record = _require_one_alarm(owner, command.reference, alarm_statuses[command.action])
+    except TimekeepingAmbiguityError as exc:
+        return _ambiguity_output(exc)
     if command.action == "edit_alarm":
         updated_alarm = service.edit_alarm(
             alarm_record.alarm_id,
@@ -441,6 +559,7 @@ def timekeeping_manage(
             local_date=command.alarm_date,
             weekdays=tuple(weekdays) if weekdays is not None else None,
             name=command.new_name,
+            unique_name=True,
         )
     elif command.action == "snooze_alarm":
         updated_alarm = service.snooze_alarm(
@@ -514,6 +633,8 @@ def verify_timekeeping_mutation(args: dict[str, Any], output: Any) -> bool:
 
 
 __all__ = [
+    "TimekeepingAmbiguityError",
+    "clarification_question",
     "resolve_user_timezone",
     "timekeeping_manage",
     "timekeeping_read",

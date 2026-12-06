@@ -117,9 +117,9 @@ class TurnEventStream:
             try:
                 observer(event)
             except Exception:
-                logger.exception(
-                    "Turn event observer failed for turn %s sequence %s",
-                    event.turn_id,
+                logger.warning(
+                    "Turn event observer failed for %s at sequence %s",
+                    event.kind.value,
                     event.sequence,
                 )
         return event

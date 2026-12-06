@@ -262,6 +262,9 @@ export function registerVoiceHandlers(session: ElectronSessionIdentity): void {
       microphone_label: microphoneLabel ?? null
     })
 
+    // A packaged bridge must not inherit arbitrary user-site modules.  The
+    // managed runtime contains the bridge dependencies, so isolated mode is
+    // both sufficient and required for the installed voice path.
     const bridgeArgs = app.isPackaged
       ? ['-I', scriptPath, '--user', session.userId]
       : [scriptPath, '--user', session.userId]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,8 @@ from rex.background.core_server import CoreEndpoint
 from rex.background.paths import BackgroundPaths
 from rex.background.types import HealthState
 from rex.background.voice_agent import build_voice_agent, run_voice_agent
+from rex.runtime.foreground import ForegroundActivity
+from rex.voice.loop import VoiceLoop
 
 
 class _FakeLoop:
@@ -73,6 +76,137 @@ def test_voice_agent_builds_canonical_loop_with_core_proxy(
     assert proxy._origin_device_id == "office-rex"
     assert proxy._resolve_user_id() == "cole"
     assert captured["activation_mode"] == "wake-word"
+    assert captured["foreground"] is None
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_foreground_voice_agent_tracks_accepted_interaction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cancel: bool
+) -> None:
+    from rex.runtime.foreground import foreground_to_thread
+
+    np = pytest.importorskip("numpy")
+    paths = BackgroundPaths.from_runtime_root(tmp_path)
+    _patch_core(monkeypatch, paths.core_endpoint_file)
+    observer = ForegroundActivity(paths.state_dir)
+    release_worker = threading.Event()
+    completed_stages: list[str] = []
+
+    async def exercise() -> None:
+        idle_listener = asyncio.Event()
+        accept_interaction = asyncio.Event()
+        playback_started = asyncio.Event()
+        running_loop = asyncio.get_running_loop()
+        audio = np.ones(16, dtype=np.float32)
+
+        class WakeListener:
+            async def listen(self, source):
+                idle_listener.set()
+                await accept_interaction.wait()
+                yield await source()
+
+        class Assistant:
+            async def generate_reply(self, _text, *, voice_mode):
+                assert voice_mode
+                assert observer.capture_idle() is None
+                completed_stages.append("assistant")
+                return "Synthetic reply."
+
+        async def detect():
+            return audio
+
+        async def record():
+            assert observer.capture_idle() is None
+            completed_stages.append("capture")
+            return audio
+
+        async def transcribe(_audio):
+            assert observer.capture_idle() is None
+            completed_stages.append("stt")
+            return "Summarize the current system status."
+
+        def play() -> None:
+            running_loop.call_soon_threadsafe(playback_started.set)
+            if not release_worker.wait(timeout=3):
+                raise TimeoutError("Test playback was not released")
+            completed_stages.append("playback")
+            if cancel:
+                raise RuntimeError("Synthetic detached worker failure")
+
+        async def speak(_text):
+            await foreground_to_thread(play)
+
+        def build(_assistant, *, foreground=None, **_kwargs):
+            return VoiceLoop(
+                Assistant(),
+                wake_listener=WakeListener(),
+                detection_source=detect,
+                record_phrase=record,
+                transcribe=transcribe,
+                speak=speak,
+                foreground=foreground,
+                post_interaction_cooldown=0,
+            )
+
+        monkeypatch.setattr("rex.background.voice_agent.build_voice_loop", build)
+        task = asyncio.create_task(run_voice_agent("james", paths, track_foreground=True))
+        try:
+            await asyncio.wait_for(idle_listener.wait(), 2)
+            idle_before_wake = observer.capture_idle()
+            assert idle_before_wake is not None
+            accept_interaction.set()
+            await asyncio.wait_for(playback_started.wait(), 2)
+            assert not idle_before_wake()
+            assert observer.capture_idle() is None
+            assert completed_stages == ["capture", "stt", "assistant"]
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)
+                assert observer.capture_idle() is None
+            release_worker.set()
+            if not cancel:
+                assert (await asyncio.wait_for(task, 2)).state is HealthState.STOPPED
+            async with asyncio.timeout(2):
+                while observer.capture_idle() is None:
+                    await asyncio.sleep(0.01)
+            assert completed_stages == ["capture", "stt", "assistant", "playback"]
+        finally:
+            release_worker.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+def test_cancelling_voice_agent_cancels_running_loop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    paths = BackgroundPaths.from_runtime_root(tmp_path)
+    _patch_core(monkeypatch, paths.core_endpoint_file)
+
+    async def exercise() -> None:
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        class Loop:
+            async def run(self) -> None:
+                started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    stopped.set()
+
+        monkeypatch.setattr("rex.background.voice_agent.build_voice_loop", lambda *_a, **_k: Loop())
+        task = asyncio.create_task(run_voice_agent("james", paths))
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert stopped.is_set()
+
+    asyncio.run(exercise())
 
 
 def test_voice_agent_defaults_to_wake_word_without_loading_local_assistant(
@@ -160,6 +294,56 @@ def test_audio_startup_failures_are_content_free_and_do_not_mutate_core_state(
         assert paths.core_endpoint_file.exists()
         stored = json.loads(paths.core_endpoint_file.read_text(encoding="utf-8"))
         assert stored == original
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("detail_code", "expected_state"),
+    [
+        ("microphone_unavailable", HealthState.UNAVAILABLE),
+        ("speaker_unavailable", HealthState.UNAVAILABLE),
+    ],
+)
+def test_runtime_audio_loss_publishes_content_free_terminal_health(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    detail_code: str,
+    expected_state: HealthState,
+) -> None:
+    async def _run() -> None:
+        paths = BackgroundPaths.from_runtime_root(tmp_path)
+        _patch_core(monkeypatch, paths.core_endpoint_file)
+
+        class _DiagnosticLoop:
+            async def run(self) -> None:
+                callback = captured.get("diagnostic_callback")
+                assert callable(callback)
+                callback(
+                    {
+                        "code": detail_code,
+                        "error": "private device path and user detail",
+                        "user_message": "private replacement hint",
+                    }
+                )
+
+        captured: dict[str, object] = {}
+
+        def _build(_assistant, **kwargs):
+            captured.update(kwargs)
+            return _DiagnosticLoop()
+
+        monkeypatch.setattr("rex.background.voice_agent.build_voice_loop", _build)
+        health = await run_voice_agent("james", paths)
+
+        assert health.state is expected_state
+        assert health.detail_code == detail_code
+        payload = json.loads(paths.voice_agent_health_file.read_text(encoding="utf-8"))
+        assert payload["state"] == expected_state.value
+        assert payload["detail_code"] == detail_code
+        serialized = json.dumps(payload)
+        assert "private" not in serialized
+        assert "user_message" not in serialized
 
     asyncio.run(_run())
 

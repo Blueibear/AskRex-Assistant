@@ -21,26 +21,36 @@ Configuration (in ``config/rex_config.json``):
 - An absolute or project-relative file path ending in ``.ics``
 - An ``https://`` URL pointing to an ICS feed
 
-When ``source`` is a URL, the feed is fetched with ``requests.get``
-(already a project dependency) using ``url_timeout`` seconds.
+HTTPS reads use one deadline for DNS and connection I/O, connect directly to
+validated addresses, verify the original hostname, and refuse redirects.
+Credentials embedded in the URL and ambient HTTP settings are refused.
+Local and HTTPS feeds are limited to 4 MiB of UTF-8 calendar data.
 """
 
 from __future__ import annotations
 
 import logging
-import socket
-from ipaddress import ip_address
+import os
+import stat
+from collections.abc import Callable
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import urlparse
 
 from rex.calendar_backends.base import CalendarBackend
+from rex.calendar_backends.https_feed import (
+    CalendarReadRetired,
+    CalendarSourceError,
+    read_https_feed,
+)
 from rex.calendar_backends.ics_parser import parse_ics
 from rex.calendar_service import CalendarEvent
+from rex.file_transactions import is_redirected_path
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = 15  # seconds
-_ALLOWED_URL_SCHEMES = {"https"}
+_MAX_FEED_BYTES = 4 * 1024 * 1024
 
 
 class ICSCalendarBackend(CalendarBackend):
@@ -50,7 +60,7 @@ class ICSCalendarBackend(CalendarBackend):
         self,
         *,
         source: str,
-        url_timeout: int = _DEFAULT_TIMEOUT,
+        url_timeout: float = _DEFAULT_TIMEOUT,
     ) -> None:
         """
         Args:
@@ -68,14 +78,11 @@ class ICSCalendarBackend(CalendarBackend):
             text = self._read_source()
             self._events = parse_ics(text)
             self._connected = True
-            logger.info(
-                "ICS backend connected: %d event(s) from %s",
-                len(self._events),
-                self._source_label,
-            )
+            logger.info("ICS backend connected: %d event(s)", len(self._events))
             return True
         except Exception as exc:
-            logger.error("ICS backend connect failed: %s", exc)
+            logger.error("ICS backend connect failed (%s)", type(exc).__name__)
+            self._events = None
             self._connected = False
             return False
 
@@ -107,9 +114,11 @@ class ICSCalendarBackend(CalendarBackend):
             events = parse_ics(text)
             return True, f"OK: parsed {len(events)} event(s)"
         except FileNotFoundError:
-            return False, f"ICS file not found: {self._source}"
-        except Exception as exc:
+            return False, "ICS file not found"
+        except CalendarSourceError as exc:
             return False, str(exc)
+        except Exception:
+            return False, "Could not read the ICS source"
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -121,13 +130,6 @@ class ICSCalendarBackend(CalendarBackend):
             return False
         parsed = urlparse(self._source)
         return bool(parsed.scheme)
-
-    @property
-    def _source_label(self) -> str:
-        if self._is_url:
-            safe = _sanitize_url_for_logs(self._source)
-            return f"URL ({safe})"
-        return f"file ({self._source})"
 
     def _read_source(self) -> str:
         """Read the raw ICS text from the configured source."""
@@ -141,58 +143,76 @@ class ICSCalendarBackend(CalendarBackend):
             # Resolve relative to project root
             project_root = Path(__file__).resolve().parent.parent.parent
             path = project_root / path
-        if not path.exists():
-            raise FileNotFoundError(f"ICS file not found: {path}")
-        return path.read_text(encoding="utf-8")
+        return _read_file(path)
 
     def _fetch_url(self) -> str:
         """Fetch ICS content from an HTTPS URL."""
-        import requests
+        content = read_https_feed(self._source, self._url_timeout, _MAX_FEED_BYTES)
+        return content.decode("utf-8-sig")
 
-        parsed = urlparse(self._source)
-        scheme = (parsed.scheme or "").lower()
-        if scheme not in _ALLOWED_URL_SCHEMES:
-            raise ValueError(f"Only HTTPS URLs are supported for ICS feeds (got scheme: {scheme})")
-        _validate_remote_host(parsed.hostname)
 
-        response = requests.get(
-            self._source,
-            timeout=self._url_timeout,
-            headers={"Accept": "text/calendar, text/plain"},
-        )
-        response.raise_for_status()
-        return str(response.text)
+def scheduled_ics_path(source: str) -> Path:
+    """Validate the path form without opening or reading the calendar file."""
+    path = Path(source)
+    if not path.is_absolute() or ".." in path.parts or path.suffix.lower() != ".ics":
+        raise CalendarSourceError("Scheduled ICS requires an absolute local file path")
+    if os.name == "nt":
+        import ctypes
+
+        if (
+            not _looks_like_windows_path(path.anchor)
+            or ":" in str(path)[len(path.drive) :]
+            or ctypes.windll.kernel32.GetDriveTypeW(path.anchor) != 3  # DRIVE_FIXED
+        ):
+            raise CalendarSourceError("Scheduled ICS requires a fixed local disk")
+    return path
+
+
+def read_scheduled_ics_file(source: str, *, may_read: Callable[[], bool]) -> list[CalendarEvent]:
+    """Read an explicitly configured regular file from a local disk."""
+    path = scheduled_ics_path(source)
+    for part in (*reversed(path.parents), path):
+        if is_redirected_path(part):
+            raise CalendarSourceError("Scheduled ICS cannot follow redirected paths")
+    checked = path.lstat()
+    if not stat.S_ISREG(checked.st_mode):
+        raise CalendarSourceError("Scheduled ICS requires a regular file")
+    if not may_read():
+        return []
+    with path.open("rb") as opened:
+        if not os.path.samestat(checked, os.fstat(opened.fileno())) or any(
+            is_redirected_path(part) for part in (*reversed(path.parents), path)
+        ):
+            raise CalendarSourceError("Scheduled ICS file changed during open")
+        if not may_read():
+            return []
+        text = _read_ics(opened)
+    return parse_ics(text, for_notifications=True)
+
+
+def read_scheduled_ics_https(source: str, *, may_read: Callable[[], bool]) -> list[CalendarEvent]:
+    """Read the reviewed URL through the bounded foreground transport."""
+    try:
+        content = read_https_feed(source, _DEFAULT_TIMEOUT, _MAX_FEED_BYTES, may_read=may_read)
+    except CalendarReadRetired:
+        return []
+    return parse_ics(content.decode("utf-8-sig"), for_notifications=True)
+
+
+def _read_file(path: Path) -> str:
+    with path.open("rb") as source:
+        return _read_ics(source)
+
+
+def _read_ics(source: BinaryIO) -> str:
+    content = source.read(_MAX_FEED_BYTES + 1)
+    if len(content) > _MAX_FEED_BYTES:
+        raise CalendarSourceError("ICS source exceeds 4 MiB")
+    return content.decode("utf-8-sig")
 
 
 def _looks_like_windows_path(source: str) -> bool:
     return len(source) >= 3 and source[1] == ":" and source[2] in {"\\", "/"}
-
-
-def _sanitize_url_for_logs(source: str) -> str:
-    parsed = urlparse(source)
-    host = parsed.hostname or ""
-    port = f":{parsed.port}" if parsed.port else ""
-    path = parsed.path or ""
-    return f"{parsed.scheme}://{host}{port}{path}"
-
-
-def _validate_remote_host(hostname: str | None) -> None:
-    if not hostname:
-        raise ValueError("ICS URL is missing a hostname")
-
-    lowered = hostname.strip().lower()
-    if lowered in {"localhost", "localhost.localdomain"}:
-        raise ValueError("ICS URL host must not be localhost or local network")
-
-    try:
-        addresses = {ai[4][0] for ai in socket.getaddrinfo(hostname, None)}
-    except socket.gaierror as exc:
-        raise ValueError(f"Could not resolve ICS URL host: {hostname}") from exc
-
-    for addr in addresses:
-        ip = ip_address(addr)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
-            raise ValueError("ICS URL host resolves to a local or reserved address")
 
 
 __all__ = ["ICSCalendarBackend"]

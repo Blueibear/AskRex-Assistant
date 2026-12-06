@@ -15,6 +15,9 @@ import json
 from io import StringIO
 from unittest.mock import patch
 
+import pytest
+import requests
+
 MARKER = "s3cr3t-marker-should-never-leak"  # pragma: allowlist secret
 
 
@@ -127,3 +130,69 @@ def test_ha_mutation_bridge_never_leaks_exception_marker():
     assert MARKER not in serialized
     assert "traceback" not in result
     assert result["ok"] is False
+
+
+@pytest.mark.parametrize("method", ["post", "get"])
+@pytest.mark.parametrize("status_code", [302, 307, 308])
+def test_ha_mutation_bridge_rejects_redirects(method, status_code):
+    from rex.ha.configured import RequestsHAClient
+
+    client = RequestsHAClient(
+        "https://home.example", "synthetic-token", timeout=5.0, verify_ssl=True
+    )
+    response = requests.Response()
+    response.status_code = status_code
+    response.headers["Location"] = "https://other.example/changed"
+    response._content = b'{"state":"on"}'
+    with patch(f"rex.ha.configured.requests.{method}", return_value=response) as send:
+        with pytest.raises(requests.HTTPError, match="Home Assistant redirected"):
+            if method == "post":
+                client.call_service("light", "turn_on", {"entity_id": "light.test"})
+            else:
+                client.get_state("light.test")
+    send.assert_called_once()
+    assert send.call_args.kwargs["allow_redirects"] is False
+
+
+def test_home_connection_binding_pins_destination_credential_and_tls():
+    from dataclasses import replace
+
+    from rex.ha.configured import HAConnection
+
+    connection = HAConnection("https://home.example", "synthetic-token", 5.0, True)
+    binding = connection.digest()
+    assert len(binding) == 64
+    assert "synthetic-token" not in repr(connection)
+    assert replace(connection, timeout=2.0).digest() == binding
+    for changed in (
+        replace(connection, base_url="https://other.example"),
+        replace(connection, token="synthetic-replacement"),
+        replace(connection, verify_ssl=False),
+    ):
+        with pytest.raises(PermissionError, match="connection is no longer current"):
+            changed.mutation_service(expected_connection=binding)
+    assert connection.mutation_service(expected_connection=binding) is not None
+
+
+@pytest.mark.parametrize(
+    ("entity_id", "state", "accepted"),
+    [
+        ("light.test", "on", True),
+        ("light.different", "on", False),
+        (None, "on", False),
+        ("light.test", None, False),
+    ],
+)
+def test_home_state_readback_requires_the_requested_entity(entity_id, state, accepted):
+    from rex.ha.configured import RequestsHAClient
+
+    client = RequestsHAClient(
+        "https://home.example", "synthetic-token", timeout=5.0, verify_ssl=True
+    )
+    response = requests.Response()
+    response.status_code = 200
+    result = {"entity_id": entity_id, "state": state, "attributes": {}}
+    response._content = json.dumps(result).encode("utf-8")
+    with patch("rex.ha.configured.requests.get", return_value=response) as send:
+        assert client.get_state("light.test") == (result if accepted else None)
+    assert send.call_args.args == ("https://home.example/api/states/light.test",)

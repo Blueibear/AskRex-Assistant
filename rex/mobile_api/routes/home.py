@@ -12,6 +12,7 @@ from rex.mobile_api import errors as merr
 from rex.mobile_api.auth import require_mobile_auth, revalidate_principal
 from rex.mobile_api.authorization import ROUTE_SCOPES
 from rex.mobile_api.errors import MobileApiError
+from rex.mobile_api.routes.audit_history import record_home_outcome
 from rex.mobile_api.services import MobileApiServices
 from rex.mobile_api.strong_auth import StrongAuthError
 from rex.mobile_api.validation import parse_json_body, require_string_field
@@ -42,7 +43,8 @@ _MAX_ACTION_FIELD = 128
 def _translate_strong_auth_error(exc: StrongAuthError) -> MobileApiError:
     code = (
         merr.STRONG_AUTH_REQUIRED
-        if exc.reason in {"approval_required", "approval_expired", "approval_replayed"}
+        if exc.reason
+        in {"approval_required", "approval_expired", "approval_replayed", "presence_key_changed"}
         else merr.STRONG_AUTH_INVALID
     )
     return MobileApiError(code, str(exc), 403)
@@ -131,14 +133,13 @@ def _http_status_for_result(result: dict[str, Any]) -> int:
 def _load_home_entities() -> tuple[bool, list[dict[str, Any]]]:
     """Load the household HA entity inventory without exposing credentials."""
     from rex.config import load_config
-    from rex.ha.discovery import discover_devices, load_ignored_devices
+    from rex.ha.discovery import load_ignored_devices, read_devices
 
     config = load_config(reload=True)
-    configured = bool(config.ha_base_url and config.ha_token)
-    if not configured:
+    if not config.ha_base_url or not config.ha_token:
         return False, []
     ignored = set(load_ignored_devices())
-    entities = discover_devices(
+    entities = read_devices(
         config.ha_base_url,
         config.ha_token,
         verify_ssl=config.ha_verify_ssl,
@@ -252,7 +253,10 @@ def build_home_blueprint(services: MobileApiServices) -> Blueprint:
             ) from exc
         revalidate_principal(services, principal, required_scope=ROUTE_SCOPES["home.read"])
         projection = _project_home_entities(raw_entities)
-        return jsonify({"configured": configured, **projection}), 200
+        response = jsonify({"configured": configured, **projection})
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Vary"] = "Authorization"
+        return response
 
     @bp.post("/mobile/home/command")
     @require_mobile_auth(required_scope=ROUTE_SCOPES["home.control"])
@@ -278,6 +282,9 @@ def build_home_blueprint(services: MobileApiServices) -> Blueprint:
             action=action,
             user_id=principal.user_id,
             request_id=str(g.request_id),
+        )
+        record_home_outcome(
+            principal.user_id, result.get("status"), approval.risk_level, services.clock()
         )
         revalidate_principal(
             services,

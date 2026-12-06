@@ -173,7 +173,7 @@ class TestMemoryCLI:
         args.user = "alice"
         args.memory_command = "add"
         args.category = "secrets"
-        args.content = '{"api_key": "secret"}'
+        args.content = '{"api_key": "secret"}'  # pragma: allowlist secret
         args.ttl = None
         args.sensitive = True
 
@@ -244,6 +244,20 @@ class TestMemoryCLI:
         captured = capsys.readouterr()
         assert "weather" in captured.out
 
+    def test_memory_search_shows_direct_and_unrecorded_sources(self, tmp_path, capsys):
+        storage = tmp_path / "ltm.json"
+        ltm = LongTermMemory(storage_path=storage)
+        ltm.add_entry(category="facts", content={"creation_source": "cli", "text": "old record"})
+        set_long_term_memory(ltm, user_id="alice")
+
+        assert main(["memory", "add", "facts", '{"text": "new record"}', "--user", "alice"]) == 0
+        capsys.readouterr()
+        assert main(["memory", "search", "--user", "alice"]) == 0
+
+        output = capsys.readouterr().out
+        assert "  Source: Entered with the CLI" in output
+        assert "  Source: Unrecorded" in output
+
     def test_memory_search_by_category(self, tmp_path, capsys):
         """Test 'rex memory search' by category."""
         storage = tmp_path / "ltm.json"
@@ -272,7 +286,7 @@ class TestMemoryCLI:
         ltm = LongTermMemory(storage_path=storage)
         ltm.add_entry(
             category="secrets",
-            content={"password": "secret123"},
+            content={"password": "secret123"},  # pragma: allowlist secret
             sensitive=True,
         )
         set_long_term_memory(ltm, user_id="alice")
@@ -297,7 +311,7 @@ class TestMemoryCLI:
         ltm = LongTermMemory(storage_path=storage)
         ltm.add_entry(
             category="secrets",
-            content={"password": "secret123"},
+            content={"password": "secret123"},  # pragma: allowlist secret
             sensitive=True,
         )
         set_long_term_memory(ltm, user_id="alice")

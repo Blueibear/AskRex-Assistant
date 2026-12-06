@@ -60,6 +60,7 @@ class Tool:
     health: str = "unknown"
     enabled: bool = True
     examples: tuple[str, ...] = ()
+    procedure_version: str | None = None
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -90,6 +91,7 @@ class Tool:
             requires_identity=self.requires_identity,
             required_args=self.required_args,
             requires_config=tuple(self.requires_config),
+            procedure_version=self.procedure_version,
         )
 
 
@@ -362,7 +364,9 @@ def _web_search_handler(
     result = search_web(search_query, config=_runtime_config)
     if result is None:
         raise RuntimeError("web_search integration is not configured")
-    return result
+    from rex.evidence import web_search_retrieval_from_provider
+
+    return web_search_retrieval_from_provider(result)
 
 
 def _delegated_handler(tool_name: str) -> Callable[..., Any]:
@@ -430,6 +434,7 @@ def _build_default_registry(
         set_brightness,
         set_power_plan,
         set_volume,
+        verify_volume_mutation,
     )
 
     registry = ToolRegistry(capability_registry=capability_registry)
@@ -441,6 +446,7 @@ def _build_default_registry(
             capability_tags=["time", "clock", "date"],
             requires_config=[],
             handler=_time_now,
+            procedure_version="1",  # Bump when verified time_now behavior changes.
         )
     )
 
@@ -575,6 +581,7 @@ def _build_default_registry(
             operation="mutation",
             requires_identity=True,
             required_args=("domain", "service", "entity_id"),
+            procedure_version="1",  # Bump when reviewed light dispatch or readback changes.
         )
     )
 
@@ -625,6 +632,7 @@ def _build_default_registry(
             requires_config=[],
             required_permissions=("computer_control",),
             handler=get_cpu_usage,
+            requires_identity=True,
         )
     )
 
@@ -636,6 +644,7 @@ def _build_default_registry(
             requires_config=[],
             required_permissions=("computer_control",),
             handler=get_memory_usage,
+            requires_identity=True,
         )
     )
 
@@ -680,6 +689,7 @@ def _build_default_registry(
             requires_config=[],
             required_permissions=("computer_control",),
             handler=get_volume,
+            requires_identity=True,
         )
     )
 
@@ -694,7 +704,8 @@ def _build_default_registry(
             operation="mutation",
             requires_identity=True,
             required_args=("level",),
-            verifier=_verify_numeric_field("volume"),
+            input_schema={"level": "integer 0-100"},
+            verifier=verify_volume_mutation,
         )
     )
 

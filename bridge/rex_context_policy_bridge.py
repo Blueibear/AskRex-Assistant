@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from rex.context.privacy import ContextPrivacyService, get_context_privacy_service
-from rex.identity import validate_user_id
+from rex.identity import get_desktop_owner_snapshot, validate_user_id
 
 
 def _bound_user(payload: Mapping[str, Any], bound_user_id: str | None) -> str:
@@ -34,7 +34,12 @@ def _handle_get_state(
     payload: Mapping[str, Any], service: ContextPrivacyService, user_id: str
 ) -> dict[str, Any]:
     del payload
-    return {"ok": True, **service.get_state(user_id)}
+    return {
+        "ok": True,
+        **service.get_state(user_id),
+        "dreaming_consent": service.get_dreaming_consent(user_id),
+        "commute_destination_consents": service.get_commute_destination_consents(user_id),
+    }
 
 
 def _handle_source_context(
@@ -108,6 +113,57 @@ def _handle_proactive_assistance(
     return {"ok": True, "proactive_assistance": enabled}
 
 
+def _handle_dreaming_consent(
+    payload: Mapping[str, Any],
+    service: ContextPrivacyService,
+    user_id: str,
+    check_owner: Callable[[], None] | None,
+) -> dict[str, Any]:
+    enabled = service.set_dreaming_consent(
+        owner_user_id=user_id,
+        enabled=_bool(payload, "enabled"),
+        actor_user_id=user_id,
+        check_owner=check_owner,
+    )
+    return {"ok": True, "dreaming_consent": enabled}
+
+
+def _handle_commute_destination_consent(
+    payload: Mapping[str, Any], service: ContextPrivacyService, user_id: str
+) -> dict[str, Any]:
+    source_id = payload.get("source_id")
+    if not isinstance(source_id, str):
+        raise ValueError("A reviewed commute provider configuration is required")
+    enabled = service.set_commute_destination_consent(
+        owner_user_id=user_id,
+        actor_user_id=user_id,
+        source_id=source_id,
+        enabled=_bool(payload, "enabled"),
+    )
+    return {"ok": True, "commute_destination_consent": enabled}
+
+
+def _handle_contextual_daily_limit(
+    payload: Mapping[str, Any], service: ContextPrivacyService, user_id: str
+) -> dict[str, Any]:
+    limit = payload.get("limit")
+    if type(limit) is not int:
+        raise ValueError("limit must be an integer")
+    saved = service.set_contextual_daily_limit(
+        owner_user_id=user_id, actor_user_id=user_id, limit=limit
+    )
+    return {"ok": True, "contextual_daily_limit": saved}
+
+
+def _handle_dreaming_reset(
+    service: ContextPrivacyService, user_id: str, check_owner: Callable[[], None] | None
+) -> dict[str, Any]:
+    service.reset_dreaming_checkpoint(
+        owner_user_id=user_id, actor_user_id=user_id, check_owner=check_owner
+    )
+    return {"ok": True}
+
+
 _CommandHandler = Callable[[Mapping[str, Any], ContextPrivacyService, str], dict[str, Any]]
 _COMMAND_HANDLERS: dict[str, _CommandHandler] = {
     "get_state": _handle_get_state,
@@ -116,6 +172,8 @@ _COMMAND_HANDLERS: dict[str, _CommandHandler] = {
     "set_location_share": _handle_location_share,
     "update_upload_policy": _handle_upload_policy,
     "set_proactive_assistance": _handle_proactive_assistance,
+    "set_contextual_daily_limit": _handle_contextual_daily_limit,
+    "set_commute_destination_consent": _handle_commute_destination_consent,
 }
 
 
@@ -143,6 +201,29 @@ def handle_context_policy_request(
         command = payload.get("command")
         if not isinstance(command, str) or not command:
             raise ValueError("command is required")
+        if command in {"set_dreaming_consent", "reset_dreaming_checkpoint"}:
+            check_owner = None
+            if bound_user_id is None:
+                epoch = payload.get("selection_epoch")
+
+                def require_current_owner() -> None:
+                    if not isinstance(epoch, str) or get_desktop_owner_snapshot() != (
+                        user_id,
+                        epoch,
+                    ):
+                        raise PermissionError("The desktop owner selection is no longer current")
+
+                check_owner = require_current_owner
+                check_owner()
+            active_service = service or get_context_privacy_service()
+            body = (
+                _handle_dreaming_consent(payload, active_service, user_id, check_owner)
+                if command == "set_dreaming_consent"
+                else _handle_dreaming_reset(active_service, user_id, check_owner)
+            )
+            if check_owner is not None:
+                check_owner()
+            return body, 0
         body = _dispatch(
             command,
             payload,
@@ -152,6 +233,8 @@ def handle_context_policy_request(
         return body, 0
     except PermissionError:
         return {"ok": False, "error": "Privacy settings are user-bound."}, 1
+    except OSError:
+        return {"ok": False, "error": "Privacy settings could not be saved or read."}, 1
     except (KeyError, TypeError, ValueError) as exc:
         return {"ok": False, "error": str(exc)}, 1
 

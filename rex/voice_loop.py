@@ -162,7 +162,13 @@ async def _direct_smart_speaker_speak(
             None,
         )
     except Exception as exc:
-        logger.warning("Direct smart-speaker route discovery failed: %s", exc)
+        logger.warning(
+            "Direct smart-speaker route discovery failed",
+            extra={
+                "event": "smart_speaker_route_discovery_failed",
+                "error_code": type(exc).__name__,
+            },
+        )
         return False
     if speaker is None:
         return False
@@ -173,7 +179,10 @@ async def _direct_smart_speaker_speak(
             default_speaker=getattr(source_tts, "_default_speaker", None),
         )
     except Exception as exc:
-        logger.warning("Direct smart-speaker TTS setup failed: %s", exc)
+        logger.warning(
+            "Direct smart-speaker TTS setup failed",
+            extra={"event": "smart_speaker_tts_setup_failed", "error_code": type(exc).__name__},
+        )
         return False
     if getattr(dedicated_tts, "_provider", None) != "xtts":
         return False
@@ -198,7 +207,10 @@ async def _direct_smart_speaker_speak(
             speaker_wav=getattr(source_tts, "_default_speaker", None),
         )
     except Exception as exc:
-        logger.warning("Direct smart-speaker spoken delivery failed: %s", exc)
+        logger.warning(
+            "Direct smart-speaker spoken delivery failed",
+            extra={"event": "smart_speaker_delivery_failed", "error_code": type(exc).__name__},
+        )
         return False
 
     path_used = metrics.get("path_used") if isinstance(metrics, dict) else None
@@ -214,6 +226,7 @@ def build_voice_loop(assistant, *args: Any, **kwargs: Any) -> VoiceLoop:
         return loop
 
     original_speak = loop._speak
+    original_timer_review = getattr(loop, "_speak_timer_review", None)
     original_streaming = loop._speak_streaming
 
     async def routed_speak(text: str) -> None:
@@ -270,7 +283,28 @@ def build_voice_loop(assistant, *args: Any, **kwargs: Any) -> VoiceLoop:
         if parts:
             await routed_speak(" ".join(parts))
 
+    async def routed_timer_review(text: str) -> None:
+        from rex.output_routing.execution import resolve_spoken_response
+        from rex.output_routing.runtime import get_output_routing_service, user_local_now
+
+        if original_timer_review is None:
+            raise TextToSpeechError("Timer review audio is unavailable.")
+        try:
+            routing = get_output_routing_service()
+        except RuntimeError:
+            await original_timer_review(text)
+            return
+
+        route = resolve_spoken_response(
+            routing, user_id=user_id, origin_device_id=origin_device_id, at=user_local_now(user_id)
+        )
+        if route.target_id is not None and not route.target_id.startswith("local:"):
+            raise TextToSpeechError("The timer review needs a local audio output.")
+        await original_timer_review(text)
+
     loop._speak = routed_speak
+    if original_timer_review is not None:
+        loop._speak_timer_review = routed_timer_review
     if original_streaming is not None:
         loop._speak_streaming = routed_streaming
     return loop

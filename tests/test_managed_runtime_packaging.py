@@ -74,6 +74,17 @@ def test_packaged_resources_reject_flask_and_user_configuration(tmp_path: Path) 
     assert any("rex_config.json" in error for error in errors)
 
 
+def test_packaged_resources_reject_duplicate_dependency_versions(tmp_path: Path) -> None:
+    resources = packaged_resources(tmp_path)
+    site_packages = resources / "python" / "Lib" / "site-packages"
+    (site_packages / "idna-3.18.dist-info").mkdir()
+    (site_packages / "idna-3.20.dist-info").mkdir()
+
+    errors = verify(resources, runtime_probe=_successful_runtime_probe)
+
+    assert errors == ["managed runtime contains multiple versions of dependency: idna"]
+
+
 def test_packaged_resources_require_vault_bridge_and_provider(tmp_path: Path) -> None:
     resources = packaged_resources(tmp_path)
     (resources / "bridge" / "rex_credential_vault_bridge.py").unlink()
@@ -147,8 +158,8 @@ def test_runtime_builder_is_pinned_and_package_filters_private_config() -> None:
     assert "3.11.9" in builder
     runtime_sha256 = "009D6BF7E3B2DDCA3D784FA09F90FE54336D5B60F0E0F305C37F400BF83CFD3B"  # pragma: allowlist secret
     assert runtime_sha256 in builder
-    assert "torch==2.12.1" in voice_requirements
-    assert "torch.__version__.split('+', 1)[0] == '2.12.1'" in builder
+    assert "torch==2.15.0" in voice_requirements
+    assert "'verify_dependency_profile.py') --profile electron_voice" in builder
     resources = package["build"]["extraResources"]
     config_rule = next(item for item in resources if item["to"] == "config")
     assert "rex_config.json" not in config_rule["filter"]
@@ -168,7 +179,13 @@ def test_packaged_bridges_do_not_require_a_source_checkout() -> None:
 
 
 def test_packaged_resources_reject_non_executable_managed_runtime(tmp_path: Path) -> None:
-    errors = verify(packaged_resources(tmp_path))
+    # This assertion covers verifier behavior after a probe failure.  Do not
+    # spawn the deliberately invalid placeholder python.exe here: on Windows
+    # it can wait for the production probe timeout instead of failing promptly.
+    errors = verify(
+        packaged_resources(tmp_path),
+        runtime_probe=lambda _: ["managed runtime import probe could not execute"],
+    )
     assert any("runtime import probe" in error for error in errors)
 
 
@@ -199,6 +216,8 @@ def test_runtime_probe_uses_absolute_isolated_managed_python_and_complete_import
         "sounddevice",
         "soundfile",
         "torch",
+        "torchvision",
+        "torchaudio",
         "whisper",
         "imageio_ffmpeg",
         "openwakeword",
@@ -233,3 +252,20 @@ def test_runtime_probe_reports_bounded_module_name_without_raw_stderr(
     errors = verifier.probe_managed_runtime(python_exe)
     assert errors == ["managed runtime import failed: torch"]
     assert all("private provider" not in error for error in errors)
+
+
+def test_packaged_runtime_uses_platform_specific_credential_backends() -> None:
+    requirements = (ROOT / "requirements-electron-runtime.txt").read_text(encoding="utf-8")
+    assert "pywin32==311; sys_platform == 'win32'" in requirements
+    assert "keyring>=25.6.0; sys_platform == 'darwin'" in requirements
+
+
+def test_voice_runtime_includes_the_supported_wake_word_stack() -> None:
+    requirements = (ROOT / "requirements-electron-voice.txt").read_text(encoding="utf-8")
+    for requirement in (
+        "openwakeword==0.6.0",
+        "scipy==1.15.3",
+        "onnxruntime==1.22.0",
+        "scikit-learn==1.6.1",
+    ):
+        assert requirement in requirements

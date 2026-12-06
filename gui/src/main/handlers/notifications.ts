@@ -1,146 +1,207 @@
 import { ipcMain } from 'electron'
-import type { BrowserWindow } from 'electron'
+import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
+import { spawn } from 'child_process'
 import type { GuiNotification } from '../../types/ipc'
-
-function makeStubNotifications(): GuiNotification[] {
-  const now = new Date()
-  function minsAgo(m: number): string {
-    return new Date(now.getTime() - m * 60 * 1000).toISOString()
-  }
-  function minsFromNow(m: number): string {
-    return new Date(now.getTime() + m * 60 * 1000).toISOString()
-  }
-
-  return [
-    {
-      id: 'notif-001',
-      title: 'TTS not configured',
-      body: 'Voice output is not set up. Rex cannot speak responses until a TTS engine is configured.',
-      source: 'system',
-      priority: 'critical',
-      channel: 'desktop',
-      digest_eligible: false,
-      quiet_hours_exempt: true,
-      created_at: minsAgo(5),
-      escalation_due_at: minsFromNow(25),
-      action_url: '/settings/voice',
-      action_label: 'Configure Voice'
-    },
-    {
-      id: 'notif-002',
-      title: 'Profile missing',
-      body: 'The default user profile could not be found. Rex may not personalise responses correctly.',
-      source: 'system',
-      priority: 'high',
-      channel: 'desktop',
-      digest_eligible: false,
-      quiet_hours_exempt: false,
-      created_at: minsAgo(3),
-      action_url: '/settings/users',
-      action_label: 'Manage Profiles'
-    },
-    {
-      id: 'notif-003',
-      title: 'Integration error: Home Assistant',
-      body: 'Rex could not connect to Home Assistant. Check your HA URL and token in Settings.',
-      source: 'system',
-      priority: 'medium',
-      channel: 'desktop',
-      digest_eligible: false,
-      quiet_hours_exempt: false,
-      created_at: minsAgo(45),
-      action_url: '/settings/home-assistant',
-      action_label: 'Fix Integration'
-    },
-    {
-      id: 'notif-004',
-      title: 'Task reminder: Quarterly report',
-      body: 'Your quarterly report task is due in 2 days. You have 3 sections left to complete.',
-      source: 'task',
-      priority: 'medium',
-      channel: 'desktop',
-      digest_eligible: false,
-      quiet_hours_exempt: false,
-      created_at: minsAgo(120),
-      read_at: minsAgo(60)
-    },
-    {
-      id: 'notif-005',
-      title: 'GitHub PR review requested',
-      body: 'Alex Chen requested your review on PR #247: "Add dark mode support to dashboard".',
-      source: 'github',
-      priority: 'low',
-      channel: 'digest',
-      digest_eligible: true,
-      quiet_hours_exempt: false,
-      created_at: minsAgo(180)
-    },
-    {
-      id: 'notif-006',
-      title: 'Weekly digest: 4 low-priority updates',
-      body: 'Newsletter subscription renewed. Package delivered. Blog post published. Slack workspace storage at 60%.',
-      source: 'digest',
-      priority: 'low',
-      channel: 'digest',
-      digest_eligible: true,
-      quiet_hours_exempt: false,
-      created_at: minsAgo(360),
-      read_at: minsAgo(300)
-    }
-  ]
-}
-
-// In-memory store (resets on restart).
-let notifications: GuiNotification[] = makeStubNotifications()
+import { bridgeSpawnOptions, resolveBridgePath, resolvePythonCommand } from '../bridgeResolver'
+import { privateSessionPayload, type ElectronSessionIdentity } from '../sessionIdentity'
+import { isTrustedRendererUrl } from '../window'
 
 /**
- * Push a notification to the renderer process if it warrants an in-app alert.
- * Called when Rex Python backend emits a new notification (via stdout JSON line
- * or internal IPC) and when stub notifications are injected for testing.
+ * Desktop notification inbox.
  *
- * Only critical and high priority notifications are forwarded; lower priorities
- * go into the notification center without interrupting the user.
+ * Every read and write goes to the canonical owner-scoped NotificationStore
+ * through rex_notifications_bridge.py, using the authenticated Electron
+ * session user. There is no sample, seeded or in-memory inbox: a failed read
+ * rejects so the page can show that notifications are unavailable instead of
+ * an empty or invented list. Records carry no action URLs because no
+ * notification action protocol exists yet.
  */
-function pushToRenderer(mainWindow: BrowserWindow, notification: GuiNotification): void {
-  if (notification.priority === 'critical' || notification.priority === 'high') {
-    mainWindow.webContents.send('rex:newNotification', notification)
-  }
+
+const BRIDGE_TIMEOUT_MS = 15_000
+const UNAVAILABLE = 'Notifications are unavailable.'
+const WRONG_WINDOW = 'Notifications require the current AskRex window.'
+
+type BridgeResponse = Record<string, unknown> & { ok?: unknown; error?: unknown; code?: unknown }
+
+export function callNotificationsBridge(
+  session: ElectronSessionIdentity,
+  payload: Record<string, unknown>
+): Promise<BridgeResponse> {
+  return new Promise((resolve) => {
+    const py = spawn(resolvePythonCommand(), [resolveBridgePath('rex_notifications_bridge.py')], {
+      ...bridgeSpawnOptions(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true
+    })
+    let stdout = ''
+    let settled = false
+    const finish = (value: BridgeResponse): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const timer = setTimeout(() => {
+      py.kill()
+      finish({ ok: false, code: 'unavailable', error: UNAVAILABLE })
+    }, BRIDGE_TIMEOUT_MS)
+    py.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString()
+    })
+    // stderr is drained but never forwarded: it is diagnostic only.
+    py.stderr.on('data', () => undefined)
+    py.on('error', () => finish({ ok: false, code: 'unavailable', error: UNAVAILABLE }))
+    py.on('close', () => {
+      try {
+        const parsed = JSON.parse(stdout.trim()) as unknown
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          finish(parsed as BridgeResponse)
+          return
+        }
+      } catch {
+        // fall through to the content-free failure below
+      }
+      finish({ ok: false, code: 'unavailable', error: UNAVAILABLE })
+    })
+    py.stdin.write(JSON.stringify(privateSessionPayload(session, payload)))
+    py.stdin.end()
+  })
 }
 
-export function registerNotificationHandlers(mainWindow: BrowserWindow | null): void {
-  ipcMain.handle('rex:getNotifications', (): GuiNotification[] => {
-    return [...notifications].sort(
-      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-    )
+const PRIORITIES = new Set(['low', 'medium', 'high', 'critical'])
+const CHANNELS = new Set(['desktop', 'digest', 'sms', 'email', 'inbox'])
+const OPTIONAL_TIMES = ['delivered_at', 'read_at', 'escalation_due_at'] as const
+
+/** Accept only the canonical inbox fields; anything malformed is rejected. */
+export function parseNotification(raw: unknown): GuiNotification | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const value = raw as Record<string, unknown>
+  const text = (key: string): string | null => (typeof value[key] === 'string' ? (value[key] as string) : null)
+  const id = text('id')
+  const title = text('title')
+  const body = text('body')
+  const source = text('source')
+  const priority = text('priority')
+  const channel = text('channel')
+  const createdAt = text('created_at')
+  if (
+    !id || title === null || body === null || source === null || !createdAt ||
+    !priority || !PRIORITIES.has(priority) || !channel || !CHANNELS.has(channel) ||
+    typeof value.digest_eligible !== 'boolean' || typeof value.quiet_hours_exempt !== 'boolean' ||
+    Number.isNaN(Date.parse(createdAt))
+  ) {
+    return null
+  }
+  const parsed: GuiNotification = {
+    id,
+    title,
+    body,
+    source,
+    priority: priority as GuiNotification['priority'],
+    channel: channel as GuiNotification['channel'],
+    digest_eligible: value.digest_eligible,
+    quiet_hours_exempt: value.quiet_hours_exempt,
+    created_at: createdAt
+  }
+  for (const key of OPTIONAL_TIMES) {
+    const time = value[key]
+    if (time === undefined) continue
+    if (typeof time !== 'string' || Number.isNaN(Date.parse(time))) return null
+    parsed[key] = time
+  }
+  return parsed
+}
+
+function failure(result: BridgeResponse): Error {
+  return new Error(typeof result.error === 'string' ? result.error : UNAVAILABLE)
+}
+
+export function registerNotificationHandlers(
+  mainWindow: BrowserWindow | null,
+  session: ElectronSessionIdentity
+): void {
+  let documentRevision = 0
+  const contents = mainWindow?.webContents
+  contents?.on('did-start-navigation', (details) => {
+    if (details.isMainFrame && !details.isSameDocument) documentRevision += 1
+  })
+  contents?.on('render-process-gone', () => { documentRevision += 1 })
+
+  const currentSender = (event: IpcMainInvokeEvent): boolean => {
+    if (!mainWindow || mainWindow.isDestroyed() || !contents || contents.isDestroyed()) return false
+    const frame = event.senderFrame
+    return event.sender === contents && !!frame && frame === contents.mainFrame &&
+      isTrustedRendererUrl(frame.url)
+  }
+
+  function handle<Args extends unknown[], Result>(
+    channel: string,
+    run: (...args: Args) => Promise<Result>
+  ): void {
+    ipcMain.handle(channel, async (event, ...args: Args): Promise<Result> => {
+      const origin = documentRevision
+      const requireCurrentDocument = (): void => {
+        if (origin !== documentRevision || !currentSender(event)) throw new Error(WRONG_WINDOW)
+      }
+      requireCurrentDocument()
+      let result: Result
+      try {
+        result = await run(...args)
+      } catch (error) {
+        requireCurrentDocument()
+        throw error
+      }
+      requireCurrentDocument()
+      return result
+    })
+  }
+
+  handle('rex:getNotifications', async (): Promise<GuiNotification[]> => {
+    const result = await callNotificationsBridge(session, { command: 'list' })
+    if (result.ok !== true || !Array.isArray(result.notifications)) throw failure(result)
+    const items = result.notifications.map(parseNotification)
+    if (items.some((item) => item === null)) throw new Error(UNAVAILABLE)
+    return items as GuiNotification[]
   })
 
-  ipcMain.handle('rex:markNotificationRead', (_event, id: string): void => {
-    const now = new Date().toISOString()
-    notifications = notifications.map((n) =>
-      n.id === id ? { ...n, read_at: now } : n
-    )
-  })
-
-  ipcMain.handle('rex:dismissNotification', (_event, id: string): void => {
-    const now = new Date().toISOString()
-    notifications = notifications.map((n) =>
-      n.id === id
-        ? { ...n, read_at: n.read_at ?? now, escalation_due_at: undefined }
-        : n
-    )
-  })
-
-  ipcMain.handle('rex:getUnreadNotificationCount', (): number => {
-    return notifications.filter((n) => !n.read_at).length
-  })
-
-  // Test/dev handler: inject a notification as if it came from the Rex Python
-  // backend. In production this path is triggered by parsing stdout JSON lines
-  // from the Python subprocess.
-  ipcMain.handle('rex:injectNotification', (_event, notification: GuiNotification): void => {
-    notifications = [notification, ...notifications]
-    if (mainWindow) {
-      pushToRenderer(mainWindow, notification)
+  const markRead = async (id: unknown): Promise<GuiNotification> => {
+    if (typeof id !== 'string' || id.length === 0 || id.length > 128) {
+      throw new Error('Notification not found.')
     }
+    const result = await callNotificationsBridge(session, { command: 'mark_read', id })
+    const notification = result.ok === true ? parseNotification(result.notification) : null
+    if (!notification || notification.id !== id || !notification.read_at) throw failure(result)
+    return notification
+  }
+
+  // Both return the stored record after readback. The canonical inbox has no
+  // separate dismissed state, so dismissing records the owner's read.
+  handle('rex:markNotificationRead', markRead)
+  handle('rex:dismissNotification', markRead)
+
+  // One bridge process marks a bounded set; only read-back records return.
+  handle('rex:markNotificationsRead', async (ids: unknown): Promise<GuiNotification[]> => {
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > 200 ||
+      ids.some((id) => typeof id !== 'string' || id.length === 0 || id.length > 128) ||
+      new Set(ids).size !== ids.length) {
+      throw new Error('Choose up to 200 notifications.')
+    }
+    const result = await callNotificationsBridge(session, { command: 'mark_read_many', ids })
+    if (result.ok !== true || !Array.isArray(result.notifications)) throw failure(result)
+    const requested = new Set(ids as string[])
+    const confirmed = result.notifications.map(parseNotification)
+    if (confirmed.some((item) => !item || !item.read_at || !requested.has(item.id))) {
+      throw new Error(UNAVAILABLE)
+    }
+    return confirmed as GuiNotification[]
+  })
+
+  handle('rex:getUnreadNotificationCount', async (): Promise<number> => {
+    const result = await callNotificationsBridge(session, { command: 'unread_count' })
+    const count = result.count
+    if (result.ok !== true || typeof count !== 'number' || !Number.isInteger(count) || count < 0) {
+      throw failure(result)
+    }
+    return count
   })
 }

@@ -99,7 +99,8 @@ class EventBus:
             is_legacy = False
             try:
                 code = getattr(fn, "__code__", None)
-                if code is not None and code.co_argcount >= 2:
+                bound_self = int(getattr(fn, "__self__", None) is not None)
+                if code is not None and code.co_argcount - bound_self >= 2:
                     is_legacy = True
             except Exception:
                 is_legacy = False
@@ -179,31 +180,24 @@ class EventBus:
             handlers.extend(self._handlers.get("*", []))
 
         total = len(legacy_callbacks) + len(handlers)
-        logger.debug("Publishing event %s to %d subscriber(s)", event.event_type, total)
+        logger.debug("Publishing event to %d subscriber(s)", total)
 
         for cb in legacy_callbacks:
             try:
                 cb(event.event_type, event.payload)
             except Exception as e:
-                self._record_error(cb, event, e)
+                self._record_error(e)
 
         for handler in handlers:
             try:
                 handler(event)
             except Exception as e:
-                self._record_error(handler, event, e)
+                self._record_error(e)
 
-    def _record_error(self, fn: Callable[..., Any], event: Event, exc: Exception) -> None:
+    def _record_error(self, exc: Exception) -> None:
         with self._lock:
             self._error_count += 1
-        name = getattr(fn, "__name__", repr(fn))
-        logger.error(
-            "Error in event handler %s for event %s: %s",
-            name,
-            event.event_type,
-            exc,
-            exc_info=True,
-        )
+        logger.error("Event handler failed (%s)", type(exc).__name__)
 
     def get_metrics(self) -> dict[str, int]:
         """Return event bus metrics."""
@@ -263,7 +257,7 @@ class EventBus:
 
             self._legacy_subscribers.pop(event_type, None)
             self._handlers.pop(event_type, None)
-            logger.debug("Cleared subscriptions for event type: %s", event_type)
+            logger.debug("Cleared subscriptions for one event type")
 
 
 class EventQueue:
@@ -341,9 +335,8 @@ class EventQueue:
             with self._lock:
                 self._dropped_count += 1
             logger.warning(
-                "EventQueue overflow (maxsize=%d): dropping event %s",
+                "EventQueue overflow (maxsize=%d): dropping event",
                 self._maxsize,
-                event.event_type,
             )
             return False
 
@@ -369,12 +362,7 @@ class EventQueue:
             try:
                 self._bus._publish_event(item)
             except Exception as exc:  # noqa: BLE001
-                logger.error(
-                    "EventQueue: unhandled error publishing %s: %s",
-                    item.event_type,
-                    exc,
-                    exc_info=True,
-                )
+                logger.error("EventQueue: publishing failed (%s)", type(exc).__name__)
             finally:
                 self._queue.task_done()
                 with self._lock:
