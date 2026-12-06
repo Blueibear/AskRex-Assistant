@@ -43,7 +43,7 @@ from .invocation import (
     current_agent_invocation,
 )
 from .lifecycle import AgentLifecycle
-from .policy import intersect_agent_policy, resolve_agent_limits
+from .policy import AgentLimits, intersect_agent_policy, resolve_agent_limits
 from .run import (
     FILE_AGENT_SOURCE,
     HOME_LIGHT_AGENT_SOURCE,
@@ -639,20 +639,19 @@ class AgentRuntime(Generic[T]):
         parent.check_current()
         return result
 
-    async def _invoke(
+    def _admit_invocation(
         self,
         agent_id: str,
         context: TurnContext,
         *,
         workspace_scope: str,
         started_ns: int,
-        parent: AgentInvocation | None = None,
-        check_monitor: Callable[[bool], bool] | None = None,
-        monitor_occurrence: MonitorOccurrence | None = None,
-        check_schedule: Callable[[AgentDefinition], bool] | None = None,
-        is_current_desktop_visit: Callable[[], bool] | None = None,
-        acknowledge_webhook: Callable[[], None] | None = None,
-    ) -> tuple[AgentRun, T]:
+        parent: AgentInvocation | None,
+        check_monitor: Callable[[bool], bool] | None,
+        monitor_occurrence: MonitorOccurrence | None,
+        check_schedule: Callable[[AgentDefinition], bool] | None,
+        is_current_desktop_visit: Callable[[], bool] | None,
+    ) -> tuple[str, AgentDefinition, AgentLimits, int, frozenset[str], Callable[..., None]]:
         owner = require_agent_turn_owner(context)
         monitoring = monitor_occurrence is not None
         admission_deadline_ns = context.deadline_monotonic_ns
@@ -762,61 +761,22 @@ class AgentRuntime(Generic[T]):
             raise AgentAdmissionDenied("trusted owner permissions are unavailable") from None
         check_admission_after_read()
 
-        run: AgentRun | None = None
-        invocation: AgentInvocation | None = None
-        terminal: TurnEvent | None = None
+        return owner, definition, limits, deadline_ns, admitted_permissions, check_deadline
 
-        def observe(event: TurnEvent) -> None:
-            nonlocal terminal
-            if event.is_terminal:
-                terminal = event
-
-        def within_read_window() -> bool:
-            return (
-                not context.cancellation.cancelled
-                and (parent is None or not parent.turn.cancellation.cancelled)
-                and monotonic_ns() < deadline_ns
-            )
-
-        def can_read_authority() -> bool:
-            if not within_read_window():
-                return False
-            if is_current_desktop_visit is not None and not (
-                is_current_desktop_visit() is True and within_read_window()
-            ):
-                return False
-            return check_monitor is None or (check_monitor(run is None) and within_read_window())
-
-        def can_continue_authority_reads() -> bool:
-            if not can_read_authority():
-                return False
-            # A child lookup can return after the parent's live scope was revoked.
-            return parent is None or (parent.still_authorized() and can_read_authority())
-
-        def registration_is_current() -> bool:
-            return check_schedule is None or check_schedule(definition) is True
-
-        def require_live_definition_access() -> None:
-            allowed = (
-                can_continue_authority_reads()
-                and workspace_scope in _read_grants(self._read_workspaces, owner)
-                and registration_is_current()
-                and can_continue_authority_reads()
-            )
-            if not allowed:
-                raise AgentAdmissionDenied("agent definition access changed")
-
-        def read_live_definition() -> AgentDefinition | None:
-            try:
-                return self._definitions.get(
-                    owner,
-                    agent_id,
-                    actor_user_id=owner,
-                    require_current_access=require_live_definition_access,
-                )
-            except AgentAdmissionDenied:
-                return None
-
+    def _make_tool_authorizer(
+        self,
+        *,
+        owner: str,
+        workspace_scope: str,
+        definition: AgentDefinition,
+        admitted_permissions: frozenset[str],
+        parent: AgentInvocation | None,
+        monitor_occurrence: MonitorOccurrence | None,
+        can_read_authority: Callable[[], bool],
+        can_continue_authority_reads: Callable[[], bool],
+        registration_is_current: Callable[[], bool],
+        read_live_definition: Callable[[], AgentDefinition | None],
+    ) -> AgentAuthorizer:
         def authorize(
             capability_id: str, canonical: PolicyDecision, source_trusted: bool
         ) -> PolicyDecision:
@@ -878,6 +838,79 @@ class AgentRuntime(Generic[T]):
                 source_trusted=source_trusted,
             )
 
+        return authorize
+
+    def _make_authority_reads(
+        self,
+        *,
+        context: TurnContext,
+        owner: str,
+        agent_id: str,
+        workspace_scope: str,
+        definition: AgentDefinition,
+        deadline_ns: int,
+        admitted_permissions: frozenset[str],
+        parent: AgentInvocation | None,
+        check_monitor: Callable[[bool], bool] | None,
+        check_schedule: Callable[[AgentDefinition], bool] | None,
+        is_current_desktop_visit: Callable[[], bool] | None,
+        run_is_unclaimed: Callable[[], bool],
+    ) -> tuple[
+        Callable[[], bool],
+        Callable[[], bool],
+        Callable[[], bool],
+        Callable[[], AgentDefinition | None],
+        Callable[[], bool],
+        Callable[[set[str], set[str]], bool],
+    ]:
+        def within_read_window() -> bool:
+            return (
+                not context.cancellation.cancelled
+                and (parent is None or not parent.turn.cancellation.cancelled)
+                and monotonic_ns() < deadline_ns
+            )
+
+        def can_read_authority() -> bool:
+            if not within_read_window():
+                return False
+            if is_current_desktop_visit is not None and not (
+                is_current_desktop_visit() is True and within_read_window()
+            ):
+                return False
+            return check_monitor is None or (
+                check_monitor(run_is_unclaimed()) and within_read_window()
+            )
+
+        def can_continue_authority_reads() -> bool:
+            if not can_read_authority():
+                return False
+            # A child lookup can return after the parent's live scope was revoked.
+            return parent is None or (parent.still_authorized() and can_read_authority())
+
+        def registration_is_current() -> bool:
+            return check_schedule is None or check_schedule(definition) is True
+
+        def require_live_definition_access() -> None:
+            allowed = (
+                can_continue_authority_reads()
+                and workspace_scope in _read_grants(self._read_workspaces, owner)
+                and registration_is_current()
+                and can_continue_authority_reads()
+            )
+            if not allowed:
+                raise AgentAdmissionDenied("agent definition access changed")
+
+        def read_live_definition() -> AgentDefinition | None:
+            try:
+                return self._definitions.get(
+                    owner,
+                    agent_id,
+                    actor_user_id=owner,
+                    require_current_access=require_live_definition_access,
+                )
+            except AgentAdmissionDenied:
+                return None
+
         def has_live_authority() -> bool:
             if not can_continue_authority_reads():
                 return False
@@ -909,6 +942,87 @@ class AgentRuntime(Generic[T]):
                 if not decision.allowed or decision.denied or decision.requires_approval:
                     return False
             return True
+
+        return (
+            can_read_authority,
+            can_continue_authority_reads,
+            registration_is_current,
+            read_live_definition,
+            has_live_authority,
+            authorize_procedures,
+        )
+
+    async def _invoke(
+        self,
+        agent_id: str,
+        context: TurnContext,
+        *,
+        workspace_scope: str,
+        started_ns: int,
+        parent: AgentInvocation | None = None,
+        check_monitor: Callable[[bool], bool] | None = None,
+        monitor_occurrence: MonitorOccurrence | None = None,
+        check_schedule: Callable[[AgentDefinition], bool] | None = None,
+        is_current_desktop_visit: Callable[[], bool] | None = None,
+        acknowledge_webhook: Callable[[], None] | None = None,
+    ) -> tuple[AgentRun, T]:
+        owner, definition, limits, deadline_ns, admitted_permissions, check_deadline = (
+            self._admit_invocation(
+                agent_id,
+                context,
+                workspace_scope=workspace_scope,
+                started_ns=started_ns,
+                parent=parent,
+                check_monitor=check_monitor,
+                monitor_occurrence=monitor_occurrence,
+                check_schedule=check_schedule,
+                is_current_desktop_visit=is_current_desktop_visit,
+            )
+        )
+
+        run: AgentRun | None = None
+        invocation: AgentInvocation | None = None
+        terminal: TurnEvent | None = None
+
+        def observe(event: TurnEvent) -> None:
+            nonlocal terminal
+            if event.is_terminal:
+                terminal = event
+
+        (
+            can_read_authority,
+            can_continue_authority_reads,
+            registration_is_current,
+            read_live_definition,
+            has_live_authority,
+            authorize_procedures,
+        ) = self._make_authority_reads(
+            context=context,
+            owner=owner,
+            agent_id=agent_id,
+            workspace_scope=workspace_scope,
+            definition=definition,
+            deadline_ns=deadline_ns,
+            admitted_permissions=admitted_permissions,
+            parent=parent,
+            check_monitor=check_monitor,
+            check_schedule=check_schedule,
+            is_current_desktop_visit=is_current_desktop_visit,
+            run_is_unclaimed=lambda: run is None,
+        )
+
+        authorize = self._make_tool_authorizer(
+            owner=owner,
+            workspace_scope=workspace_scope,
+            definition=definition,
+            admitted_permissions=admitted_permissions,
+            parent=parent,
+            monitor_occurrence=monitor_occurrence,
+            can_read_authority=can_read_authority,
+            can_continue_authority_reads=can_continue_authority_reads,
+            registration_is_current=registration_is_current,
+            read_live_definition=read_live_definition,
+        )
 
         async def watch_authority(active_invocation: AgentInvocation) -> None:
             while True:

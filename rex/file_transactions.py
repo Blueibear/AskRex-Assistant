@@ -27,7 +27,6 @@ import errno
 import importlib
 import os
 import stat
-import sys
 import tempfile
 import threading
 import time
@@ -37,7 +36,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 # FILE_ATTRIBUTE_REPARSE_POINT (Windows SDK); inspect any returned attribute bits.
-_REPARSE_POINT_FLAG = stat.FILE_ATTRIBUTE_REPARSE_POINT if sys.platform == "win32" else 0x400
+_REPARSE_POINT_FLAG = 0x400
 
 DEFAULT_LOCK_TIMEOUT_SECONDS = 10.0
 _POLL_SECONDS = 0.02

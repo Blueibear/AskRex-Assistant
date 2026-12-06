@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from rex.assistant_errors import (
     AudioDeviceError,
@@ -57,6 +57,9 @@ from rex.voice.transcripts import (
     _strip_wake_prefix,
 )
 
+if TYPE_CHECKING:
+    from rex.voice_latency import VoiceLatencyTracker
+
 
 def _vl():
     """Return the ``rex.voice_loop`` facade module at call time.
@@ -98,6 +101,12 @@ class _ReviewedTimer:
     owner_snapshot: tuple[str, str]
     deadline: float
     selection: VoiceTimerSelection | None = None
+
+
+@dataclass(slots=True)
+class _VoiceReplyState:
+    audio_device_kind: str = "microphone"
+    llm_response: str | None = None
 
 
 class VoiceLoop:
@@ -646,6 +655,302 @@ class VoiceLoop:
         if self._warmup is not None:
             await self._warmup()
 
+    async def _deliver_voice_reply(
+        self,
+        *,
+        state: _VoiceReplyState,
+        tracker: VoiceLatencyTracker,
+        interaction_id: int,
+        transcript: str,
+        audio: AudioArray,
+        reviewed_timer: _ReviewedTimer | None,
+        timer_selection: VoiceTimerSelection | None,
+        review_enabled: bool,
+        llm_start_ns: int,
+        _speak_streaming: Callable[[AsyncIterator[str]], Awaitable[None]] | None,
+        stream_reply: Any,
+        _emit: Callable[[str], None],
+        _emit_wake_listening: Callable[..., None],
+    ) -> bool:
+        """Deliver the reply; false retains the caller's prior skip-turn semantics."""
+        if (
+            _speak_streaming is not None
+            and callable(stream_reply)
+            and reviewed_timer is None
+            and timer_selection is None
+        ):
+            tracker.mark("tts_synthesis_start")
+            tracker.mark("tts_first_chunk")
+            tts_start_ns = time.perf_counter_ns()
+            self._log_pipeline_event(
+                "tts_started",
+                interaction_id=interaction_id,
+                start_ns=tts_start_ns,
+                timing_scope="streaming_llm_tts_playback",
+            )
+            try:
+                token = _VOICE_INTERACTION_ID.set(interaction_id)
+                try:
+                    state.audio_device_kind = "speaker"
+                    with turn_invocation(TurnSource.VOICE):
+                        await asyncio.wait_for(
+                            _speak_streaming(
+                                _sentence_buffer_stream(stream_reply(transcript, voice_mode=True))
+                            ),
+                            timeout=self._llm_timeout + self._tts_timeout,
+                        )
+                finally:
+                    _VOICE_INTERACTION_ID.reset(token)
+            except TimeoutError:
+                record_voice_stage("llm_tts_streaming", "timeout")
+                _vl().logger.error(
+                    "LLM+TTS streaming stage timed out after %.0fs — resetting pipeline",
+                    self._llm_timeout + self._tts_timeout,
+                    extra={
+                        "event": "pipeline_timeout",
+                        "interaction_id": interaction_id,
+                        "stage": "llm_tts_streaming",
+                    },
+                )
+                return False
+            tracker.mark("llm_end")
+            self._log_pipeline_event(
+                "llm_completed",
+                interaction_id=interaction_id,
+                start_ns=llm_start_ns,
+                duration_ms=self._duration_ms(llm_start_ns),
+                timing_scope="streaming_llm_tts_playback",
+            )
+            self._log_pipeline_event(
+                "playback_completed",
+                interaction_id=interaction_id,
+                start_ns=tts_start_ns,
+                duration_ms=self._duration_ms(tts_start_ns),
+                timing_scope="streaming_llm_tts_playback",
+            )
+        else:
+            try:
+                if reviewed_timer is not None:
+                    state.llm_response = await asyncio.wait_for(
+                        self._submit_reviewed_timer(reviewed_timer),
+                        timeout=self._llm_timeout,
+                    )
+                elif timer_selection is not None:
+                    with (
+                        turn_invocation(
+                            TurnSource.VOICE,
+                            identity_resolution=IdentityResolution.VOICE_RECOGNIZED,
+                        ),
+                        voice_timer_selection(timer_selection),
+                    ):
+                        state.llm_response = await asyncio.wait_for(
+                            self._assistant.generate_reply(
+                                transcript,
+                                voice_mode=True,
+                                active_user_id=timer_selection.owner_snapshot[0],
+                            ),
+                            timeout=self._llm_timeout,
+                        )
+                else:
+                    with turn_invocation(TurnSource.VOICE):
+                        state.llm_response = await asyncio.wait_for(
+                            self._assistant.generate_reply(transcript, voice_mode=True),
+                            timeout=self._llm_timeout,
+                        )
+            except TimeoutError:
+                record_voice_stage("llm", "timeout")
+                _vl().logger.error(
+                    "LLM stage timed out after %.0fs — resetting pipeline",
+                    self._llm_timeout,
+                    extra={
+                        "event": "pipeline_timeout",
+                        "interaction_id": interaction_id,
+                        "stage": "llm",
+                    },
+                )
+                return False
+            tracker.mark("llm_end")
+            self._log_pipeline_event(
+                "llm_completed",
+                interaction_id=interaction_id,
+                start_ns=llm_start_ns,
+                duration_ms=self._duration_ms(llm_start_ns),
+            )
+
+            if timer_selection is not None:
+                if not timer_selection.is_current(timer_selection.owner_snapshot[0]):
+                    state.llm_response = ""
+                elif timer_selection.question == state.llm_response:
+                    reviewed_timer = await self._review_timer(
+                        None,
+                        audio,
+                        interaction_id=interaction_id,
+                        emit_state=_emit,
+                        selection=timer_selection,
+                    )
+                    state.llm_response = (
+                        await asyncio.wait_for(
+                            self._submit_reviewed_timer(reviewed_timer),
+                            timeout=self._llm_timeout,
+                        )
+                        if reviewed_timer is not None
+                        else ""
+                    )
+                if not state.llm_response:
+                    _emit("cooldown")
+                    await self._post_interaction_reset(interaction_id=interaction_id)
+                    _emit_wake_listening(reason="timer_review_reset")
+                    return False
+
+            if not state.llm_response:
+                return False
+
+            if not state.llm_response.endswith((".", "!", "?")):
+                state.llm_response = state.llm_response + "."
+
+            try:
+                _vl().logger.info(
+                    "[Voice] Text response ready; starting TTS",
+                    extra={
+                        "event": "voice_text_response_ready",
+                        "interaction_id": interaction_id,
+                        "response_chars": len(state.llm_response),
+                    },
+                )
+                tracker.mark("tts_synthesis_start")
+                tts_start_ns = time.perf_counter_ns()
+                self._log_pipeline_event(
+                    "tts_started", interaction_id=interaction_id, start_ns=tts_start_ns
+                )
+                token = _VOICE_INTERACTION_ID.set(interaction_id)
+                try:
+                    state.audio_device_kind = "speaker"
+                    await asyncio.wait_for(
+                        self._speak(state.llm_response), timeout=self._tts_timeout
+                    )
+                finally:
+                    _VOICE_INTERACTION_ID.reset(token)
+                self._log_pipeline_event(
+                    "playback_completed",
+                    interaction_id=interaction_id,
+                    start_ns=tts_start_ns,
+                    duration_ms=self._duration_ms(tts_start_ns),
+                )
+            except TimeoutError:
+                record_voice_stage("tts", "timeout")
+                _vl().logger.error(
+                    "TTS stage timed out after %.0fs — resetting pipeline",
+                    self._tts_timeout,
+                    extra={
+                        "event": "pipeline_timeout",
+                        "interaction_id": interaction_id,
+                        "stage": "tts",
+                        "response_chars": len(state.llm_response),
+                    },
+                )
+                return False
+            if (
+                reviewed_timer is None
+                and timer_selection is None
+                and _looks_like_clarification_reply(state.llm_response, transcript)
+            ):
+                state.audio_device_kind = "microphone"
+                followup_transcript = await self._capture_followup_transcript(
+                    interaction_id=interaction_id,
+                    reason="assistant_clarification",
+                    emit_state=_emit,
+                )
+                if (
+                    followup_transcript
+                    and not _is_weak_transcript_fragment(followup_transcript)
+                    and not _is_low_value_transcript(followup_transcript)
+                    and not _is_suspicious_voice_transcript(followup_transcript)
+                ):
+                    continued_transcript = _combine_followup_transcript(
+                        transcript,
+                        followup_transcript,
+                    )
+                    _vl().logger.info(
+                        "[Voice] Assistant clarification answered; generating follow-up reply",
+                        extra={
+                            "event": "voice_clarification_followup",
+                            "interaction_id": interaction_id,
+                            "initial_transcript_chars": len(transcript),
+                            "followup_transcript_chars": len(followup_transcript),
+                            "continued_transcript_chars": len(continued_transcript),
+                        },
+                    )
+                    _emit("executing")
+                    try:
+                        if review_enabled and _parse_timer_review_draft(continued_transcript):
+                            followup_response = "Please repeat the full timer command."
+                        else:
+                            with turn_invocation(TurnSource.VOICE):
+                                followup_response = await asyncio.wait_for(
+                                    self._assistant.generate_reply(
+                                        continued_transcript,
+                                        voice_mode=True,
+                                    ),
+                                    timeout=self._llm_timeout,
+                                )
+                    except TimeoutError:
+                        record_voice_stage("clarification_followup_llm", "timeout")
+                        _vl().logger.error(
+                            "Clarification follow-up LLM stage timed out after %.0fs",
+                            self._llm_timeout,
+                            extra={
+                                "event": "pipeline_timeout",
+                                "interaction_id": interaction_id,
+                                "stage": "clarification_followup_llm",
+                            },
+                        )
+                        return False
+
+                    if followup_response:
+                        if not followup_response.endswith((".", "!", "?")):
+                            followup_response = followup_response + "."
+                        _vl().logger.info(
+                            "[Voice] Clarification follow-up response ready; starting TTS",
+                            extra={
+                                "event": "voice_clarification_followup_response_ready",
+                                "interaction_id": interaction_id,
+                                "response_chars": len(followup_response),
+                            },
+                        )
+                        token = _VOICE_INTERACTION_ID.set(interaction_id)
+                        try:
+                            try:
+                                state.audio_device_kind = "speaker"
+                                await asyncio.wait_for(
+                                    self._speak(followup_response),
+                                    timeout=self._tts_timeout,
+                                )
+                            except TimeoutError:
+                                record_voice_stage("clarification_followup_tts", "timeout")
+                                _vl().logger.error(
+                                    "Clarification follow-up TTS stage timed out after %.0fs",
+                                    self._tts_timeout,
+                                    extra={
+                                        "event": "pipeline_timeout",
+                                        "interaction_id": interaction_id,
+                                        "stage": "clarification_followup_tts",
+                                    },
+                                )
+                                return False
+                        finally:
+                            _VOICE_INTERACTION_ID.reset(token)
+                else:
+                    _vl().logger.info(
+                        "[Voice] No usable immediate answer to clarification",
+                        extra={
+                            "event": "voice_clarification_followup_empty",
+                            "interaction_id": interaction_id,
+                            "initial_transcript_chars": len(transcript),
+                            "followup_transcript_chars": len(followup_transcript),
+                        },
+                    )
+        return True
+
     async def run(self, max_interactions: int | None = None) -> None:
         """Run the voice loop for a specified number of interactions."""
         from rex.voice_latency import VoiceLatencyTracker  # noqa: PLC0415
@@ -692,8 +997,7 @@ class VoiceLoop:
             async for wake_frame in self._wake_listener.listen(self._detection_source):
                 self._interaction_id += 1
                 interaction_id = self._interaction_id
-                audio_device_kind = "microphone"
-                llm_response: str | None = None
+                state = _VoiceReplyState()
                 ack_task: asyncio.Task[None] | None = None
                 interaction = ExitStack()
                 try:
@@ -860,14 +1164,14 @@ class VoiceLoop:
                         _emit("thinking")
                         token = _VOICE_INTERACTION_ID.set(interaction_id)
                         try:
-                            audio_device_kind = "speaker"
+                            state.audio_device_kind = "speaker"
                             await asyncio.wait_for(
                                 self._speak(_WEAK_TRANSCRIPT_RETRY_PROMPT),
                                 timeout=self._tts_timeout,
                             )
                         finally:
                             _VOICE_INTERACTION_ID.reset(token)
-                        audio_device_kind = "microphone"
+                        state.audio_device_kind = "microphone"
                         transcript = await self._capture_followup_transcript(
                             interaction_id=interaction_id,
                             reason="weak_transcript_retry",
@@ -911,14 +1215,14 @@ class VoiceLoop:
                         _emit("thinking")
                         token = _VOICE_INTERACTION_ID.set(interaction_id)
                         try:
-                            audio_device_kind = "speaker"
+                            state.audio_device_kind = "speaker"
                             await asyncio.wait_for(
                                 self._speak(_SUSPICIOUS_TRANSCRIPT_RETRY_PROMPT),
                                 timeout=self._tts_timeout,
                             )
                         finally:
                             _VOICE_INTERACTION_ID.reset(token)
-                        audio_device_kind = "microphone"
+                        state.audio_device_kind = "microphone"
                         transcript = await self._capture_followup_transcript(
                             interaction_id=interaction_id,
                             reason="suspicious_transcript_retry",
@@ -984,7 +1288,7 @@ class VoiceLoop:
                             )
                         else:
                             # A merged retry has no speaker evidence for its new words.
-                            audio_device_kind = "speaker"
+                            state.audio_device_kind = "speaker"
                             await asyncio.wait_for(
                                 self._speak("Please repeat the full timer command."),
                                 timeout=self._tts_timeout,
@@ -1004,7 +1308,7 @@ class VoiceLoop:
                             or self._recognize_speaker(audio) != snapshot[0]
                             or get_desktop_owner_snapshot() != snapshot
                         ):
-                            audio_device_kind = "speaker"
+                            state.audio_device_kind = "speaker"
                             await asyncio.wait_for(
                                 self._speak(
                                     "The selected owner needs to repeat the timer command."
@@ -1041,288 +1345,22 @@ class VoiceLoop:
                     self._log_pipeline_event(
                         "llm_started", interaction_id=interaction_id, start_ns=llm_start_ns
                     )
-                    if (
-                        _speak_streaming is not None
-                        and callable(stream_reply)
-                        and reviewed_timer is None
-                        and timer_selection is None
+                    if not await self._deliver_voice_reply(
+                        state=state,
+                        tracker=tracker,
+                        interaction_id=interaction_id,
+                        transcript=transcript,
+                        audio=audio,
+                        reviewed_timer=reviewed_timer,
+                        timer_selection=timer_selection,
+                        review_enabled=review_enabled,
+                        llm_start_ns=llm_start_ns,
+                        _speak_streaming=_speak_streaming,
+                        stream_reply=stream_reply,
+                        _emit=_emit,
+                        _emit_wake_listening=_emit_wake_listening,
                     ):
-                        tracker.mark("tts_synthesis_start")
-                        tracker.mark("tts_first_chunk")
-                        tts_start_ns = time.perf_counter_ns()
-                        self._log_pipeline_event(
-                            "tts_started",
-                            interaction_id=interaction_id,
-                            start_ns=tts_start_ns,
-                            timing_scope="streaming_llm_tts_playback",
-                        )
-                        try:
-                            token = _VOICE_INTERACTION_ID.set(interaction_id)
-                            try:
-                                audio_device_kind = "speaker"
-                                with turn_invocation(TurnSource.VOICE):
-                                    await asyncio.wait_for(
-                                        _speak_streaming(
-                                            _sentence_buffer_stream(
-                                                stream_reply(transcript, voice_mode=True)
-                                            )
-                                        ),
-                                        timeout=self._llm_timeout + self._tts_timeout,
-                                    )
-                            finally:
-                                _VOICE_INTERACTION_ID.reset(token)
-                        except TimeoutError:
-                            record_voice_stage("llm_tts_streaming", "timeout")
-                            _vl().logger.error(
-                                "LLM+TTS streaming stage timed out after %.0fs — resetting pipeline",
-                                self._llm_timeout + self._tts_timeout,
-                                extra={
-                                    "event": "pipeline_timeout",
-                                    "interaction_id": interaction_id,
-                                    "stage": "llm_tts_streaming",
-                                },
-                            )
-                            continue
-                        tracker.mark("llm_end")
-                        self._log_pipeline_event(
-                            "llm_completed",
-                            interaction_id=interaction_id,
-                            start_ns=llm_start_ns,
-                            duration_ms=self._duration_ms(llm_start_ns),
-                            timing_scope="streaming_llm_tts_playback",
-                        )
-                        self._log_pipeline_event(
-                            "playback_completed",
-                            interaction_id=interaction_id,
-                            start_ns=tts_start_ns,
-                            duration_ms=self._duration_ms(tts_start_ns),
-                            timing_scope="streaming_llm_tts_playback",
-                        )
-                    else:
-                        try:
-                            if reviewed_timer is not None:
-                                llm_response = await asyncio.wait_for(
-                                    self._submit_reviewed_timer(reviewed_timer),
-                                    timeout=self._llm_timeout,
-                                )
-                            elif timer_selection is not None:
-                                with (
-                                    turn_invocation(
-                                        TurnSource.VOICE,
-                                        identity_resolution=IdentityResolution.VOICE_RECOGNIZED,
-                                    ),
-                                    voice_timer_selection(timer_selection),
-                                ):
-                                    llm_response = await asyncio.wait_for(
-                                        self._assistant.generate_reply(
-                                            transcript,
-                                            voice_mode=True,
-                                            active_user_id=timer_selection.owner_snapshot[0],
-                                        ),
-                                        timeout=self._llm_timeout,
-                                    )
-                            else:
-                                with turn_invocation(TurnSource.VOICE):
-                                    llm_response = await asyncio.wait_for(
-                                        self._assistant.generate_reply(transcript, voice_mode=True),
-                                        timeout=self._llm_timeout,
-                                    )
-                        except TimeoutError:
-                            record_voice_stage("llm", "timeout")
-                            _vl().logger.error(
-                                "LLM stage timed out after %.0fs — resetting pipeline",
-                                self._llm_timeout,
-                                extra={
-                                    "event": "pipeline_timeout",
-                                    "interaction_id": interaction_id,
-                                    "stage": "llm",
-                                },
-                            )
-                            continue
-                        tracker.mark("llm_end")
-                        self._log_pipeline_event(
-                            "llm_completed",
-                            interaction_id=interaction_id,
-                            start_ns=llm_start_ns,
-                            duration_ms=self._duration_ms(llm_start_ns),
-                        )
-
-                        if timer_selection is not None:
-                            if not timer_selection.is_current(timer_selection.owner_snapshot[0]):
-                                llm_response = ""
-                            elif timer_selection.question == llm_response:
-                                reviewed_timer = await self._review_timer(
-                                    None,
-                                    audio,
-                                    interaction_id=interaction_id,
-                                    emit_state=_emit,
-                                    selection=timer_selection,
-                                )
-                                llm_response = (
-                                    await asyncio.wait_for(
-                                        self._submit_reviewed_timer(reviewed_timer),
-                                        timeout=self._llm_timeout,
-                                    )
-                                    if reviewed_timer is not None
-                                    else ""
-                                )
-                            if not llm_response:
-                                _emit("cooldown")
-                                await self._post_interaction_reset(interaction_id=interaction_id)
-                                _emit_wake_listening(reason="timer_review_reset")
-                                continue
-
-                        if not llm_response:
-                            continue
-
-                        if not llm_response.endswith((".", "!", "?")):
-                            llm_response = llm_response + "."
-
-                        try:
-                            _vl().logger.info(
-                                "[Voice] Text response ready; starting TTS",
-                                extra={
-                                    "event": "voice_text_response_ready",
-                                    "interaction_id": interaction_id,
-                                    "response_chars": len(llm_response),
-                                },
-                            )
-                            tracker.mark("tts_synthesis_start")
-                            tts_start_ns = time.perf_counter_ns()
-                            self._log_pipeline_event(
-                                "tts_started", interaction_id=interaction_id, start_ns=tts_start_ns
-                            )
-                            token = _VOICE_INTERACTION_ID.set(interaction_id)
-                            try:
-                                audio_device_kind = "speaker"
-                                await asyncio.wait_for(
-                                    self._speak(llm_response), timeout=self._tts_timeout
-                                )
-                            finally:
-                                _VOICE_INTERACTION_ID.reset(token)
-                            self._log_pipeline_event(
-                                "playback_completed",
-                                interaction_id=interaction_id,
-                                start_ns=tts_start_ns,
-                                duration_ms=self._duration_ms(tts_start_ns),
-                            )
-                        except TimeoutError:
-                            record_voice_stage("tts", "timeout")
-                            _vl().logger.error(
-                                "TTS stage timed out after %.0fs — resetting pipeline",
-                                self._tts_timeout,
-                                extra={
-                                    "event": "pipeline_timeout",
-                                    "interaction_id": interaction_id,
-                                    "stage": "tts",
-                                    "response_chars": len(llm_response),
-                                },
-                            )
-                            continue
-                        if (
-                            reviewed_timer is None
-                            and timer_selection is None
-                            and _looks_like_clarification_reply(llm_response, transcript)
-                        ):
-                            audio_device_kind = "microphone"
-                            followup_transcript = await self._capture_followup_transcript(
-                                interaction_id=interaction_id,
-                                reason="assistant_clarification",
-                                emit_state=_emit,
-                            )
-                            if (
-                                followup_transcript
-                                and not _is_weak_transcript_fragment(followup_transcript)
-                                and not _is_low_value_transcript(followup_transcript)
-                                and not _is_suspicious_voice_transcript(followup_transcript)
-                            ):
-                                continued_transcript = _combine_followup_transcript(
-                                    transcript,
-                                    followup_transcript,
-                                )
-                                _vl().logger.info(
-                                    "[Voice] Assistant clarification answered; generating follow-up reply",
-                                    extra={
-                                        "event": "voice_clarification_followup",
-                                        "interaction_id": interaction_id,
-                                        "initial_transcript_chars": len(transcript),
-                                        "followup_transcript_chars": len(followup_transcript),
-                                        "continued_transcript_chars": len(continued_transcript),
-                                    },
-                                )
-                                _emit("executing")
-                                try:
-                                    if review_enabled and _parse_timer_review_draft(
-                                        continued_transcript
-                                    ):
-                                        followup_response = "Please repeat the full timer command."
-                                    else:
-                                        with turn_invocation(TurnSource.VOICE):
-                                            followup_response = await asyncio.wait_for(
-                                                self._assistant.generate_reply(
-                                                    continued_transcript,
-                                                    voice_mode=True,
-                                                ),
-                                                timeout=self._llm_timeout,
-                                            )
-                                except TimeoutError:
-                                    record_voice_stage("clarification_followup_llm", "timeout")
-                                    _vl().logger.error(
-                                        "Clarification follow-up LLM stage timed out after %.0fs",
-                                        self._llm_timeout,
-                                        extra={
-                                            "event": "pipeline_timeout",
-                                            "interaction_id": interaction_id,
-                                            "stage": "clarification_followup_llm",
-                                        },
-                                    )
-                                    continue
-
-                                if followup_response:
-                                    if not followup_response.endswith((".", "!", "?")):
-                                        followup_response = followup_response + "."
-                                    _vl().logger.info(
-                                        "[Voice] Clarification follow-up response ready; starting TTS",
-                                        extra={
-                                            "event": "voice_clarification_followup_response_ready",
-                                            "interaction_id": interaction_id,
-                                            "response_chars": len(followup_response),
-                                        },
-                                    )
-                                    token = _VOICE_INTERACTION_ID.set(interaction_id)
-                                    try:
-                                        try:
-                                            audio_device_kind = "speaker"
-                                            await asyncio.wait_for(
-                                                self._speak(followup_response),
-                                                timeout=self._tts_timeout,
-                                            )
-                                        except TimeoutError:
-                                            record_voice_stage(
-                                                "clarification_followup_tts", "timeout"
-                                            )
-                                            _vl().logger.error(
-                                                "Clarification follow-up TTS stage timed out after %.0fs",
-                                                self._tts_timeout,
-                                                extra={
-                                                    "event": "pipeline_timeout",
-                                                    "interaction_id": interaction_id,
-                                                    "stage": "clarification_followup_tts",
-                                                },
-                                            )
-                                            continue
-                                    finally:
-                                        _VOICE_INTERACTION_ID.reset(token)
-                            else:
-                                _vl().logger.info(
-                                    "[Voice] No usable immediate answer to clarification",
-                                    extra={
-                                        "event": "voice_clarification_followup_empty",
-                                        "interaction_id": interaction_id,
-                                        "initial_transcript_chars": len(transcript),
-                                        "followup_transcript_chars": len(followup_transcript),
-                                    },
-                                )
+                        continue
                     tracker.mark("tts_synthesis_end")
                     tracker.mark("playback_start")
                     tracker.log_summary()
@@ -1348,7 +1386,7 @@ class VoiceLoop:
                         extra={
                             "event": "tts_error",
                             "error_code": type(exc).__name__,
-                            "response_chars": len(llm_response or ""),
+                            "response_chars": len(state.llm_response or ""),
                         },
                     )
                     _emit("error")
@@ -1356,7 +1394,7 @@ class VoiceLoop:
                 except AudioDeviceError as exc:
                     record_voice_stage("audio_device", "failed")
                     self._report_audio_device_error(
-                        audio_device_kind,
+                        state.audio_device_kind,
                         exc,
                         interaction_id=interaction_id,
                     )

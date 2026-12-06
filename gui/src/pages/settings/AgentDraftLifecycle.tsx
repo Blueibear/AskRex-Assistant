@@ -61,6 +61,181 @@ const limitFields = [
     method: 'setAgentDraftReadRetryLimit' }
 ] as const
 
+type DraftFieldRenderer = {
+  selected: WorkspaceAgentRevision
+  editor: DraftEditor | undefined
+  disabled: boolean
+  busy: boolean
+  loadingText: boolean
+  currentEditor: { current: DraftEditor | null }
+  loadDraftText: (agent: WorkspaceAgentRevision, field: DraftEditorField) => Promise<void>
+  closeDraftEditor: (requestId?: string) => void
+  updateDraftEditorValue: (requestId: string, value: string) => void
+  runChange: (
+    perform: (requestId: string) => Promise<AgentDraftLifecycleResult | AgentDraftEditResult>,
+    draftAction?: DraftEditorField,
+    editorRequestId?: string
+  ) => Promise<void>
+}
+
+// Keep visit ownership and request admission in AgentDraftLifecycle.
+function renderDraftFieldEditors({
+  selected, editor, disabled, busy, loadingText, currentEditor,
+  loadDraftText, closeDraftEditor, updateDraftEditorValue, runChange
+}: DraftFieldRenderer): ReactElement {
+  return (
+    <div className="flex flex-wrap gap-2">
+      {automationFields.map(field => {
+        const { group, name: setting } = draftAutomationFields[field]
+        if (!editor) return (
+          <button key={field} type="button" className="rounded border border-border px-2 py-1"
+            disabled={disabled || busy || loadingText} onClick={() => void loadDraftText(selected, field)}>
+            Edit draft {group}
+          </button>
+        )
+        if (editor.field !== field) return null
+        const add = editor.saved === 'false'
+        const target = editor.saved === null ? `existing ${group}` : setting
+        return (
+          <div key={field} className="space-y-2">
+            <p>{editor.saved === null ? `This draft has existing ${group} you can remove.`
+              : add ? `This draft has no saved ${setting}.` : `This draft has a saved ${setting}.`}</p>
+            <p className="text-xs text-text-secondary">Draft settings stay inactive.</p>
+            <button type="button" className="rounded border border-border px-2 py-1"
+              disabled={disabled || busy} onClick={() => void runChange(requestId => window.rex.setAgentDraftAutomation(
+                selected.agentId, selected.scope, selected.revision, requestId, field, add
+              ), field, editor.requestId)}>
+              Review {add ? 'adding' : 'removing'} {target}
+            </button>
+            <button type="button" className="ml-2 rounded border border-border px-2 py-1"
+              disabled={disabled || busy} onClick={() => closeDraftEditor(editor.requestId)}>Close editor</button>
+          </div>
+        )
+      })}
+      {!editor && <button type="button" className="rounded border border-border px-2 py-1"
+        disabled={disabled || busy || loadingText} onClick={() => void loadDraftText(selected, 'clockAllowed')}>
+        Review local clock access
+      </button>}
+      {editor?.field === 'clockAllowed' && (
+        <div className="space-y-2">
+          <p>{editor.saved === null ? 'The existing clock rules require separate review.'
+            : editor.saved === 'true' ? 'This draft allows reading the local clock.'
+              : 'This draft has no local clock access.'}</p>
+          {editor.saved !== null && <button type="button" className="rounded border border-border px-2 py-1"
+            disabled={disabled || busy} onClick={() => void runChange(requestId => window.rex.setAgentDraftClock(
+              selected.agentId, selected.scope, selected.revision, requestId, editor.saved === 'false'
+            ), 'clockAllowed', editor.requestId)}>
+            {editor.saved === 'true' ? 'Review removing clock access' : 'Review allowing clock access'}
+          </button>}
+          <button type="button" className="rounded border border-border px-2 py-1"
+            disabled={disabled || busy} onClick={() => closeDraftEditor(editor.requestId)}>Close editor</button>
+        </div>
+      )}
+      {!editor && <button type="button" className="rounded border border-border px-2 py-1"
+        disabled={disabled || busy || loadingText} onClick={() => void loadDraftText(selected, 'motionAllowed')}>
+        Review iPhone motion access
+      </button>}
+      {editor?.field === 'motionAllowed' && (
+        <div className="space-y-2">
+          <p>{editor.saved === null ? 'The existing iPhone motion rules require separate review.'
+            : editor.saved === 'true' ? 'This draft lets the agent ask for one iPhone gyroscope reading at a time.'
+              : 'This draft has no iPhone motion access.'}</p>
+          {editor.saved !== null && <button type="button" className="rounded border border-border px-2 py-1"
+            disabled={disabled || busy} onClick={() => void runChange(requestId => window.rex.setAgentDraftMotion(
+              selected.agentId, selected.scope, selected.revision, requestId, editor.saved === 'false'
+            ), 'motionAllowed', editor.requestId)}>
+            {editor.saved === 'true' ? 'Review removing iPhone motion access' : 'Review allowing iPhone motion access'}
+          </button>}
+          <button type="button" className="rounded border border-border px-2 py-1"
+            disabled={disabled || busy} onClick={() => closeDraftEditor(editor.requestId)}>Close editor</button>
+        </div>
+      )}
+      {!editor && <button type="button" className="rounded border border-border px-2 py-1"
+        disabled={disabled || busy || loadingText} onClick={() => void loadDraftText(selected, 'privateMemory')}>
+        Review private memory access
+      </button>}
+      {editor?.field === 'privateMemory' && (
+        <div className="space-y-2">
+          <p>{editor.saved === null ? 'This draft’s memory policy cannot be edited here.'
+            : editor.saved === 'true' ? 'Private memory access is allowed in this draft.'
+              : 'Private memory access is off in this draft.'}</p>
+          {editor.saved !== null && <button type="button" className="rounded border border-border px-2 py-1"
+            disabled={disabled || busy} onClick={() => void runChange(requestId => window.rex.setAgentDraftPrivateMemory(
+              selected.agentId, selected.scope, selected.revision, requestId, editor.saved === 'false'
+            ), 'privateMemory', editor.requestId)}>
+            {editor.saved === 'true' ? 'Review turning off access' : 'Review allowing access'}
+          </button>}
+          <button type="button" className="rounded border border-border px-2 py-1"
+            disabled={disabled || busy} onClick={() => closeDraftEditor(editor.requestId)}>Close editor</button>
+        </div>
+      )}
+      {textFields.map(({ key, label, maxLength }) => {
+        if (editor?.field === key) {
+          const text = editor.value.trim()
+          const canSave = Boolean(text) && text !== editor.saved && !/[\p{C}\p{Zl}\p{Zp}]/u.test(text)
+          return (
+            <form key={key} className="flex flex-wrap items-end gap-2" onSubmit={event => {
+              event.preventDefault()
+              if (!canSave || currentEditor.current !== editor) return
+              void runChange(requestId => window.rex.setAgentDraftText(
+                selected.agentId, selected.scope, selected.revision, requestId, key, text
+              ), key, editor.requestId)
+            }}>
+              <label className="flex min-w-0 flex-1 flex-col gap-1">
+                <span>{label}</span>
+                {editor.saved === null && <span className="text-xs">Legacy text cannot be shown here.</span>}
+                <input type="text" className="rounded border border-border bg-surface px-2 py-1"
+                  value={editor.value} maxLength={maxLength} required disabled={disabled || busy}
+                  onChange={event => updateDraftEditorValue(editor.requestId, event.target.value)} />
+              </label>
+              <button type="submit" className="rounded border border-border px-2 py-1"
+                disabled={disabled || busy || !canSave}>Review {key}</button>
+              <button type="button" className="rounded border border-border px-2 py-1"
+                disabled={disabled || busy} onClick={() => closeDraftEditor(editor.requestId)}>Close editor</button>
+            </form>
+          )
+        }
+        if (editor) return null
+        return <button key={key} type="button" className="rounded border border-border px-2 py-1"
+          disabled={disabled || busy || loadingText} onClick={() => void loadDraftText(selected, key)}>Edit {key}</button>
+      })}
+      {limitFields.map(({ key, label, name, min, max, method }) => {
+        if (!editor) return (
+          <button key={key} type="button" className="rounded border border-border px-2 py-1"
+            disabled={disabled || busy || loadingText} onClick={() => void loadDraftText(selected, key)}>
+            Edit {name}
+          </button>
+        )
+        if (editor.field !== key) return null
+        const value = Number(editor.value)
+        const canSave = editor.value.trim() !== '' && Number.isInteger(value) &&
+          value >= min && value <= max && String(value) !== editor.saved
+        return (
+          <form key={key} className="flex flex-wrap items-end gap-2" onSubmit={event => {
+            event.preventDefault()
+              if (!canSave || currentEditor.current !== editor) return
+            void runChange(requestId => window.rex[method](
+              selected.agentId, selected.scope, selected.revision, requestId, value
+            ), key, editor.requestId)
+          }}>
+            <label className="flex flex-col gap-1">
+              <span>{label}</span>
+              <input type="number" min={min} max={max} step={1} required
+                className="rounded border border-border bg-surface px-2 py-1"
+                value={editor.value} disabled={disabled || busy}
+                onChange={event => updateDraftEditorValue(editor.requestId, event.target.value)} />
+            </label>
+            <button type="submit" className="rounded border border-border px-2 py-1"
+              disabled={disabled || busy || !canSave}>Review {name}</button>
+            <button type="button" className="rounded border border-border px-2 py-1"
+              disabled={disabled || busy} onClick={() => closeDraftEditor(editor.requestId)}>Close editor</button>
+          </form>
+        )
+      })}
+    </div>
+  )
+}
+
 export function AgentDraftLifecycle({ agents, memoryAgents = [], scopes, disabled, reload }: {
   agents: WorkspaceAgentRevision[] | undefined
   memoryAgents?: WorkspaceAgent[]
@@ -409,155 +584,10 @@ export function AgentDraftLifecycle({ agents, memoryAgents = [], scopes, disable
                 ), 'clone')
               }}>Duplicate draft</button>
           </form>
-          <div className="flex flex-wrap gap-2">
-            {automationFields.map(field => {
-              const { group, name: setting } = draftAutomationFields[field]
-              if (!editor) return (
-                <button key={field} type="button" className="rounded border border-border px-2 py-1"
-                  disabled={disabled || busy || loadingText} onClick={() => void loadDraftText(selected, field)}>
-                  Edit draft {group}
-                </button>
-              )
-              if (editor.field !== field) return null
-              const add = editor.saved === 'false'
-              const target = editor.saved === null ? `existing ${group}` : setting
-              return (
-                <div key={field} className="space-y-2">
-                  <p>{editor.saved === null ? `This draft has existing ${group} you can remove.`
-                    : add ? `This draft has no saved ${setting}.` : `This draft has a saved ${setting}.`}</p>
-                  <p className="text-xs text-text-secondary">Draft settings stay inactive.</p>
-                  <button type="button" className="rounded border border-border px-2 py-1"
-                    disabled={disabled || busy} onClick={() => void runChange(requestId => window.rex.setAgentDraftAutomation(
-                      selected.agentId, selected.scope, selected.revision, requestId, field, add
-                    ), field, editor.requestId)}>
-                    Review {add ? 'adding' : 'removing'} {target}
-                  </button>
-                  <button type="button" className="ml-2 rounded border border-border px-2 py-1"
-                    disabled={disabled || busy} onClick={() => closeDraftEditor(editor.requestId)}>Close editor</button>
-                </div>
-              )
-            })}
-            {!editor && <button type="button" className="rounded border border-border px-2 py-1"
-              disabled={disabled || busy || loadingText} onClick={() => void loadDraftText(selected, 'clockAllowed')}>
-              Review local clock access
-            </button>}
-            {editor?.field === 'clockAllowed' && (
-              <div className="space-y-2">
-                <p>{editor.saved === null ? 'The existing clock rules require separate review.'
-                  : editor.saved === 'true' ? 'This draft allows reading the local clock.'
-                    : 'This draft has no local clock access.'}</p>
-                {editor.saved !== null && <button type="button" className="rounded border border-border px-2 py-1"
-                  disabled={disabled || busy} onClick={() => void runChange(requestId => window.rex.setAgentDraftClock(
-                    selected.agentId, selected.scope, selected.revision, requestId, editor.saved === 'false'
-                  ), 'clockAllowed', editor.requestId)}>
-                  {editor.saved === 'true' ? 'Review removing clock access' : 'Review allowing clock access'}
-                </button>}
-                <button type="button" className="rounded border border-border px-2 py-1"
-                  disabled={disabled || busy} onClick={() => closeDraftEditor(editor.requestId)}>Close editor</button>
-              </div>
-            )}
-            {!editor && <button type="button" className="rounded border border-border px-2 py-1"
-              disabled={disabled || busy || loadingText} onClick={() => void loadDraftText(selected, 'motionAllowed')}>
-              Review iPhone motion access
-            </button>}
-            {editor?.field === 'motionAllowed' && (
-              <div className="space-y-2">
-                <p>{editor.saved === null ? 'The existing iPhone motion rules require separate review.'
-                  : editor.saved === 'true' ? 'This draft lets the agent ask for one iPhone gyroscope reading at a time.'
-                    : 'This draft has no iPhone motion access.'}</p>
-                {editor.saved !== null && <button type="button" className="rounded border border-border px-2 py-1"
-                  disabled={disabled || busy} onClick={() => void runChange(requestId => window.rex.setAgentDraftMotion(
-                    selected.agentId, selected.scope, selected.revision, requestId, editor.saved === 'false'
-                  ), 'motionAllowed', editor.requestId)}>
-                  {editor.saved === 'true' ? 'Review removing iPhone motion access' : 'Review allowing iPhone motion access'}
-                </button>}
-                <button type="button" className="rounded border border-border px-2 py-1"
-                  disabled={disabled || busy} onClick={() => closeDraftEditor(editor.requestId)}>Close editor</button>
-              </div>
-            )}
-            {!editor && <button type="button" className="rounded border border-border px-2 py-1"
-              disabled={disabled || busy || loadingText} onClick={() => void loadDraftText(selected, 'privateMemory')}>
-              Review private memory access
-            </button>}
-            {editor?.field === 'privateMemory' && (
-              <div className="space-y-2">
-                <p>{editor.saved === null ? 'This draft’s memory policy cannot be edited here.'
-                  : editor.saved === 'true' ? 'Private memory access is allowed in this draft.'
-                    : 'Private memory access is off in this draft.'}</p>
-                {editor.saved !== null && <button type="button" className="rounded border border-border px-2 py-1"
-                  disabled={disabled || busy} onClick={() => void runChange(requestId => window.rex.setAgentDraftPrivateMemory(
-                    selected.agentId, selected.scope, selected.revision, requestId, editor.saved === 'false'
-                  ), 'privateMemory', editor.requestId)}>
-                  {editor.saved === 'true' ? 'Review turning off access' : 'Review allowing access'}
-                </button>}
-                <button type="button" className="rounded border border-border px-2 py-1"
-                  disabled={disabled || busy} onClick={() => closeDraftEditor(editor.requestId)}>Close editor</button>
-              </div>
-            )}
-            {textFields.map(({ key, label, maxLength }) => {
-              if (editor?.field === key) {
-                const text = editor.value.trim()
-                const canSave = Boolean(text) && text !== editor.saved && !/[\p{C}\p{Zl}\p{Zp}]/u.test(text)
-                return (
-                  <form key={key} className="flex flex-wrap items-end gap-2" onSubmit={event => {
-                    event.preventDefault()
-                    if (!canSave || currentEditor.current !== editor) return
-                    void runChange(requestId => window.rex.setAgentDraftText(
-                      selected.agentId, selected.scope, selected.revision, requestId, key, text
-                    ), key, editor.requestId)
-                  }}>
-                    <label className="flex min-w-0 flex-1 flex-col gap-1">
-                      <span>{label}</span>
-                      {editor.saved === null && <span className="text-xs">Legacy text cannot be shown here.</span>}
-                      <input type="text" className="rounded border border-border bg-surface px-2 py-1"
-                        value={editor.value} maxLength={maxLength} required disabled={disabled || busy}
-                        onChange={event => updateDraftEditorValue(editor.requestId, event.target.value)} />
-                    </label>
-                    <button type="submit" className="rounded border border-border px-2 py-1"
-                      disabled={disabled || busy || !canSave}>Review {key}</button>
-                    <button type="button" className="rounded border border-border px-2 py-1"
-                      disabled={disabled || busy} onClick={() => closeDraftEditor(editor.requestId)}>Close editor</button>
-                  </form>
-                )
-              }
-              if (editor) return null
-              return <button key={key} type="button" className="rounded border border-border px-2 py-1"
-                disabled={disabled || busy || loadingText} onClick={() => void loadDraftText(selected, key)}>Edit {key}</button>
-            })}
-            {limitFields.map(({ key, label, name, min, max, method }) => {
-              if (!editor) return (
-                <button key={key} type="button" className="rounded border border-border px-2 py-1"
-                  disabled={disabled || busy || loadingText} onClick={() => void loadDraftText(selected, key)}>
-                  Edit {name}
-                </button>
-              )
-              if (editor.field !== key) return null
-              const value = Number(editor.value)
-              const canSave = editor.value.trim() !== '' && Number.isInteger(value) &&
-                value >= min && value <= max && String(value) !== editor.saved
-              return (
-                <form key={key} className="flex flex-wrap items-end gap-2" onSubmit={event => {
-                  event.preventDefault()
-                    if (!canSave || currentEditor.current !== editor) return
-                  void runChange(requestId => window.rex[method](
-                    selected.agentId, selected.scope, selected.revision, requestId, value
-                  ), key, editor.requestId)
-                }}>
-                  <label className="flex flex-col gap-1">
-                    <span>{label}</span>
-                    <input type="number" min={min} max={max} step={1} required
-                      className="rounded border border-border bg-surface px-2 py-1"
-                      value={editor.value} disabled={disabled || busy}
-                      onChange={event => updateDraftEditorValue(editor.requestId, event.target.value)} />
-                  </label>
-                  <button type="submit" className="rounded border border-border px-2 py-1"
-                    disabled={disabled || busy || !canSave}>Review {name}</button>
-                  <button type="button" className="rounded border border-border px-2 py-1"
-                    disabled={disabled || busy} onClick={() => closeDraftEditor(editor.requestId)}>Close editor</button>
-                </form>
-              )
-            })}
-          </div>
+          {renderDraftFieldEditors({
+            selected, editor, disabled, busy, loadingText, currentEditor,
+            loadDraftText, closeDraftEditor, updateDraftEditorValue, runChange
+          })}
           {editor?.field === 'instructions' && (
             <p className="text-xs text-text-secondary">Keep passwords and other secrets out of agent instructions.</p>
           )}
