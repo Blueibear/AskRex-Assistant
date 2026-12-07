@@ -578,7 +578,7 @@ const rexAPI = {
     ipcRenderer.invoke('rex:listWakeWords'),
   getSetupWakeWordStatus: (wakeWordId: string): Promise<WakeWordStatus> =>
     ipcRenderer.invoke('rex:getSetupWakeWordStatus', wakeWordId),
-  getWakeWordStatus: (settings?: VoiceSettings): Promise<WakeWordStatus> =>
+  getWakeWordStatus: (settings?: Partial<VoiceSettings>): Promise<WakeWordStatus> =>
     ipcRenderer.invoke('rex:getWakeWordStatus', settings),
   previewWakeWordSample: (
     wakeWordId: string

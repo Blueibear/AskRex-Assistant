@@ -7,6 +7,7 @@ not indexed, promoted to memory, or injected into unrelated turns.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import uuid
@@ -18,6 +19,8 @@ from pathlib import Path
 from rex.mobile_api import errors as merr
 from rex.mobile_api.db import connect
 from rex.mobile_api.errors import MobileApiError
+
+logger = logging.getLogger(__name__)
 
 MAX_FILENAME_CHARS = 120
 _FILENAME_CONTROL = re.compile(r"[\\/:\x00-\x1f\x7f]+")
@@ -373,7 +376,7 @@ class MobileAttachmentStore:
             try:
                 conn.execute("ROLLBACK")
             except Exception:
-                pass
+                logger.warning("Attachment transaction rollback failed")
             # Content is authorized only by its metadata row.  If inserting
             # or committing that row fails, do not leave an unreachable file
             # containing private upload data behind.
@@ -435,7 +438,7 @@ class MobileAttachmentStore:
             try:
                 conn.execute("ROLLBACK")
             except Exception:
-                pass
+                logger.warning("Attachment transaction rollback failed")
             raise
         finally:
             conn.close()

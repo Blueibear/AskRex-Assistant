@@ -493,8 +493,9 @@ class TestMobileAttachments:
         )
         assert not os.path.exists(storage)
 
+    @pytest.mark.parametrize("rollback_fails", [False, True])
     def test_metadata_persistence_failure_removes_created_attachment_file(
-        self, services, monkeypatch
+        self, services, monkeypatch, caplog, rollback_fails
     ) -> None:
         real_connect = attachment_module.connect
 
@@ -505,6 +506,8 @@ class TestMobileAttachments:
             def execute(self, sql, *args):
                 if sql.lstrip().startswith("INSERT INTO mobile_conversation_attachments"):
                     raise sqlite3.DatabaseError("forced metadata failure")
+                if rollback_fails and sql == "ROLLBACK":
+                    raise sqlite3.DatabaseError("synthetic private rollback failure")
                 return self.connection.execute(sql, *args)
 
             def close(self) -> None:
@@ -525,6 +528,8 @@ class TestMobileAttachments:
                 max_per_conversation=5,
             )
         assert list(services.attachment_store.storage_root.iterdir()) == []
+        assert ("Attachment transaction rollback failed" in caplog.text) is rollback_fails
+        assert "synthetic private rollback failure" not in caplog.text
 
     def test_expired_file_unlink_failure_keeps_retryable_metadata(
         self, services, monkeypatch

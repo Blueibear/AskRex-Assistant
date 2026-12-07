@@ -219,24 +219,26 @@ export function useVoiceSettingsController() {
     }
   }, [form.ttsEngine, loading]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const { wakeWordBackend, wakeWord, customWakeWordId, wakeWordPhrase,
+    wakeWordModelPath, wakeWordEmbeddingPath } = form
   useEffect(() => {
     if (loading) return
+    let current = true
     window.rex
-      .getWakeWordStatus(form)
+      .getWakeWordStatus({
+        wakeWordBackend, wakeWord, customWakeWordId, wakeWordPhrase,
+        wakeWordModelPath, wakeWordEmbeddingPath
+      })
       .then((status) => {
-        setWakeWordStatus(status)
+        if (current) setWakeWordStatus(status)
       })
       .catch(() => {
-        setWakeWordStatus(null)
+        if (current) setWakeWordStatus(null)
       })
+    return () => { current = false }
   }, [
-    loading,
-    form.wakeWordBackend,
-    form.wakeWord,
-    form.customWakeWordId,
-    form.wakeWordPhrase,
-    form.wakeWordModelPath,
-    form.wakeWordEmbeddingPath
+    loading, wakeWordBackend, wakeWord, customWakeWordId,
+    wakeWordPhrase, wakeWordModelPath, wakeWordEmbeddingPath
   ])
 
   function showSaved(field: keyof VoiceSettings): void {
