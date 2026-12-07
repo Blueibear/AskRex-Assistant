@@ -49,6 +49,7 @@ class FakeIMAP4SSL:
                         containing :data:`DEFAULT_RAW_HEADERS`.
         login_raises:   If not ``None``, ``login()`` raises this exception.
         select_result:  Return value of ``select()``.
+        uid_validity:   Mailbox generation returned by ``response("UIDVALIDITY")``.
         close_result:   Return value of ``close()``.
         logout_result:  Return value of ``logout()``.
     """
@@ -60,6 +61,7 @@ class FakeIMAP4SSL:
         fetch_result: IMAPFetchResponse | None = None,
         login_raises: Exception | None = None,
         select_result: IMAPResponse = ("OK", [b"1"]),
+        uid_validity: bytes | None = None,
         list_result: IMAPResponse = ("OK", [b'(\\HasNoChildren) "/" "INBOX"']),
         close_result: IMAPResponse = ("OK", [b"Closed"]),
         logout_result: IMAPResponse = ("BYE", [b"Logging out"]),
@@ -71,6 +73,7 @@ class FakeIMAP4SSL:
         )
         self._login_raises = login_raises
         self._select_result = select_result
+        self._uid_validity = uid_validity
         self._list_result = list_result
         self._close_result = close_result
         self._logout_result = logout_result
@@ -102,6 +105,9 @@ class FakeIMAP4SSL:
     def list(self, directory: str = "", pattern: str = "*") -> IMAPResponse:
         self.list_calls.append((directory, pattern))
         return self._list_result
+
+    def response(self, code: str) -> IMAPResponse:
+        return (code, [self._uid_validity if code == "UIDVALIDITY" else None])
 
     def search(self, charset: Any, *criteria: str) -> IMAPResponse:
         self.search_calls.append((charset, *criteria))

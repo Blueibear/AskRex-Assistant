@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import re
 import uuid
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 from rex.calendar_service import CalendarEvent
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 _DT_FORMAT_BASIC = "%Y%m%dT%H%M%S"
 _DT_FORMAT_UTC = "%Y%m%dT%H%M%SZ"
 _DATE_FORMAT = "%Y%m%d"
+_OCCURRENCE_PROPERTIES = {"UID", "DTSTART", "STATUS"}
 
 
 def _unfold(text: str) -> str:
@@ -90,7 +92,7 @@ def _unescape(text: str) -> str:
     )
 
 
-def parse_ics(text: str) -> list[CalendarEvent]:
+def parse_ics(text: str, *, for_notifications: bool = False) -> list[CalendarEvent]:
     """Parse ICS text and return a list of CalendarEvents.
 
     Only VEVENT components are extracted.  Recurring events (RRULE) are not
@@ -98,6 +100,7 @@ def parse_ics(text: str) -> list[CalendarEvent]:
 
     Args:
         text: Raw ``.ics`` file content.
+        for_notifications: Accept only identifiable, unambiguous UTC one-time events.
 
     Returns:
         List of parsed events, sorted by start_time.
@@ -108,20 +111,51 @@ def parse_ics(text: str) -> list[CalendarEvent]:
     events: list[CalendarEvent] = []
     in_vevent = False
     current: dict[str, str | list[str]] = {}
+    uid_counts: Counter[str] = Counter()
+    components: list[str] = []
+    seen_properties: set[str] = set()
 
     for line in lines:
         stripped = line.strip()
         if not stripped:
             continue
 
-        if stripped == "BEGIN:VEVENT":
+        property_header = stripped.partition(":")[0]
+        field = property_header.partition(";")[0].upper()
+        component_line = stripped
+        if for_notifications:
+            component_field = property_header.upper()
+            if component_field == "BEGIN":
+                component_line = stripped.upper()
+                if component_line == "BEGIN:VEVENT" and components not in ([], ["VCALENDAR"]):
+                    return []
+                components.append(component_line[6:])
+            elif component_field == "END":
+                component_line = stripped.upper()
+                if not components or components.pop() != component_line[4:]:
+                    return []
+                if component_line != "END:VEVENT":
+                    continue
+            elif (
+                components == ["VCALENDAR"]
+                and field == "METHOD"
+                and stripped.rpartition(":")[2].strip().upper() == "CANCEL"
+            ):
+                return []
+            if in_vevent and component_line != "END:VEVENT" and components[-1:] != ["VEVENT"]:
+                continue
+
+        if component_line == "BEGIN:VEVENT":
             in_vevent = True
             current = {"attendees": []}
+            seen_properties.clear()
             continue
 
-        if stripped == "END:VEVENT":
+        if component_line == "END:VEVENT":
+            if not in_vevent:
+                continue
             in_vevent = False
-            event = _build_event(current)
+            event = _build_event(current, for_notifications=for_notifications)
             if event is not None:
                 events.append(event)
             continue
@@ -129,22 +163,37 @@ def parse_ics(text: str) -> list[CalendarEvent]:
         if not in_vevent:
             continue
 
-        upper = stripped.upper()
-        if upper.startswith("SUMMARY"):
+        if for_notifications and field in _OCCURRENCE_PROPERTIES:
+            if field in seen_properties:
+                current["repeated_occurrence_property"] = "yes"
+            seen_properties.add(field)
+        if field == "SUMMARY":
             current["summary"] = _unescape(_extract_value(stripped))
-        elif upper.startswith("DTSTART"):
+        elif field == "DTSTART":
             current["dtstart"] = _extract_dt_value(stripped)
-        elif upper.startswith("DTEND"):
+            if for_notifications and property_header.upper() not in {
+                "DTSTART",
+                "DTSTART;VALUE=DATE-TIME",
+            }:
+                current["unsupported_start_parameters"] = "yes"
+        elif field == "DTEND":
             current["dtend"] = _extract_dt_value(stripped)
-        elif upper.startswith("DURATION"):
+        elif field == "DURATION":
             current["duration"] = _extract_value(stripped)
-        elif upper.startswith("LOCATION"):
+        elif field == "LOCATION":
             current["location"] = _unescape(_extract_value(stripped))
-        elif upper.startswith("DESCRIPTION"):
+        elif field == "DESCRIPTION":
             current["description"] = _unescape(_extract_value(stripped))
-        elif upper.startswith("UID"):
-            current["uid"] = _extract_value(stripped)
-        elif upper.startswith("ATTENDEE"):
+        elif field == "UID":
+            uid = _extract_value(stripped)
+            current["uid"] = uid
+            if for_notifications:
+                uid_counts[uid] += 1
+        elif field == "STATUS":
+            current["status"] = _extract_value(stripped).upper()
+        elif field in {"RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"}:
+            current["has_recurrence"] = "yes"
+        elif field == "ATTENDEE":
             # ATTENDEE;CN=Alice:mailto:alice@example.com
             value = _extract_value(stripped)
             if value.lower().startswith("mailto:"):
@@ -153,6 +202,11 @@ def parse_ics(text: str) -> list[CalendarEvent]:
             if isinstance(attendees, list):
                 attendees.append(value)
 
+    if for_notifications:
+        if components:
+            return []
+        # A sibling VEVENT may cancel or replace this one even when it has no DTSTART.
+        events = [event for event in events if uid_counts[event.event_id] == 1]
     events.sort(key=lambda e: e.start_time)
     return events
 
@@ -175,7 +229,7 @@ def _parse_duration(dur: str) -> timedelta | None:
     return timedelta(days=days, hours=hours, minutes=minutes, seconds=seconds)
 
 
-def _build_event(raw: dict) -> CalendarEvent | None:
+def _build_event(raw: dict, *, for_notifications: bool) -> CalendarEvent | None:
     """Convert parsed ICS property dict into a CalendarEvent."""
     summary = raw.get("summary")
     dtstart_str = raw.get("dtstart")
@@ -184,10 +238,20 @@ def _build_event(raw: dict) -> CalendarEvent | None:
         logger.debug("Skipping VEVENT with missing SUMMARY or DTSTART")
         return None
 
+    if for_notifications and (
+        not raw.get("uid")
+        or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", str(dtstart_str))
+        or raw.get("unsupported_start_parameters")
+        or raw.get("has_recurrence")
+        or raw.get("repeated_occurrence_property")
+        or raw.get("status", "CONFIRMED") not in {"CONFIRMED", "TENTATIVE"}
+    ):
+        return None
+
     try:
         start_dt, is_all_day = _parse_dt(str(dtstart_str))
-    except ValueError as exc:
-        logger.warning("Skipping VEVENT: bad DTSTART: %s", exc)
+    except ValueError:
+        logger.warning("Skipping VEVENT with an invalid start time")
         return None
 
     # Determine end time

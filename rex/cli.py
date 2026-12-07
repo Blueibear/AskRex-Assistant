@@ -71,6 +71,8 @@ from rex.commands import (  # noqa: E402
     email_calendar,
     ha,
     identity,
+    lessons,
+    lexicon,
     memory,
     messaging,
     mobile,
@@ -149,6 +151,8 @@ from rex.commands.ha import (  # noqa: E402,F401
     cmd_ha,
 )
 from rex.commands.identity import cmd_identify, cmd_voice_id, cmd_whoami  # noqa: E402,F401
+from rex.commands.lessons import cmd_lessons  # noqa: E402,F401
+from rex.commands.lexicon import cmd_lexicon  # noqa: E402,F401
 from rex.commands.memory import cmd_kb, cmd_memory, cmd_remember  # noqa: E402,F401
 from rex.commands.messaging import cmd_msg, cmd_notify  # noqa: E402,F401
 from rex.commands.mobile import cmd_mobile_api, cmd_mobile_user  # noqa: E402,F401
@@ -206,6 +210,8 @@ def create_parser() -> argparse.ArgumentParser:
     dashboard.register(subparsers)
     mobile.register(subparsers)
     background.register(subparsers)
+    lessons.register(subparsers)
+    lexicon.register(subparsers)
 
     return parser
 

@@ -98,6 +98,7 @@ REQUIRED_BRIDGES=(
   rex_memories_bridge.py
   rex_file_extract_bridge.py
   rex_history_bridge.py
+  rex_notifications_bridge.py
   rex_ha_mutation_bridge.py
   rex_identity_bridge.py
   rex_voice_bridge.py

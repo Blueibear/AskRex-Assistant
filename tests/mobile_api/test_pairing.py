@@ -14,8 +14,23 @@ from rex.mobile_api.device_proof import (
 )
 from rex.mobile_api.pairing import PairingAuthority, PairingError
 from rex.mobile_api.tls import TransportBinding
+from tests.mobile_api.conftest import create_user, paired_login_tokens, request_presence_enrollment
 
 SCOPES = ["chat.send", "chat.history.read", "voice.use"]
+
+
+def test_presence_key_cannot_be_approved_for_pairing(client, services):
+    user_id = create_user("james", "correct-horse", admin=True)
+    tokens = paired_login_tokens(client, "james", "correct-horse")
+    enrollment = request_presence_enrollment(client, tokens)
+
+    authority = services.pairing_authority
+    challenge = authority.create_challenge(user_id=user_id, scopes=SCOPES)
+    submitted = authority.submit_proof(_payload(challenge, enrollment["_presence_private_key"]))
+    with pytest.raises(PairingError, match="approval key cannot be used"):
+        authority.approve(submitted.request_id, approved_by="desktop-test")
+
+
 TEST_BINDING = TransportBinding(
     server_url="https://rex.example.test:8765",
     certificate_fingerprint="a" * 64,

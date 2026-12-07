@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from rex.actions.lifecycle import ActionState
 from rex.tools.dispatcher import ToolDispatcher
 from rex.tools.execution import ToolExecutionLifecycle, ToolOutcome
 from rex.tools.registry import Tool, ToolRegistry
@@ -176,6 +177,50 @@ def test_handler_normalized_outcome_is_preserved() -> None:
     )
     assert result.status == ToolOutcome.CONFIRMATION_REQUIRED
     assert result.detail == "Confirm lock.unlock."
+
+
+def test_read_handler_cannot_attest_its_own_result(no_disk_audit) -> None:
+    output = {"status": "verified", "detail": "Claimed verification.", "value": 3}
+    result = execute(
+        FakeTool(
+            name="read_thing",
+            handler=lambda **_kwargs: output,
+            operation="read",
+            requires_identity=False,
+            required_args=(),
+        ),
+        args={},
+    )
+
+    assert result.status == ToolOutcome.COMPLETED
+    assert result.output == output
+    assert result.lifecycle.state is ActionState.COMPLETED
+    assert result.detail == "Completed read_thing."
+    receipt = no_disk_audit.log.call_args.args[0].tool_result
+    assert receipt["lifecycle"]["state"] == "completed"
+
+
+def test_mcp_tool_stays_blocked_even_with_a_registered_handler() -> None:
+    handler = MagicMock(return_value={"ok": True})
+    registry = ToolRegistry()
+    registry.register(
+        Tool(
+            name="mcp:fixture:tool:read",
+            description="Synthetic MCP preview",
+            capability_tags=[],
+            requires_config=[],
+            handler=handler,
+        )
+    )
+    result = ToolDispatcher(registry).dispatch(
+        "mcp:fixture:tool:read",
+        {},
+        {"user_id": "james", "granted_permissions": {"admin"}},
+    )
+    assert result.status == ToolOutcome.UNAVAILABLE
+    assert "isolated" in (result.error or "")
+    assert result.success is False
+    handler.assert_not_called()
 
 
 def test_canonical_dispatcher_enforces_lifecycle_for_mutations() -> None:

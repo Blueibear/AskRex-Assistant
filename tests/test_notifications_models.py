@@ -19,7 +19,9 @@ def _make_store() -> NotificationStore:
     """Return an in-memory-ish store using a temp file that is auto-cleaned."""
     tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
     tmp.close()
-    return NotificationStore(db_path=Path(tmp.name))
+    return NotificationStore(
+        db_path=Path(tmp.name), owner_user_id="00000000-0000-4000-8000-000000000001"
+    )
 
 
 def _make_notification(**kwargs: object) -> Notification:

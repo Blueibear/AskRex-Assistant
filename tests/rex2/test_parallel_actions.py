@@ -216,6 +216,46 @@ def test_verification_required_mutation_fails_closed_on_completed_only_result() 
     assert result.success is False
 
 
+@pytest.mark.parametrize("receipt", ["exact", "status_only", "wrong_action", "wrong_plan"])
+def test_dependency_requires_exact_action_evidence(receipt: str) -> None:
+    calls = []
+
+    def dispatch(name, args, context):
+        calls.append(name)
+        if name != "write":
+            return _result(name, "completed", plan_id=context["plan_id"])
+        if receipt == "status_only":
+            return ToolResult(success=True, status="verified", request_id=context["request_id"])
+        action = "earlier-write" if receipt == "wrong_action" else context["request_id"]
+        plan = "earlier-plan" if receipt == "wrong_plan" else context["plan_id"]
+        return _result(action, "verified", plan_id=plan)
+
+    graph = ActionGraph(
+        plan_id="exact-evidence",
+        nodes=(
+            ActionNode("grandchild", "grandchild", dependencies=("child",)),
+            ActionNode("child", "child", dependencies=("write",)),
+            ActionNode("write", "write", operation=ToolOperation.MUTATION),
+        ),
+    )
+    operations = dict.fromkeys(("child", "grandchild"), ToolOperation.READ)
+    operations["write"] = ToolOperation.MUTATION
+    result = ActionGraphExecutor(
+        SimpleNamespace(dispatch=dispatch), operation_resolver=operations.__getitem__
+    ).execute(graph)
+
+    if receipt == "exact":
+        assert calls == ["write", "child", "grandchild"]
+        assert result.success
+    else:
+        assert calls == ["write"]
+        assert result.records["write"].lifecycle.state is ActionState.UNVERIFIED
+        assert result.records["write"].tool_result is None
+        assert result.records["child"].blocked_reason is not None
+        assert result.records["grandchild"].blocked_reason is not None
+        assert not result.success
+
+
 def test_real_dispatcher_rechecks_confirmation_and_permissions(monkeypatch) -> None:
     monkeypatch.setattr(
         "rex.tools.execution.get_audit_logger",
@@ -310,6 +350,237 @@ def test_only_trusted_confirmation_resolver_can_release_graph_boundary() -> None
     assert dispatcher.calls == ["mutate"]
     assert allowed.lifecycle.state is ActionState.VERIFIED
     assert resolution_calls == ["mutate", "mutate"]
+
+
+def test_graph_only_reviews_the_next_admitted_action_once() -> None:
+    dispatcher = RecordingDispatcher(statuses={"first": "verified", "second": "verified"})
+    graph = ActionGraph(
+        plan_id="serial-review",
+        nodes=(
+            ActionNode("denied", "write", authorized=False, confirmation_required=True),
+            ActionNode("mismatch", "write", confirmation_required=True),
+            ActionNode("first", "write", operation="mutation", confirmation_required=True),
+            ActionNode("second", "write", operation="mutation", confirmation_required=True),
+        ),
+    )
+
+    def confirm(node: ActionNode, _context: dict[str, Any]) -> bool:
+        dispatcher.events.append(f"review:{node.action_id}")
+        return True
+
+    result = ActionGraphExecutor(
+        dispatcher,
+        operation_resolver=lambda _name: ToolOperation.MUTATION,
+        confirmation_resolver=confirm,
+    ).execute(graph)
+
+    assert (
+        result.records["denied"].blocked_reason
+        == "Authorization is required before scheduling this action"
+    )
+    assert "does not match" in (result.records["mismatch"].blocked_reason or "")
+    assert dispatcher.events == [
+        "review:first",
+        "start:first",
+        "end:first",
+        "review:second",
+        "start:second",
+        "end:second",
+    ]
+
+
+@pytest.mark.parametrize("field", ["arguments", "owner"])
+def test_graph_review_cannot_change_the_approved_invocation(field: str) -> None:
+    dispatcher = RecordingDispatcher(statuses={"write": "verified"})
+    arguments = {"settings": {"level": 20}}
+    graph = ActionGraph(
+        plan_id="review-input",
+        nodes=(
+            ActionNode(
+                "write",
+                "write",
+                args=arguments,
+                operation=ToolOperation.MUTATION,
+                confirmation_required=True,
+            ),
+        ),
+    )
+
+    def confirm(node: ActionNode, ambient: dict[str, Any]) -> bool:
+        assert node.args["settings"]["level"] == 20
+        assert ambient["user_id"] == "james"
+        if field == "arguments":
+            node.args["settings"]["level"] = 80
+        else:
+            ambient["user_id"] = "other-owner"
+        return True
+
+    result = ActionGraphExecutor(
+        dispatcher,
+        operation_resolver=lambda _name: ToolOperation.MUTATION,
+        confirmation_resolver=confirm,
+    ).execute(graph, {"user_id": "james"})
+
+    assert result.records["write"].blocked_reason is not None
+    assert arguments == {"settings": {"level": 20}}
+    assert dispatcher.calls == []
+
+
+def test_graph_cancellation_during_review_does_not_dispatch() -> None:
+    dispatcher = RecordingDispatcher(statuses={"write": "verified"})
+    cancellation = TurnCancellation("review-turn")
+
+    def confirm(_node: ActionNode, _context: dict[str, Any]) -> bool:
+        cancellation.cancel("review_visit_ended")
+        return True
+
+    graph = ActionGraph(
+        plan_id="cancelled-review",
+        nodes=(ActionNode("write", "write", operation="mutation", confirmation_required=True),),
+    )
+    executor = ActionGraphExecutor(
+        dispatcher,
+        operation_resolver=lambda _name: ToolOperation.MUTATION,
+        confirmation_resolver=confirm,
+    )
+
+    with turn_cancellation_scope(cancellation):
+        result = executor.execute(graph)
+
+    assert result.records["write"].lifecycle.state is ActionState.CANCELLED
+    assert dispatcher.calls == []
+
+
+@pytest.mark.parametrize("condition", ["tool_changed", "deadline_passed", "invalid_approval"])
+def test_graph_rechecks_admission_after_review(condition: str) -> None:
+    dispatcher = RecordingDispatcher(statuses={"write": "verified"})
+    operation = ToolOperation.MUTATION
+    now = 0.0
+
+    def confirm(_node: ActionNode, _context: dict[str, Any]) -> Any:
+        nonlocal operation, now
+        if condition == "tool_changed":
+            operation = ToolOperation.READ
+        elif condition == "deadline_passed":
+            now = 10.0
+        return "accepted" if condition == "invalid_approval" else True
+
+    graph = ActionGraph(
+        plan_id="reviewed-action",
+        nodes=(ActionNode("write", "write", operation="mutation", confirmation_required=True),),
+    )
+    result = ActionGraphExecutor(
+        dispatcher,
+        operation_resolver=lambda _name: operation,
+        confirmation_resolver=confirm,
+        clock=lambda: now,
+    ).execute(graph, deadline=5.0)
+
+    assert result.records["write"].blocked_reason is not None
+    assert dispatcher.calls == []
+
+
+def test_preparer_failures_block_before_dispatch() -> None:
+    from rex.actions.graph_executor import PREPARATION_BLOCK_REASON
+
+    dispatcher = RecordingDispatcher()
+    operations = {"a": ToolOperation.READ, "b": ToolOperation.READ}
+    graph = ActionGraph(plan_id="prepare-fail", nodes=(ActionNode("a", "a"), ActionNode("b", "b")))
+
+    def prepare(node, _records):
+        if node.action_id == "a":
+            raise RuntimeError("boom")
+        return {"not": "a preparation"}
+
+    result = ActionGraphExecutor(
+        dispatcher, operation_resolver=operations.__getitem__, node_preparer=prepare
+    ).execute(graph)
+
+    assert dispatcher.calls == []
+    assert result.records["a"].blocked_reason == PREPARATION_BLOCK_REASON
+    assert result.records["b"].blocked_reason == PREPARATION_BLOCK_REASON
+    assert result.success is False
+
+
+def test_preparation_has_exactly_one_outcome() -> None:
+    from rex.actions.graph_executor import NodePreparation
+
+    with pytest.raises(ValueError):
+        NodePreparation(args={}, skip_reason="branch")
+    with pytest.raises(ValueError):
+        NodePreparation(skip_reason="branch", block_reason="no")
+
+
+def test_prepared_args_replace_declared_args_and_skips_settle_dependencies() -> None:
+    from rex.actions.graph_executor import NodePreparation
+
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def dispatch(name, args, context):
+        seen.append((name, dict(args)))
+        return _result(context["request_id"], "completed", plan_id=context["plan_id"])
+
+    graph = ActionGraph(
+        plan_id="prepared",
+        nodes=(
+            ActionNode("optional", "optional", args={"declared": True}),
+            ActionNode("after", "after", args={"declared": True}, dependencies=("optional",)),
+        ),
+    )
+
+    def prepare(node, records):
+        if node.action_id == "optional":
+            return NodePreparation(skip_reason="branch not taken")
+        assert records["optional"].skipped
+        return NodePreparation(args={"resolved": 1})
+
+    result = ActionGraphExecutor(
+        SimpleNamespace(dispatch=dispatch),
+        operation_resolver=lambda _name: ToolOperation.READ,
+        node_preparer=prepare,
+    ).execute(graph)
+
+    assert seen == [("after", {"resolved": 1})]
+    assert result.records["optional"].skipped is True
+    assert result.records["optional"].success is False
+    assert result.success is True
+
+
+def test_graph_where_every_node_is_skipped_is_not_successful() -> None:
+    from rex.actions.graph_executor import NodePreparation
+
+    dispatcher = RecordingDispatcher()
+    graph = ActionGraph(plan_id="all-skipped", nodes=(ActionNode("a", "a"),))
+    result = ActionGraphExecutor(
+        dispatcher,
+        operation_resolver=lambda _name: ToolOperation.READ,
+        node_preparer=lambda _node, _records: NodePreparation(skip_reason="no"),
+    ).execute(graph)
+
+    assert dispatcher.calls == []
+    assert result.success is False
+
+
+def test_deadline_is_checked_again_at_dispatch() -> None:
+    from rex.actions.graph_executor import DEADLINE_BLOCK_REASON
+
+    dispatcher = RecordingDispatcher()
+    graph = ActionGraph(plan_id="late", nodes=(ActionNode("a", "a"),))
+    readings: list[float] = []
+
+    def clock() -> float:
+        # Before the deadline at scheduling time, past it at every later read.
+        readings.append(0.0 if not readings else 10.0)
+        return readings[-1]
+
+    result = ActionGraphExecutor(
+        dispatcher,
+        operation_resolver=lambda _name: ToolOperation.READ,
+        clock=clock,
+    ).execute(graph, deadline=5.0)
+
+    assert dispatcher.calls == []
+    assert result.records["a"].blocked_reason == DEADLINE_BLOCK_REASON
 
 
 class CancellationAwareDispatcher:

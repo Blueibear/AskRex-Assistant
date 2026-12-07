@@ -131,6 +131,85 @@ routes still use the complete intent, permission, action, verification, and resp
 Provider reliability/cooldown feedback is intentionally layered by US-111 rather than inferred
 from private request content.
 
+### ChatGPT subscription connection
+
+The locally hosted Electron app offers Continue with ChatGPT in AI settings.
+The authenticated main window opens the system browser through a private
+process pipe to Core. Leaving the owner visit closes the pipe and cancels
+the loopback sign-in attempt. Settings can add and explicitly choose among
+protected registrations for the owner, reconnect or sign out the selected
+registration, and load its model catalog. Adding another account leaves the
+current choice active. The vault binds each registration to the verified
+issuer identity and issued client ID. Settings receives a display label and
+an opaque selection ID. A selection change invalidates pending discovery,
+including a switch away and back. Model discovery rechecks the active visit
+and selected session after the TLS connection, before sending its bearer,
+and again before returning the model list. Token refresh checks the visit
+before sending the refresh request. A rotation already sent can finish
+writing its replacement before the retired visit's result is withheld.
+The internal text turn checks the active TurnEngine's desktop owner, the
+exact selected account and saved model, the account's fresh catalog, and
+live authorization for the submitted message. The trusted review decision
+must carry a digest for the exact owner, turn, registration, and encoded
+request. The turn checks it again before sending or delivering a reply.
+Provider JSON replies with duplicate members or non-JSON constants are
+rejected before their fields can affect authorization or model selection.
+ModelRouter excludes the plan route from automatic provider selection and
+rechecks current routing policy before cloud work. Local-only and unknown
+routing modes block the route. The AI Settings composer can review a draft
+locally or ask Core to check included usage for that exact draft. Core
+requires supported evidence of credit exclusion before the desktop can ask
+for native send confirmation. The current production verifier withholds
+submission while that evidence is unavailable. Only a completed reply for
+the active visit is displayed. Drafts and replies are cleared when Settings
+is hidden or closed.
+Local models and OpenAI API keys remain distinct choices with their own
+capabilities and billing. Subscription failures leave the route unavailable
+until the user chooses an authorized connection.
+
+The browser flow validates registration and plan-use scope before activating
+a session. The protected vault serializes rotating-token refresh. The internal
+adapter sends only the submitted text to the official Responses API with
+storage disabled, closes rejected or cancelled streams, and requires a
+completed terminal event. The canonical response builder checks the whole
+reply without loading history, caching replies, or adding suggestions. An
+unsupported factual or action claim is withheld. Turn events carry the
+provider and sanitized outcomes. The owner's canonical audit log records
+connection operations and internal text outcomes using fixed labels. It
+stores no account or model identifiers, session data, or message text. The
+settings link lets the user review usage on ChatGPT. Desktop chat integration
+still needs trusted disclosure, account credit checks and response delivery.
+Live acceptance requires owner sign-in, discovery, inference, restart and sign-out.
+
+### AirLLM evaluation boundary
+
+The optional AirLLM investigation runs outside the product. Evaluate pinned
+local model snapshots with remote model code disabled, synthetic context and
+bounded CPU, GPU, storage, and network access. Compare cancellation, cold and
+warm latency, usefulness, and speech workload contention against the existing
+local route. Upstream VRAM measurements describe their stated hardware and
+workloads. The local benchmark determines feasibility for AskRex.
+
+The separate November 24, 2026 RTX 3060 smoke report compared the same
+Qwen2.5 0.5B checkpoint. AirLLM on NVMe took 4.704 seconds to first token
+and 16.520 seconds for four tokens. The two warm direct GPU trials finished
+in 0.122 and 0.133 seconds. Both paths got the arithmetic wrong. Cache
+states differed, and AirLLM had one NVMe trial.
+
+The separate 7B NVMe report measured 112.799 seconds for four AirLLM BF16
+tokens and an incorrect arithmetic answer. The Q4_K_M run with all 29 layers
+reported on CUDA answered correctly in 0.197 seconds. Both quantized
+structured-output trials returned fenced JSON and failed the raw JSON check.
+The runtimes, precision and cache behavior differed. For this desktop, the
+evaluation defers AirLLM for interactive and routine background tasks.
+Reopen only for a defined offline workload with an acceptable latency and
+quality budget, or materially improved offload performance or hardware.
+
+If evidence and later authorization support a provider, integrate it through
+the existing TurnEngine, model router, permissions, resource scheduling, and
+verification. The first candidates are opt-in idle or asynchronous work with
+an explicit resource budget.
+
 ### Action lifecycle and verification
 
 `rex/actions/lifecycle.py` is the canonical action-truth contract used by generic
@@ -147,6 +226,15 @@ otherwise they remain `unverified`. Workflow steps consume the same lifecycle ev
 and do not advance on `unverified`, `failed`, `cancelled`, or other non-success states.
 Home Assistant preserves expected/actual postcondition evidence, and OpenClaw results
 carry the same lifecycle into their audit/workflow paths.
+
+The exact learned-light pilot is available in Desktop Tasks under approved
+workflow steps when `ASKREX_LEARNED_LIGHT_PILOT=1` is present at desktop startup.
+It accepts one typed `light.*` power request and requires one unambiguous,
+active owner-approved procedure. A native dialog names the exact light and
+power state. Core rechecks the active procedure, owner permissions, and
+Home Assistant connection at execution and readback. A verified result requires
+independent state observation. The flag defaults off. Installed Windows and
+authorized live Home Assistant acceptance are tracked separately.
 
 ### Guarded procedural experience memory
 

@@ -114,6 +114,16 @@ class TestSendToEmail:
 
         mock_svc.send.assert_not_called()
 
+    def test_conflicting_owner_blocks_before_email_service_access(self, tmp_path):
+        notifier = _make_notifier(tmp_path)
+        notification = _make_notification(user_id="other-owner")
+        notification.metadata["user_id"] = "fixture-owner"
+
+        with patch("rex.notification.get_email_service") as service:
+            notifier._send_to_email(notification)
+
+        service.assert_not_called()
+
     def test_raises_on_send_failure(self, tmp_path):
         notifier = _make_notifier(tmp_path)
         notification = _make_notification()
@@ -162,6 +172,78 @@ class TestSendToEmail:
 
 
 class TestDigestFlushEmailDelivery:
+    def test_saved_email_digest_only_combines_matching_owner_recipient_and_account(self, tmp_path):
+        notifier = _make_notifier(tmp_path)
+        for title, user, recipient, account in [
+            ("First owner A", "owner-a", "shared@example.invalid", "work"),
+            ("Second owner A", "owner-a", "shared@example.invalid", "work"),
+            ("Different account", "owner-a", "shared@example.invalid", "personal"),
+            ("Different recipient", "owner-a", "other@example.invalid", "work"),
+            ("Different owner", "owner-b", "shared@example.invalid", "work"),
+            ("Unassigned private legacy row", None, "shared@example.invalid", "work"),
+        ]:
+            notifier._queue_digest(
+                _make_notification(
+                    title=title,
+                    user_id=user,
+                    to_email=recipient,
+                    account_id=account,
+                    priority="digest",
+                )
+            )
+        conflict = _make_notification(title="Conflicting email owner", priority="digest")
+        conflict.metadata["user_id"] = "other-owner"
+        notifier._queue_digest(conflict)
+        notifier = _make_notifier(tmp_path)
+        service = _stub_email_service()
+        with patch("rex.notification.get_email_service", return_value=service):
+            assert notifier.flush_digests(channel="email") == 1
+
+        sent = {
+            (call.kwargs["user_id"], call.kwargs["to"], call.kwargs["account_id"]): call.kwargs[
+                "body"
+            ]
+            for call in service.send.call_args_list
+        }
+        assert len(sent) == 4
+        shared = sent["owner-a", "shared@example.invalid", "work"]
+        assert "First owner A" in shared and "Second owner A" in shared
+        assert "Different account" in sent["owner-a", "shared@example.invalid", "personal"]
+        assert "Different recipient" in sent["owner-a", "other@example.invalid", "work"]
+        assert "Different owner" in sent["owner-b", "shared@example.invalid", "work"]
+        assert sum("Different owner" in body for body in sent.values()) == 1
+        assert all("Unassigned private legacy row" not in body for body in sent.values())
+        assert [
+            item.title for item in _make_notifier(tmp_path).digest_queues["email"].notifications
+        ] == ["Unassigned private legacy row", "Conflicting email owner"]
+
+    def test_legacy_notifier_diagnostics_omit_private_values(self, tmp_path, caplog):
+        notifier = _make_notifier(tmp_path)
+        notification = _make_notification(title="Private-title-marker", body="Private-body-marker")
+        notification.id = "private-notification-id"
+        notification.idempotency_key = "private-idempotency-key"
+        notification.channel_preferences = ["email", "dashboard"]
+        service = _stub_email_service(ok=False, error="Private-provider-response")
+        with (
+            caplog.at_level("DEBUG", logger="rex.notification"),
+            patch("rex.notification.get_email_service", return_value=service),
+            patch("rex.retry.time.sleep"),
+        ):
+            notifier.send(notification)
+            notifier.send(notification)
+        assert "Notification dispatch retry" in caplog.text
+        assert "Skipping duplicate notification" in caplog.text
+        assert not any(
+            marker in caplog.text
+            for marker in (
+                notification.title,
+                notification.body,
+                notification.id,
+                notification.idempotency_key,
+                "Private-provider-response",
+            )
+        )
+
     def test_digest_flush_calls_email_service_send(self, tmp_path):
         notifier = _make_notifier(tmp_path)
         # Queue a digest notification

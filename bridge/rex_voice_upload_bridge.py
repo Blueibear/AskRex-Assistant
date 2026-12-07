@@ -21,6 +21,8 @@ import json
 import sys
 from contextlib import redirect_stdout
 
+from rex.runtime.foreground import track_runtime_foreground
+
 
 def main() -> None:
     try:
@@ -39,11 +41,12 @@ def main() -> None:
         sys.exit(1)
 
     try:
-        with redirect_stdout(sys.stderr):
-            from rex.custom_voices import save_custom_voice
+        with track_runtime_foreground():
+            with redirect_stdout(sys.stderr):
+                from rex.custom_voices import save_custom_voice
 
-            result = save_custom_voice(file_path, voice_name)
-        print(json.dumps(result), flush=True)
+                result = save_custom_voice(file_path, voice_name)
+            print(json.dumps(result), flush=True)
         if not result.get("ok"):
             sys.exit(1)
     except Exception as exc:

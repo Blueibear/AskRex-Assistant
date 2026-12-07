@@ -97,9 +97,10 @@ def test_claude_requires_verified_checks_before_merge() -> None:
     claude = _text("CLAUDE.md")
     audit = AUDIT.read_text(encoding="utf-8")
     contributing = _text("CONTRIBUTING.md")
-    assert "`master` is not branch-protected" in claude
-    assert "Do not use `gh pr merge --auto`" in claude
-    assert "all required GitHub checks are green on the exact PR head" in claude
+    assert "active default-branch ruleset" in claude
+    assert "Wheel Contents Smoke Test" in claude
+    assert "Do not push directly to the default branch or use automatic merging" in claude
+    assert "every applicable CI and security check on the exact PR head" in claude
     assert "GitHub reports `master` is not branch-protected" in audit
     assert (
         "Do not merge a PR until every required GitHub check is green on the exact head"

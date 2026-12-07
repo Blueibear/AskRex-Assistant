@@ -1,0 +1,707 @@
+{
+  "schema": "askrex.flight_recorder.v1",
+  "max_reply_chars": 12000,
+  "vectors": [
+    {
+      "name": "tool_heavy_truncated",
+      "preview": {
+        "schema": "askrex.flight_recorder.v1",
+        "enabled": true,
+        "traces": [
+          {
+            "trace_id": "000000000001",
+            "source": "electron",
+            "outcome": "completed",
+            "turns": 1,
+            "truncated": true,
+            "dropped_details": 0,
+            "events": [
+              {
+                "origin": "turn",
+                "name": "turn_started",
+                "offset_ms": 0.0,
+                "details": {}
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 3.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 5.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 6.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 7.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 8.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 10.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 11.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 12.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 13.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 15.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 16.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 17.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 18.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 20.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 21.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 22.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 23.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 25.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 26.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 27.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 28.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 30.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 31.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 32.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 33.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 35.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 36.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 37.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 38.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 40.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 41.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 42.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 43.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 45.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 46.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 47.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 48.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 50.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 51.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 52.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 53.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 55.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 56.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 57.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 58.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 60.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 61.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 62.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 63.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 65.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 66.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 67.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 68.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 70.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 71.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 72.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 73.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 75.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 76.25,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 77.5,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 78.75,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 80.0,
+                "details": {
+                  "outcome": "verified"
+                }
+              },
+              {
+                "origin": "turn",
+                "name": "completed",
+                "offset_ms": 81.25,
+                "details": {}
+              }
+            ],
+            "explanation": {
+              "failing_stage": null,
+              "facts": [
+                "An independent tool verifier started.",
+                "An independent tool verifier confirmed the outcome.",
+                "The electron trace ended completed."
+              ],
+              "next_evidence": [],
+              "complete_timeline": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "failed_engine_load",
+      "preview": {
+        "schema": "askrex.flight_recorder.v1",
+        "enabled": true,
+        "traces": [
+          {
+            "trace_id": "000000000001",
+            "source": "electron",
+            "outcome": "failed",
+            "turns": 1,
+            "truncated": false,
+            "dropped_details": 1,
+            "events": [
+              {
+                "origin": "turn",
+                "name": "turn_started",
+                "offset_ms": 0.0,
+                "details": {}
+              },
+              {
+                "origin": "turn",
+                "name": "model_progress",
+                "offset_ms": 1.25,
+                "details": {
+                  "status": "started"
+                }
+              },
+              {
+                "origin": "resource",
+                "name": "warm_lease",
+                "offset_ms": 2.5,
+                "duration_ms": 42.5,
+                "details": {
+                  "admission": "resident",
+                  "wait": "waited"
+                }
+              },
+              {
+                "origin": "resource",
+                "name": "warm_lease",
+                "offset_ms": 3.75,
+                "duration_ms": 3.0,
+                "details": {
+                  "admission": "failed",
+                  "wait": "none"
+                }
+              },
+              {
+                "origin": "turn",
+                "name": "failed",
+                "offset_ms": 5.0,
+                "details": {}
+              }
+            ],
+            "explanation": {
+              "failing_stage": "warm_lease",
+              "facts": [
+                "A local engine was already loaded in memory.",
+                "A local engine was busy with another task, so this use waited for it.",
+                "A local engine could not be made ready for use.",
+                "The turn ended failed after the warm_lease stage.",
+                "Observed 5.0 ms after the trace started."
+              ],
+              "next_evidence": [
+                "Check free memory and GPU memory, and whether another voice or model task was using the same local engine at this time."
+              ],
+              "complete_timeline": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "mixed_completed",
+      "preview": {
+        "schema": "askrex.flight_recorder.v1",
+        "enabled": true,
+        "traces": [
+          {
+            "trace_id": "000000000001",
+            "source": "electron",
+            "outcome": "completed",
+            "turns": 1,
+            "truncated": false,
+            "dropped_details": 1,
+            "events": [
+              {
+                "origin": "turn",
+                "name": "turn_started",
+                "offset_ms": 0.0,
+                "details": {}
+              },
+              {
+                "origin": "turn",
+                "name": "route_progress",
+                "offset_ms": 1.25,
+                "details": {}
+              },
+              {
+                "origin": "resource",
+                "name": "warm_lease",
+                "offset_ms": 2.5,
+                "duration_ms": 812.125,
+                "details": {
+                  "admission": "loaded",
+                  "wait": "none"
+                }
+              },
+              {
+                "origin": "turn",
+                "name": "model_progress",
+                "offset_ms": 3.75,
+                "details": {
+                  "status": "returned"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 5.0,
+                "details": {
+                  "outcome": "started"
+                }
+              },
+              {
+                "origin": "verification",
+                "name": "independent_verification",
+                "offset_ms": 6.25,
+                "details": {
+                  "outcome": "unverified"
+                }
+              },
+              {
+                "origin": "turn",
+                "name": "response_progress",
+                "offset_ms": 7.5,
+                "details": {
+                  "stage": "response_builder",
+                  "status": "evidence_unavailable"
+                }
+              },
+              {
+                "origin": "turn",
+                "name": "completed",
+                "offset_ms": 8.75,
+                "details": {}
+              }
+            ],
+            "explanation": {
+              "failing_stage": null,
+              "facts": [
+                "A local engine was loaded and kept in memory.",
+                "An independent tool verifier started.",
+                "An independent tool verifier did not confirm the outcome.",
+                "The electron trace ended completed."
+              ],
+              "next_evidence": [],
+              "complete_timeline": true
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

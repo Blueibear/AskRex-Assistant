@@ -1,8 +1,9 @@
-import { dialog, ipcMain } from 'electron'
+import { dialog, ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron'
 import { spawn } from 'child_process'
 import type { Memory, MemoryUpdateInput, Procedure } from '../../types/ipc'
 import { bridgeSpawnOptions, resolveBridgePath, resolvePythonCommand } from '../bridgeResolver'
 import { privateSessionPayload, type ElectronSessionIdentity } from '../sessionIdentity'
+import { isTrustedRendererUrl } from '../window'
 
 /**
  * Call rex_memories_bridge.py with a JSON payload via stdin and resolve the
@@ -14,30 +15,25 @@ function callMemoriesBridge(payload: Record<string, unknown>): Promise<Record<st
 
     const py = spawn(resolvePythonCommand(), [scriptPath], {
       ...bridgeSpawnOptions(),
-      stdio: ['pipe', 'pipe', 'pipe']
+      stdio: ['pipe', 'pipe', 'ignore']
     })
 
     let stdout = ''
-    let stderr = ''
 
     py.stdout.on('data', (chunk: Buffer) => {
       stdout += chunk.toString()
     })
 
-    py.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString()
-    })
-
     py.on('close', (code) => {
       if (code !== 0) {
-        reject(new Error(`Memories bridge exited with code ${code}: ${stderr.slice(0, 300)}`))
+        reject(new Error(`Memories bridge exited with code ${code}.`))
         return
       }
       try {
         const result = JSON.parse(stdout.trim()) as Record<string, unknown>
         resolve(result)
       } catch {
-        reject(new Error(`Failed to parse memories bridge response: ${stdout.slice(0, 200)}`))
+        reject(new Error('Failed to parse memories bridge response.'))
       }
     })
 
@@ -94,37 +90,15 @@ async function getProcedures(session: ElectronSessionIdentity): Promise<Procedur
 async function mutateProcedure(
   session: ElectronSessionIdentity,
   id: string,
-  command: 'procedures-approve' | 'procedures-disable' | 'procedures-revoke',
-  confirmed = false
+  command: 'procedures-disable' | 'procedures-revoke'
 ): Promise<Procedure> {
   const result = await callMemoriesBridge(
-    privateSessionPayload(session, { command, id, ...(confirmed ? { confirmed: true } : {}) })
+    privateSessionPayload(session, { command, id })
   )
   if (!result.ok) {
     throw new Error((result.error as string | undefined) ?? 'Failed to update learned procedure')
   }
   return result.procedure as Procedure
-}
-
-async function approveProcedure(
-  session: ElectronSessionIdentity,
-  id: string
-): Promise<Procedure> {
-  const response = await dialog.showMessageBox({
-    type: 'warning',
-    title: 'Approve learned procedure?',
-    message: 'Approve this learned procedure for future execution?',
-    detail:
-      'This procedure was learned from a verified outcome. If it can mutate state or carries elevated risk, approval allows it to become active, but current permissions and safety checks still apply on every execution.',
-    buttons: ['Cancel', 'Approve'],
-    defaultId: 0,
-    cancelId: 0,
-    noLink: true
-  })
-  if (response.response !== 1) {
-    throw new Error('Procedure approval cancelled')
-  }
-  return mutateProcedure(session, id, 'procedures-approve', true)
 }
 
 async function deleteProcedure(session: ElectronSessionIdentity, id: string): Promise<void> {
@@ -136,7 +110,18 @@ async function deleteProcedure(session: ElectronSessionIdentity, id: string): Pr
   }
 }
 
-export function registerMemoriesHandlers(session: ElectronSessionIdentity): void {
+export function registerMemoriesHandlers(
+  session: ElectronSessionIdentity, window: BrowserWindow | null
+): void {
+  let confirmation: AbortController | null = null
+  const retireApproval = (): void => { confirmation?.abort() }
+  window?.on('hide', retireApproval)
+  window?.on('close', retireApproval)
+  window?.webContents.on('render-process-gone', retireApproval)
+  window?.webContents.on('did-start-navigation', (details) => {
+    if (details.isMainFrame) retireApproval()
+  })
+
   ipcMain.handle('rex:getMemories', async (): Promise<Memory[]> => {
     return getMemories(session)
   })
@@ -157,8 +142,68 @@ export function registerMemoriesHandlers(session: ElectronSessionIdentity): void
     return getProcedures(session)
   })
 
-  ipcMain.handle('rex:approveProcedure', async (_event, id: string): Promise<Procedure> => {
-    return approveProcedure(session, id)
+  ipcMain.handle('rex:approveProcedure', async (event: IpcMainInvokeEvent, id: unknown): Promise<Procedure> => {
+    const currentWindow = (): boolean => {
+      const frame = event.senderFrame
+      return !!window && !window.isDestroyed() && window.isVisible() &&
+        !window.webContents.isDestroyed() && event.sender === window.webContents &&
+        !!frame && frame === window.webContents.mainFrame && isTrustedRendererUrl(frame.url)
+    }
+    if (!window || confirmation || !currentWindow() || typeof id !== 'string' ||
+      !/^proc_[a-f0-9]{24}$/.test(id)) {
+      throw new Error('A current desktop procedure review is required.')
+    }
+    const request = new AbortController()
+    confirmation = request
+    try {
+      const pending = await callMemoriesBridge(privateSessionPayload(session, {
+        command: 'procedures-review', id
+      }))
+      const procedure = pending.procedure as Partial<Procedure> | undefined
+      const { revision, steps, reviewedLight } = pending
+      if (request.signal.aborted || !currentWindow() || pending.ok !== true ||
+        procedure?.id !== id || procedure.ownerId !== session.userId ||
+        procedure.status !== 'pending_approval' ||
+        typeof procedure.name !== 'string' || !procedure.name.trim() || procedure.name.length > 160 ||
+        /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(procedure.name) ||
+        typeof revision !== 'string' || !/^[a-f0-9]{64}$/.test(revision) ||
+        !Array.isArray(steps) || steps.length === 0 || steps.length > 12 ||
+        !steps.every((step) => typeof step === 'string' && /^[a-zA-Z0-9_.:-]{1,120}$/.test(step)) ||
+        (reviewedLight !== undefined && (
+          typeof reviewedLight !== 'string' ||
+          !/^Turn (on|off) light\.[a-z0-9_]{1,122}$/.test(reviewedLight) ||
+          /[\r\n]/.test(reviewedLight)
+        ))) {
+        throw new Error('Procedure review unavailable.')
+      }
+      const response = await dialog.showMessageBox(window, {
+        type: 'warning',
+        title: 'Approve learned procedure?',
+        message: procedure.name,
+        detail: `${reviewedLight ?? `Steps: ${steps.join(', ')}`}\n\nApproval saves this procedure for future use. Each execution still requires current permissions and safety checks.`,
+        buttons: ['Cancel', 'Approve'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+        signal: request.signal
+      })
+      if (response.response === 1 && !request.signal.aborted && currentWindow()) {
+        const result = await callMemoriesBridge(privateSessionPayload(session, {
+          command: 'procedures-approve', id, confirmed: true, expected_revision: revision
+        }))
+        const approved = result.procedure as Procedure | undefined
+        if (!request.signal.aborted && currentWindow() && result.ok === true &&
+          approved?.id === id && approved.status === 'active' && approved.ownerId === session.userId) {
+          return approved
+        }
+        throw new Error('Procedure approval unconfirmed.')
+      }
+    } catch {
+      throw new Error('Could not confirm procedure approval.')
+    } finally {
+      confirmation = null
+    }
+    throw new Error('Procedure approval cancelled')
   })
 
   ipcMain.handle('rex:disableProcedure', async (_event, id: string): Promise<Procedure> => {

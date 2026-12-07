@@ -12,9 +12,86 @@ import inspect
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
+from rex.evidence import UNSUPPORTED_FACTUAL_RESPONSE, Citation, ResponseEvidence
+from rex.response.arithmetic import is_verified_arithmetic_reply
+from rex.response.conversational import is_conversational_reply
+
 logger = logging.getLogger(__name__)
+
+
+_FICTION_RESPONSE_PATTERN = re.compile(
+    r"\b(?:once upon a time|dragon|wizard|enchanted|kingdom|fairy tale)\b", re.IGNORECASE
+)
+_SUBJECTIVE_OPINION_PATTERN = re.compile(
+    r"^\s*i\s+(?:prefer|like|would choose|feel)\b[^,;:]{0,120}[.!]?\s*$", re.IGNORECASE
+)
+_FACTUAL_ANCHOR_PATTERN = re.compile(
+    r"\b(?:today|yesterday|tomorrow|current|real(?:-world)?|actual|weather|"
+    r"temperature|stock(?:\s+price)?|share\s+price|ticker|\d{1,4}(?:[.,]\d+)?|"
+    r"(?:19|20)\d{2})\b",
+    re.IGNORECASE,
+)
+_NAMED_FACT_PATTERN = re.compile(
+    r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}\s+"
+    r"(?:is|was|were|has|had|hosted|opened|won|lost|served|became|died|"
+    r"happened|occurred)\b"
+)
+_PAST_EVENT_PATTERN = re.compile(
+    r"\b(?:opened|hosted|won|lost|served|became|died|happened|occurred)\b",
+    re.IGNORECASE,
+)
+_DECLARATIVE_FACT_PATTERN = re.compile(
+    r"\b(?:[A-Za-z][A-Za-z'-]*|\d+)\s+(?:is|are|was|were|has|have|had|"
+    r"contains|includes|costs|weighs|lives|works|means|exists|exist|flies|"
+    r"live|contain|include|cost|weigh|work|mean|possesses|possess|orbits|orbit|"
+    r"causes|cause|belongs|belong|produces|produce|occurs|occur)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_demonstrably_non_factual_model_response(response: str, response_kind: object) -> bool:
+    """Accept only narrow, response-text-proven uncited creative or opinion output.
+
+    Request framing is deliberately insufficient.  The response itself must have
+    an explicit non-factual marker and must not contain a simple real-world
+    anchor, declarative assertion, named assertion, or past-event assertion.
+    Ambiguous output fails closed to the normal evidence requirement.
+    """
+    if not isinstance(response_kind, str) or not response.strip():
+        return False
+    if (
+        _FACTUAL_ANCHOR_PATTERN.search(response)
+        or _DECLARATIVE_FACT_PATTERN.search(response)
+        or _NAMED_FACT_PATTERN.search(response)
+        or _PAST_EVENT_PATTERN.search(response)
+    ):
+        return False
+    if response_kind == "fiction":
+        return bool(_FICTION_RESPONSE_PATTERN.search(response))
+    if response_kind == "opinion":
+        return bool(_SUBJECTIVE_OPINION_PATTERN.search(response))
+    return False
+
+
+_DISPLAY_LABELS = frozenset({"Additional info:"})
+
+
+def _is_conversational_model_reply(response: str) -> bool:
+    """Apply the R1 conversational allow-list to the complete delivered body.
+
+    Every delivered sentence is checked, whatever produced it: a harmless
+    model prefix cannot carry appended plugin or enrichment text past the
+    gate, and a display label such as "Additional info" is not provenance
+    (F2).  Tool results never ground model prose; Rex renders local tool
+    results itself (F1).
+    """
+    # The display label itself asserts nothing; every line under it is still
+    # validated like any other delivered sentence.
+    body = "\n".join(line for line in response.splitlines() if line.strip() not in _DISPLAY_LABELS)
+    return is_conversational_reply(body)
 
 
 def home_assistant_status_message(
@@ -75,6 +152,9 @@ class FinalResponse:
     suggestions: list[str] = field(default_factory=list)
     followups: list[str] = field(default_factory=list)
     cache_hit: bool = False
+    citations: tuple[Citation, ...] = ()
+    evidence_errors: tuple[str, ...] = ()
+    terminal_evidence: dict[str, object] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -97,6 +177,7 @@ class ResponseBuilder:
         response_cache:   Optional :class:`~rex.response_cache.ResponseCache` instance.
         suggestion_engine: Optional :class:`~rex.suggestions.engine.SuggestionEngine`.
         followup_engine:  Optional follow-up engine instance.
+        evidence_now:     Optional UTC clock for deterministic evidence validation.
     """
 
     def __init__(
@@ -106,11 +187,15 @@ class ResponseBuilder:
         response_cache: Any = None,
         suggestion_engine: Any = None,
         followup_engine: Any = None,
+        evidence_now: datetime | None = None,
     ) -> None:
         self._settings = settings
         self._cache = response_cache
         self._suggestion_engine = suggestion_engine
         self._followup_engine = followup_engine
+        # An explicit clock keeps the deterministic evidence boundary testable
+        # without weakening the production freshness check.
+        self._evidence_now = evidence_now
 
     # ------------------------------------------------------------------
     # Cache lookup (pre-dispatch fast path)
@@ -155,12 +240,45 @@ class ResponseBuilder:
             A fully populated :class:`FinalResponse`.
         """
         base_text = action_result.response
+        citations: tuple[Citation, ...] = ()
+        evidence_errors: tuple[str, ...] = ()
+        terminal_evidence: dict[str, object] | None = None
+        evidence = getattr(action_result, "evidence", None)
+        if isinstance(evidence, ResponseEvidence):
+            validation = evidence.validate_response(
+                base_text,
+                requester_user_id=user_id,
+                now=self._evidence_now,
+            )
+            citations = validation.citations
+            evidence_errors = validation.errors
+            if not validation.accepted:
+                base_text = UNSUPPORTED_FACTUAL_RESPONSE
+            else:
+                terminal_evidence = evidence.terminal_evidence(
+                    base_text,
+                    requester_user_id=user_id,
+                    now=self._evidence_now,
+                )
+        elif getattr(action_result, "requires_evidence", False) is True or (
+            getattr(action_result, "model_generated", False) is True
+            and not _is_demonstrably_non_factual_model_response(
+                base_text, getattr(action_result, "model_response_kind", None)
+            )
+            and not _is_conversational_model_reply(base_text)
+            # A calculation needs correctness, not a source: only a reply made
+            # entirely of arithmetic that exact evaluation reproduces passes.
+            and not is_verified_arithmetic_reply(base_text, transcript)
+        ):
+            evidence_errors = ("factual response has no evidence",)
+            base_text = UNSUPPORTED_FACTUAL_RESPONSE
         text = base_text
-        contextual = self._get_contextual_suggestion(user_id)
-        if contextual and "?" not in text:
-            text = f"{text.rstrip()} By the way, {contextual}"
+        if not evidence_errors and "?" not in text:
+            contextual = self._take_contextual_suggestion(user_id)
+            if contextual:
+                text = f"{text.rstrip()} By the way, {contextual}"
         tts_text = _clean_for_tts(text)
-        suggestions = self._get_suggestions(user_id)
+        suggestions = [] if evidence_errors else self._get_suggestions(user_id)
         followups = self._get_followups(user_id)
 
         # Cache PUT: store result so identical future queries skip the LLM.
@@ -176,30 +294,30 @@ class ResponseBuilder:
             suggestions=suggestions,
             followups=followups,
             cache_hit=False,
+            citations=citations,
+            evidence_errors=evidence_errors,
+            terminal_evidence=terminal_evidence,
         )
 
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
 
-    def _get_contextual_suggestion(self, user_id: str | None = None) -> str | None:
+    def _take_contextual_suggestion(self, user_id: str | None = None) -> str | None:
         engine = self._suggestion_engine
         if engine is None or not user_id:
             return None
-        if inspect.getattr_static(engine, "pending_contextual_text", None) is None:
-            return None
-        getter = getattr(engine, "pending_contextual_text", None)
-        if not callable(getter):
+        if inspect.getattr_static(engine, "take_contextual_text", None) is None:
             return None
         try:
-            spoken = getter(user_id)
+            spoken = engine.take_contextual_text(user_id)
         except Exception as exc:
-            logger.debug("Failed to get contextual suggestion: %s", exc)
+            logger.debug("Failed to get contextual suggestion: %s", type(exc).__name__)
             return None
-        return str(spoken) if spoken else None
+        return spoken if isinstance(spoken, str) and spoken else None
 
     def _get_suggestions(self, user_id: str | None = None) -> list[str]:
-        """Return *user_id*'s pending suggestion text from the suggestion engine.
+        """Return *user_id*'s pending automation suggestion text.
 
         Pending suggestions are per-user (issue #303); without a *user_id* no
         suggestion is surfaced (fail closed).
@@ -207,10 +325,8 @@ class ResponseBuilder:
         engine = self._suggestion_engine
         if engine is None or not user_id:
             return []
-        if self._get_contextual_suggestion(user_id):
-            return []
         try:
-            spoken = engine.pending_spoken_text(user_id)
+            spoken = engine.pending_spoken_text(user_id, include_contextual=False)
             if spoken:
                 return [str(spoken)]
         except Exception as exc:

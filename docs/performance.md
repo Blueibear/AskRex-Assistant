@@ -116,6 +116,25 @@ and an unavailable local model. It validates bounded escalation, route/model sel
 privacy-safe timing evidence only. It does not prove live provider quality, availability, cost,
 or latency; US-111 owns provider reliability feedback and routing evaluation evidence.
 
+## Saved-memory retrieval profile
+
+Run `python scripts/rexbench.py --profile memory-retrieval --iterations 12` in a
+copy-scoped environment. Pass `--output` to save the JSON report in your test
+directory.
+
+The profile creates temporary, separate stores for two synthetic owners and
+builds their prompts concurrently. It measures context assembly with and
+without saved memory at 100, 1,000, and 10,000 records per owner, with 1,024
+and 8,192 token windows. Results include p50/p95 assembly time, snapshot
+bytes and the largest estimated token increase from adding memory. The run
+fails if a prompt misses the expected record, includes another owner's
+record or a superseded value, or exceeds the selected window.
+
+The timings include the real local snapshot read, ranking, and context
+assembly. The profile does not run a reasoning model, speech engine, or
+background dreaming worker. Use matching hardware and run settings when
+comparing results.
+
 ## Identity-safe context cache
 
 US-105 caches only deterministic private context fragments that are expensive to rebuild

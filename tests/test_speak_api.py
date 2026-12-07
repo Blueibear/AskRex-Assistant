@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import sys
+import tempfile
 import threading
+from types import ModuleType
 
 import pytest
 
@@ -32,6 +35,72 @@ def test_tts_lock_is_lock():
     import rex_speak_api
 
     assert isinstance(rex_speak_api._tts_lock, type(threading.Lock()))
+
+
+@pytest.mark.parametrize(
+    ("model", "requires_xtts_registry"),
+    [
+        ("tts_models/multilingual/multi-dataset/xtts_v2", True),
+        ("tts_models/multilingual/multi-dataset/xtts_v1.1", True),
+        ("tts_models/multilingual/multi-dataset/your_tts", False),
+    ],
+)
+def test_speak_api_model_loading(monkeypatch, model, requires_xtts_registry):
+    import rex_speak_api
+    from rex import tts_utils
+    from rex.assistant_errors import TextToSpeechError
+
+    registry_ready = False
+    registrations = []
+    constructors = []
+
+    def register():
+        registrations.append(True)
+        return registry_ready
+
+    class FakeTTS:
+        def __init__(self, *, model_name, progress_bar):
+            constructors.append((model_name, progress_bar))
+
+    fake_api = ModuleType("TTS.api")
+    fake_api.TTS = FakeTTS
+    monkeypatch.setitem(sys.modules, "TTS.api", fake_api)
+    monkeypatch.setattr(tts_utils, "find_spec", lambda name: object())
+    monkeypatch.setattr(tts_utils, "apply_xtts_safe_globals", register)
+    monkeypatch.setattr(rex_speak_api, "find_spec", lambda name: object())
+    monkeypatch.setattr(rex_speak_api, "DEFAULT_TTS_MODEL", model)
+    monkeypatch.setattr(rex_speak_api, "_TTS_ENGINE", None)
+
+    with rex_speak_api._tts_lock:
+        if requires_xtts_registry:
+            with pytest.raises(TextToSpeechError):
+                rex_speak_api._get_tts_engine()
+            assert constructors == []
+            assert rex_speak_api._TTS_ENGINE is None
+            registry_ready = True
+
+        engine = rex_speak_api._get_tts_engine()
+        assert rex_speak_api._get_tts_engine() is engine
+
+    assert constructors == [(model, False)]
+    assert registrations == ([True, True] if requires_xtts_registry else [])
+
+
+def test_failed_speech_initialization_leaves_no_temp_audio(monkeypatch, tmp_path):
+    import rex_speak_api
+    from rex.assistant_errors import TextToSpeechError
+
+    def fail_to_load():
+        raise TextToSpeechError("restricted loader unavailable")
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(rex_speak_api, "_load_audio_dependencies", lambda: (None, None))
+    monkeypatch.setattr(rex_speak_api, "_get_tts_engine", fail_to_load)
+
+    with pytest.raises(TextToSpeechError):
+        rex_speak_api.generate_speech("hello", "en", "synthetic")
+
+    assert not list(tmp_path.iterdir())
 
 
 # ---------------------------------------------------------------------------
@@ -131,9 +200,11 @@ def test_concurrent_speak_requests(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_generate_speech_holds_lock_during_synthesis(monkeypatch):
+def test_generate_speech_holds_lock_during_synthesis(monkeypatch, tmp_path):
     """Verify _tts_lock is held during engine access in generate_speech."""
-    pytest.importorskip("soundfile")
+    sf = pytest.importorskip("soundfile")
+    import numpy as np
+
     import rex_speak_api
 
     lock_held_during_engine_call: list[bool] = []
@@ -148,72 +219,23 @@ def test_generate_speech_holds_lock_during_synthesis(monkeypatch):
         else:
             rex_speak_api._tts_lock.release()
         # Return a fake engine
-        return _fake_engine()
+        return FakeEngine()
 
-    class _FakeEngine:
+    class FakeEngine:
         def tts_to_file(self, **kwargs):
-            import numpy as np
-            import soundfile as sf
-
             sf.write(kwargs["file_path"], np.zeros(1000), 22050)
 
-    def _fake_engine():
-        return _FakeEngine()
-
-    # Patch _get_tts_engine and audio deps at module level
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(rex_speak_api, "_get_tts_engine", patched_get_engine)
-
-    import numpy as np
-
-    fake_np = type(
-        "FakeNumpy",
-        (),
-        {
-            "concatenate": staticmethod(np.concatenate),
-        },
-    )()
-
-    called = []
-
-    def fake_load_audio():
-        called.append(True)
-
-        class _FakeSF:
-            @staticmethod
-            def read(path, dtype="float32"):
-                return np.zeros(100), 22050
-
-            @staticmethod
-            def write(path, data, rate):
-                pass
-
-        return fake_np, _FakeSF()
-
-    monkeypatch.setattr(rex_speak_api, "_load_audio_dependencies", fake_load_audio)
+    monkeypatch.setattr(rex_speak_api, "_load_audio_dependencies", lambda: (np, sf))
     monkeypatch.setattr(rex_speak_api, "chunk_text_for_xtts", lambda text, **kw: [text])
 
-    # Patch open for reading the output file
-    import builtins
-
-    original_open = builtins.open
-
-    def fake_open(path, mode="r", *args, **kwargs):
-        if "rb" in str(mode):
-            import io
-
-            return io.BytesIO(b"\x00\x01\x02")
-        return original_open(path, mode, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", fake_open)
-
-    from pathlib import Path
-
-    monkeypatch.setattr(Path, "unlink", lambda self, missing_ok=False: None)
-
-    rex_speak_api.generate_speech("hello", "en", "james")
+    audio = rex_speak_api.generate_speech("hello", "en", "james")
 
     assert lock_held_during_engine_call, "_get_tts_engine was not called"
     assert lock_held_during_engine_call[0], "_tts_lock was NOT held during _get_tts_engine call"
+    assert audio[:4] == b"RIFF" and audio[8:12] == b"WAVE"
+    assert not list(tmp_path.iterdir())
 
 
 # ---------------------------------------------------------------------------

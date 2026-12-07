@@ -25,26 +25,31 @@ class _FakeSoundDevice:
         self.reject_target_rate = reject_target_rate
         self.native_rate = native_rate
         self.input_devices: list[int] = []
-        self.input_stream_rates: list[float] = []
+        self.input_settings_checks: list[dict[str, object]] = []
+        self.input_stream_options: list[dict[str, object]] = []
         self.output_devices: list[int] = []
 
     def check_input_settings(
-        self, *, device: int | None, channels: int, dtype: str, samplerate: float
+        self, *, device: int, channels: int, dtype: str, samplerate: int
     ) -> None:
+        self.input_settings_checks.append(
+            {
+                "device": device,
+                "channels": channels,
+                "dtype": dtype,
+                "samplerate": samplerate,
+            }
+        )
         assert channels == 1
         assert dtype == "float32"
         if self.reject_target_rate and float(samplerate) == 16000.0:
             raise RuntimeError("Invalid sample rate")
 
-    def query_devices(self, device: int | None, kind: str) -> dict[str, float]:
-        assert kind == "input"
-        return {"default_samplerate": self.native_rate}
-
     def InputStream(  # noqa: N802
         self,
         *,
         device: int,
-        samplerate: float,
+        samplerate: int,
         channels: int,
         dtype: str,
         blocksize: int,
@@ -53,7 +58,13 @@ class _FakeSoundDevice:
         assert channels == 1
         assert dtype == "float32"
         self.input_devices.append(device)
-        self.input_stream_rates.append(float(samplerate))
+        self.input_stream_options.append(
+            {
+                "samplerate": samplerate,
+                "channels": channels,
+                "dtype": dtype,
+            }
+        )
         if self.input_error is not None:
             raise self.input_error
         return nullcontext()
@@ -68,9 +79,19 @@ class _FakeSoundDevice:
 
 def _devices() -> list[dict[str, object]]:
     return [
-        {"name": "Microphone", "max_input_channels": 1, "max_output_channels": 0},
+        {
+            "name": "Microphone",
+            "max_input_channels": 1,
+            "max_output_channels": 0,
+            "default_samplerate": 16_000,
+        },
         {"name": "Speakers", "max_input_channels": 0, "max_output_channels": 2},
-        {"name": "Headset", "max_input_channels": 1, "max_output_channels": 2},
+        {
+            "name": "Headset",
+            "max_input_channels": 1,
+            "max_output_channels": 2,
+            "default_samplerate": 16_000,
+        },
     ]
 
 
@@ -99,21 +120,34 @@ def test_input_device_probe_opens_selected_portaudio_device_without_persisting(
     audio_config.test_input_device(2)
 
     assert fake_sounddevice.input_devices == [2]
-    assert fake_sounddevice.input_stream_rates == [16000.0]
+    assert fake_sounddevice.input_settings_checks == [
+        {"device": 2, "samplerate": 16_000, "channels": 1, "dtype": "float32"}
+    ]
+    assert fake_sounddevice.input_stream_options == [
+        {"samplerate": 16_000, "channels": 1, "dtype": "float32"}
+    ]
+
+
+def _native_rate_devices() -> list[dict[str, object]]:
+    devices = _devices()
+    devices[2] = {**devices[2], "default_samplerate": 48_000}
+    return devices
 
 
 def test_input_device_probe_accepts_native_rate_fallback_for_wasapi(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake_sounddevice = _FakeSoundDevice(reject_target_rate=True, native_rate=48000.0)
-    monkeypatch.setattr(audio_config, "list_devices", _devices)
+    fake_sounddevice = _FakeSoundDevice(reject_target_rate=True, native_rate=48_000.0)
+    monkeypatch.setattr(audio_config, "list_devices", _native_rate_devices)
     monkeypatch.setattr(audio_config, "_require_sounddevice", lambda: fake_sounddevice)
     _forbid_persistence(monkeypatch)
 
     audio_config.test_input_device(2)
 
     assert fake_sounddevice.input_devices == [2]
-    assert fake_sounddevice.input_stream_rates == [48000.0]
+    assert fake_sounddevice.input_stream_options == [
+        {"samplerate": 48_000, "channels": 1, "dtype": "float32"}
+    ]
 
 
 def test_output_device_probe_opens_selected_portaudio_device_without_persisting(

@@ -175,11 +175,11 @@ async def _synthesize_xtts(voice_id: str, text: str) -> bytes:
         if find_spec("TTS") is None:
             raise RuntimeError("Coqui TTS is not installed")
         from rex.compat import ensure_transformers_compatibility
+        from rex.tts_utils import get_tts_engine
 
         ensure_transformers_compatibility()
-        from TTS.api import TTS
-
-        tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2", gpu=False)
+        engine = get_tts_engine("xtts")
+        tts = engine("tts_models/multilingual/multi-dataset/xtts_v2", gpu=False)
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
             tmpfile = f.name
         try:

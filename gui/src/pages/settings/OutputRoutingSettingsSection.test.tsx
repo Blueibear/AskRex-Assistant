@@ -1,3 +1,5 @@
+/// <reference types="node" />
+// This test runs under Node; renderer sources must not assume Node types.
 import fs from 'node:fs'
 import path from 'node:path'
 import React from 'react'

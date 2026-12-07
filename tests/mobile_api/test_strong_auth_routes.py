@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from rex.mobile_api.device_proof import sign_transcript
 from rex.mobile_api.strong_auth import StrongAuthChallenge, canonical_strong_auth_transcript
-from tests.mobile_api.conftest import auth_header, create_user, paired_login_tokens
+from tests.mobile_api.conftest import auth_header, create_user, paired_presence_tokens
 
 
 def _action() -> dict:
@@ -29,6 +29,9 @@ def _challenge_from_response(body: dict) -> StrongAuthChallenge:
         grant_id=body["grant_id"],
         grant_version=body["grant_version"],
         expires_at=body["expires_at"],
+        presence_key_id=body.get("presence_key_id"),
+        presence_enrollment_version=body.get("presence_enrollment_version"),
+        presence_policy_version=body.get("presence_policy_version"),
     )
 
 
@@ -43,7 +46,7 @@ def test_strong_auth_routes_require_authentication(client):
 
 def test_challenge_and_verify_issue_single_use_action_approval(client):
     create_user("james", "correct-horse", admin=True)
-    tokens = paired_login_tokens(
+    tokens = paired_presence_tokens(
         client,
         "james",
         "correct-horse",
@@ -63,7 +66,7 @@ def test_challenge_and_verify_issue_single_use_action_approval(client):
 
     challenge = _challenge_from_response(body)
     signature = sign_transcript(
-        tokens["_private_key"],
+        tokens["_presence_key"],
         canonical_strong_auth_transcript(challenge),
     )
     verified = client.post(
@@ -88,7 +91,7 @@ def test_challenge_and_verify_issue_single_use_action_approval(client):
 
 def test_challenge_rejects_unknown_fields_and_missing_scope(client):
     create_user("james", "correct-horse", admin=True)
-    tokens = paired_login_tokens(client, "james", "correct-horse", scopes=["chat.send"])
+    tokens = paired_presence_tokens(client, "james", "correct-horse", scopes=["chat.send"])
     headers = auth_header(tokens["access_token"])
     unknown = client.post(
         "/mobile/auth/strong-auth/challenge",
@@ -111,7 +114,7 @@ def test_challenge_rejects_unknown_fields_and_missing_scope(client):
 
 def test_verify_rejects_invalid_signature_without_leaking_crypto_details(client):
     create_user("james", "correct-horse", admin=True)
-    tokens = paired_login_tokens(
+    tokens = paired_presence_tokens(
         client,
         "james",
         "correct-horse",

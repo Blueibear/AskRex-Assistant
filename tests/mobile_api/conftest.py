@@ -477,6 +477,79 @@ def paired_login_tokens(
     return tokens
 
 
+def request_presence_enrollment(
+    client, tokens: dict, presence_private_key=None, *, expected_status: int = 202
+) -> dict:
+    """Run the real presence-enrollment request with synthetic keys (pending)."""
+    from rex.mobile_api.device_proof import (
+        generate_p256_private_key,
+        public_key_spki_b64,
+        public_key_thumbprint,
+        sign_transcript,
+    )
+    from rex.mobile_api.presence import EnrollmentChallenge, canonical_enrollment_transcript
+
+    presence_private_key = presence_private_key or generate_p256_private_key()
+    headers = auth_header(tokens["access_token"])
+    created = client.post("/mobile/auth/presence/enroll-challenge", headers=headers)
+    assert created.status_code == 200, created.get_json()
+    body = created.get_json()
+    challenge = EnrollmentChallenge(
+        challenge_id=body["challenge_id"],
+        nonce_b64=body["nonce"],
+        desktop_id=body["desktop_id"],
+        session_id=body["session_id"],
+        user_id=body["user_id"],
+        device_id=body["device_id"],
+        grant_id=body["grant_id"],
+        grant_version=body["grant_version"],
+        policy_version=body["policy_version"],
+        expires_at=body["expires_at"],
+    )
+    presence_public = public_key_spki_b64(presence_private_key)
+    transcript = canonical_enrollment_transcript(
+        challenge,
+        presence_public_key_b64=presence_public,
+        presence_key_id=public_key_thumbprint(presence_public),
+        pairing_key_id=public_key_thumbprint(public_key_spki_b64(tokens["_private_key"])),
+    )
+    submitted = client.post(
+        "/mobile/auth/presence/enroll",
+        json={
+            "challenge_id": challenge.challenge_id,
+            "presence_public_key": presence_public,
+            "pairing_signature": sign_transcript(tokens["_private_key"], transcript),
+            "presence_signature": sign_transcript(presence_private_key, transcript),
+        },
+        headers=headers,
+    )
+    assert submitted.status_code == expected_status, submitted.get_json()
+    result = submitted.get_json()
+    result["_presence_private_key"] = presence_private_key
+    result["_transcript"] = transcript
+    return result
+
+
+def enroll_presence(client, tokens: dict, presence_private_key=None) -> dict:
+    """Enroll and approve a synthetic presence key; sets tokens['_presence_key']."""
+    services = client.application.extensions["mobile_api_services"]
+    pending = request_presence_enrollment(client, tokens, presence_private_key)
+    session = client.get("/mobile/auth/session", headers=auth_header(tokens["access_token"]))
+    user_id = session.get_json()["user"]["id"]
+    approved = services.presence_authority.approve(
+        pending["enrollment_id"], user_id=user_id, approved_by="desktop-test"
+    )
+    tokens["_presence_key"] = pending["_presence_private_key"]
+    return approved
+
+
+def paired_presence_tokens(client, username: str, password: str, **kwargs) -> dict:
+    """Paired session plus an approved presence key (strong-auth v2 ready)."""
+    tokens = paired_login_tokens(client, username, password, **kwargs)
+    enroll_presence(client, tokens)
+    return tokens
+
+
 def login_tokens(client, username: str, password: str) -> dict:
     response = login(client, username, password)
     assert response.status_code == 200, response.get_json()

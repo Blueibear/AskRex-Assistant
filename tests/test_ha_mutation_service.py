@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from typing import Any
+
+import pytest
 
 from rex.ha.mutation_service import (
     HAMutation,
@@ -152,6 +158,125 @@ def test_cross_user_request_id_is_denied(tmp_path: Path) -> None:
     svc = service(tmp_path, client)
     assert svc.execute(mutation()).status == HAOutcome.VERIFIED
     assert svc.execute(mutation(user="cole")).status == HAOutcome.DENIED
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"entity_id": "light.hall"},
+        {"service": "turn_off"},
+        {"parameters": {"brightness_pct": 10}},
+        {"parameters": {"transition": 3}},
+    ],
+)
+def test_request_replay_requires_exact_action(tmp_path: Path, changed: dict[str, Any]) -> None:
+    client = FakeHAClient([{"state": "on", "attributes": {"brightness": 128}}])
+    command = mutation(parameters={"brightness_pct": 50})
+    assert service(tmp_path, client).execute(command).status == HAOutcome.VERIFIED
+
+    replay = service(tmp_path, client).execute(replace(command, **changed))
+
+    assert replay.status == HAOutcome.DENIED
+    assert replay.actual is None
+    assert len(client.calls) == 1
+
+
+def test_legacy_request_replay_withholds_unbound_evidence(tmp_path: Path) -> None:
+    client = FakeHAClient([{"state": "on", "attributes": {}}])
+    command = mutation()
+    result = service(tmp_path, client).execute(command)
+    assert result.status == HAOutcome.VERIFIED
+    with sqlite3.connect(tmp_path / "ha.db") as connection:
+        connection.execute(
+            "UPDATE ha_requests SET result_json = ? WHERE request_id = ?",
+            (json.dumps(result.to_dict()), command.request_id),
+        )
+
+    replay = service(tmp_path, client).execute(command)
+
+    assert replay.status == HAOutcome.ATTEMPTED_UNVERIFIED
+    assert replay.actual is None
+    assert len(client.calls) == 1
+
+
+def test_request_replay_requires_current_readback_authority(tmp_path: Path) -> None:
+    client = FakeHAClient([{"state": "on", "attributes": {}}])
+    command = mutation()
+    svc = service(tmp_path, client)
+    assert svc.execute(command).status == HAOutcome.VERIFIED
+
+    def retired() -> None:
+        raise PermissionError("Owner's grant retired")
+
+    with pytest.raises(PermissionError, match="grant retired"):
+        svc.execute(command, require_readback_authority=retired)
+    assert service(tmp_path, client, authorized_users={"cole"}).execute(command).status == (
+        HAOutcome.DENIED
+    )
+    assert len(client.calls) == 1
+
+
+def test_inflight_request_is_not_dispatched_twice(tmp_path: Path) -> None:
+    entered = Event()
+    release = Event()
+
+    class BlockingHAClient(FakeHAClient):
+        def call_service(self, domain: str, action: str, data: dict[str, Any]) -> None:
+            super().call_service(domain, action, data)
+            entered.set()
+            assert release.wait(5)
+
+    client = BlockingHAClient([{"state": "on", "attributes": {}}])
+    competing_client = FakeHAClient()
+    command = mutation()
+    first = service(tmp_path, client)
+    competing = service(tmp_path, competing_client)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        active = pool.submit(first.execute, command)
+        try:
+            assert entered.wait(5)
+            assert competing.execute(command).status == HAOutcome.ATTEMPTED_UNVERIFIED
+            assert (
+                competing.execute(replace(command, service="turn_off")).status == HAOutcome.DENIED
+            )
+            assert competing_client.calls == []
+        finally:
+            release.set()
+        assert active.result(timeout=5).status == HAOutcome.VERIFIED
+    assert competing.execute(command).status == HAOutcome.VERIFIED
+    assert competing_client.calls == []
+
+
+def test_request_reservation_releases_when_dispatch_authority_fails(tmp_path: Path) -> None:
+    client = FakeHAClient([{"state": "on", "attributes": {}}])
+    svc = service(tmp_path, client)
+    command = mutation()
+
+    def deny() -> None:
+        raise PermissionError("Authority retired before dispatch")
+
+    with pytest.raises(PermissionError, match="retired before dispatch"):
+        svc.execute(command, require_dispatch_authority=deny)
+    assert client.calls == []
+    assert svc.execute(command).status == HAOutcome.VERIFIED
+
+
+def test_reopened_service_withholds_an_unfinished_readback(tmp_path: Path) -> None:
+    client = FakeHAClient([{"state": "on", "attributes": {}}])
+    command = mutation()
+
+    def deny_readback() -> None:
+        raise PermissionError("Authority retired after dispatch")
+
+    with pytest.raises(PermissionError, match="retired after dispatch"):
+        service(tmp_path, client).execute(command, require_readback_authority=deny_readback)
+    assert len(client.calls) == 1
+
+    replay = service(tmp_path, client).execute(command)
+
+    assert replay.status == HAOutcome.ATTEMPTED_UNVERIFIED
+    assert replay.actual is None
+    assert len(client.calls) == 1
 
 
 def test_timeout_after_possible_write_is_unverified_not_failed(tmp_path: Path) -> None:

@@ -254,15 +254,21 @@ def test_nsis_uninstaller_stops_background_runtime_and_removes_startup_task() ->
         "resources\\python\\python.exe",
         "rex.background.cli stop",
         "--wait-seconds 15",
-        "AskRex Background Runtime",
-        "schtasks.exe",
-        "/End",
-        "/Delete",
-        "/F",
+        "rex.background.cli remove-installation-startup",
+        '--pythonw-path "$INSTDIR\\resources\\python\\pythonw.exe"',
     ):
         assert required in include
-    assert r"$$folder = $$service.GetFolder('\');" in include
-    assert r"$$folder = $$service.GetFolder(''\\'');" not in include
+    stop_at = include.index("rex.background.cli stop")
+    remove_at = include.index("remove-installation-startup")
+    assert stop_at < remove_at
+
+
+def test_nsis_uninstaller_never_deletes_a_task_it_does_not_own() -> None:
+    include = (ROOT / "gui/nsis/installer.nsh").read_text(encoding="utf-8")
+    # The shared pre-scoping name may belong to another installation; it is only
+    # retired by the ownership-verified Python command, never deleted by name.
+    assert '/TN "AskRex Background Runtime"' not in include
+    assert "schtasks.exe" not in include
 
 
 def test_installed_artifact_harness_proves_startup_task_removed_by_uninstall() -> None:
@@ -307,29 +313,27 @@ def test_artifact_smoke_startup_paths_fit_windows_task_action_limit() -> None:
 
 def test_nsis_uninstaller_fails_closed_when_startup_task_removal_cannot_be_confirmed() -> None:
     include = (ROOT / "gui/nsis/installer.nsh").read_text(encoding="utf-8")
-    delete_at = include.index('/Delete /TN "AskRex Background Runtime" /F')
-    failure_check = include.index("${If} $0 != 0", delete_at)
-    verify_at = include.index("Schedule.Service", failure_check)
+    remove_at = include.index("remove-installation-startup")
+    pop_at = include.index("Pop $0", remove_at)
+    failure_check = include.index("${If} $0 != 0", pop_at)
     abort_at = include.index(
-        'Abort "AskRex could not confirm removal of the background startup task."', verify_at
+        'Abort "AskRex could not confirm removal of the background startup task."',
+        failure_check,
     )
-    assert delete_at < failure_check < verify_at < abort_at
-    assert "($$_.Exception.HResult -band 0xFFFF) -eq 2" in include
+    assert remove_at < pop_at < failure_check < abort_at
 
 
-def test_nsis_scheduler_fallback_preserves_powershell_quotes() -> None:
-    include = (ROOT / "gui/nsis/installer.nsh").read_text(encoding="utf-8")
-    verify_line = next(line for line in include.splitlines() if "Schedule.Service" in line)
-    assert verify_line.lstrip().startswith("nsExec::ExecToStack `")
-    assert verify_line.rstrip().endswith("`")
-    assert "$$ErrorActionPreference = 'Stop'" in verify_line
-    assert "New-Object -ComObject 'Schedule.Service'" in verify_line
-    root_prefix = "$$service.GetFolder('"
-    root_start = verify_line.index(root_prefix) + len(root_prefix)
-    root_end = verify_line.index("')", root_start)
-    assert verify_line[root_start:root_end] == "\\"
-    assert "$$folder.GetTask('AskRex Background Runtime')" in verify_line
-    assert "''Stop''" not in verify_line
+def test_installed_artifact_harness_uses_only_its_scoped_task_name() -> None:
+    harness = (ROOT / "scripts/test_installed_electron_artifact.ps1").read_text(encoding="utf-8")
+    assert "$backgroundTaskName = 'AskRex Background Runtime'" not in harness
+    assert "startup-task-name --runtime-root $RuntimeRoot" in harness
+    assert "'^AskRex Background Runtime [0-9a-f]{12}$'" in harness
+    resolve_at = harness.index("    Resolve-SmokeBackgroundTaskName $runtimePython $runtimeRoot")
+    present_at = harness.index("    Assert-BackgroundStartupTaskPresent")
+    assert resolve_at < present_at
+    cleanup = harness[harness.index("function Remove-SmokeBackgroundStartupTask") :]
+    cleanup = cleanup[: cleanup.index("\n}\n")]
+    assert "if (-not $script:backgroundTaskName) { return }" in cleanup
 
 
 def test_artifact_smoke_task_state_query_fails_closed_on_scheduler_errors() -> None:

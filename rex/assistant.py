@@ -11,12 +11,18 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from .actions.dispatcher import _UNDO_PATTERN, ActionResult
 from .assistant_errors import ConfigurationError, IdentityRequiredError
 from .calendar_service import get_calendar_service
 from .config import Settings, settings
+from .context.budget import (
+    ContextBudgetExceeded,
+    ModelContextBudget,
+    resolve_model_budget,
+    tokenizer_counter,
+)
 from .context.revisions import ContextCacheRequest
 from .followup_engine import FollowupEngine
 from .ha_bridge import HABridge
@@ -29,6 +35,7 @@ from .model_router import ModelRouteDecision, ModelRouter
 from .plugins import PluginSpec
 from .provider_reliability import classify_provider_failure
 from .runtime.events import EventKind, EventObserver, TurnEvent, TurnEventStream
+from .runtime.foreground import foreground_to_thread
 from .runtime.invocation import current_turn_invocation
 from .runtime.turn import (
     AuthorizationSnapshotRef,
@@ -39,6 +46,22 @@ from .runtime.turn import (
 from .runtime.turn_engine import TurnEngine
 from .runtime_paths import household_data_path
 
+if TYPE_CHECKING:
+    from rex.agents.definition import AgentDefinition
+    from rex.agents.invocation import AgentAuthorizer
+    from rex.agents.run import AgentRun, AgentRunStore
+    from rex.agents.runtime import AgentRuntime
+    from rex.agents.store import AgentDefinitionStore
+    from rex.calendar_service import CalendarEvent
+    from rex.context.situational import SituationalSnapshot
+    from rex.context.source_policy import ContextSourcePolicy
+    from rex.mobile_api.device_capabilities import DeviceBinding
+    from rex.proactivity.scheduled_monitor import OwnerAgentMonitors
+    from rex.proactivity.unattended import UnattendedAuthority
+    from rex.runtime.flight_recorder import FlightRecorder
+    from rex.scheduler import Scheduler
+    from rex.tools.registry import ToolRegistry
+
 logger = logging.getLogger(__name__)
 
 # Deterministic fail-closed error for private operations without an identity
@@ -47,6 +70,13 @@ _IDENTITY_REQUIRED_MESSAGE = (
     "No user identity is bound for this operation. "
     "Construct Assistant(user_id=...) or pass active_user_id with the request."
 )
+
+_DESKTOP_AGENT_CLOCK = re.compile(
+    r"(?:what +time +is +it|what(?:'s| +is) +the +time|current +time)"
+    r"(?: +in +([a-z][a-z .,'-]{0,79}?))? *[?!.]?",
+    re.IGNORECASE | re.ASCII,
+)
+_DESKTOP_AGENT_PLAN = re.compile(r"/plan(?:\s|$)", re.IGNORECASE | re.ASCII)
 
 __all__ = [
     "Assistant",
@@ -104,6 +134,8 @@ class ConversationTurn:
 class Assistant:
     """Coordinate wake-word, transcription, language model, and plugins."""
 
+    supports_local_timer_selection = True
+
     def __init__(
         self,
         *,
@@ -112,6 +144,7 @@ class Assistant:
         settings_obj: Settings | None = None,
         transcripts_dir: str | Path | None = None,
         user_id: str | None = None,
+        conversation_id: str | None = None,
     ) -> None:
         self._settings = settings_obj or settings
         self._llm = LanguageModel(config=self._settings)
@@ -123,6 +156,7 @@ class Assistant:
         # Explicit user_id="default" remains a valid, deliberate selection
         # of the profile named "default".
         self._user_id: str | None = validate_user_id(user_id) if user_id is not None else None
+        self._conversation_id = conversation_id
 
         # Per-user in-memory history windows keyed by user id (issue #303).
         # ``self._history`` is a property that resolves to the current
@@ -146,7 +180,9 @@ class Assistant:
                 self._history_store = HistoryStore(db_path=db_path)
                 if self._user_id is not None:
                     # Preload the last 50 turns into in-memory history
-                    stored = self._history_store.load_history(self._user_id, limit=50)
+                    stored = self._history_store.load_history(
+                        self._user_id, limit=50, conversation_id=self._conversation_id
+                    )
                     self._history = [
                         ConversationTurn(speaker=row["role"], text=row["content"]) for row in stored
                     ]
@@ -187,6 +223,10 @@ class Assistant:
         # the shared non-streaming orchestration path from US-095 onward.
         self._turn_engine = TurnEngine()
         self._turn_event_observer: EventObserver | None = None
+        # Innovation C4: install the content-free flight recorder only when enabled.
+        from rex.runtime.flight_recorder import install_from_settings  # noqa: PLC0415
+
+        install_from_settings(self._settings)
 
         # Route all tool calls through OpenClaw ToolBridge (US-P7-008)
         from .openclaw.tool_bridge import ToolBridge
@@ -266,7 +306,7 @@ class Assistant:
         self._ha_bridge: HABridge | None = None
         if self._settings.ha_base_url and self._settings.ha_token:
             try:
-                self._ha_bridge = HABridge()
+                self._ha_bridge = HABridge(user_id=self._user_id)
                 logger.info("Home Assistant bridge initialized")
             except Exception as exc:
                 logger.warning("Failed to initialize Home Assistant bridge: %s", exc)
@@ -305,6 +345,7 @@ class Assistant:
             ),
             source_policy_store=self._context_source_policy,
             active_context_store=self._active_context_store,
+            model_budget_provider=self._model_context_budget,
         )
 
         # Intent router: handles direct-reply shortcuts without LLM (US-015)
@@ -321,6 +362,7 @@ class Assistant:
         self._suggestion_engine: SuggestionEngine | None = SuggestionEngine(
             dismissed_path=_dismissed_path,
             automations_path=_automations_path,
+            contextual_limit_for_owner=self._contextual_daily_limit_for_owner,
         )
         # In-memory command log for pattern detection (wall-clock timestamps),
         # keyed by user_id so one user's commands never seed another user's
@@ -566,13 +608,25 @@ class Assistant:
     # Per-user in-memory history (issue #303)
     # ------------------------------------------------------------------
 
+    def _history_key(self, user_id: str) -> str:
+        conversation_id = getattr(self, "_conversation_id", None)
+        return user_id if conversation_id is None else f"{user_id}\0{conversation_id}"
+
     def _load_persisted_history(self, user_id: str) -> list[ConversationTurn]:
         """Load the most recent persisted turns for *user_id* (empty when no store)."""
         store = getattr(self, "_history_store", None)
         if store is None:
             return []
         try:
-            stored = store.load_history(user_id, limit=50)
+            conversation_id = getattr(self, "_conversation_id", None)
+            if conversation_id is None:
+                stored = store.load_history(user_id, limit=50)
+            else:
+                stored = store.load_history(
+                    user_id,
+                    limit=50,
+                    conversation_id=conversation_id,
+                )
             return [ConversationTurn(speaker=row["role"], text=row["content"]) for row in stored]
         except Exception as exc:
             logger.warning("Failed to load history for user %s: %s", user_id, exc)
@@ -581,10 +635,11 @@ class Assistant:
     def _history_for(self, user_id: str) -> list[ConversationTurn]:
         """Return the in-memory history window for *user_id*, loading it lazily."""
         histories: dict[str, list[ConversationTurn]] = self.__dict__.setdefault("_histories", {})
-        hist = histories.get(user_id)
+        key = self._history_key(user_id)
+        hist = histories.get(key)
         if hist is None:
             hist = self._load_persisted_history(user_id)
-            histories[user_id] = hist
+            histories[key] = hist
         return hist
 
     @property
@@ -594,7 +649,8 @@ class Assistant:
 
     @_history.setter
     def _history(self, value: list[ConversationTurn]) -> None:
-        self.__dict__.setdefault("_histories", {})[self._require_user_id()] = list(value)
+        user_id = self._require_user_id()
+        self.__dict__.setdefault("_histories", {})[self._history_key(user_id)] = list(value)
 
     # ------------------------------------------------------------------
     # Per-user pending follow-ups (issue #303)
@@ -700,6 +756,16 @@ class Assistant:
 
         async with self._get_followup_lock():
             pending = self._pending_followups_map().get(user_id)
+            budget = getattr(ctx, "budget", None)
+            if pending and budget is not None:
+                hint_text = (
+                    f'You may want to ask the user: "{pending}" as a natural conversation starter.'
+                )
+                extra = budget.count_tokens(hint_text) + 16
+                if int(getattr(ctx, "prompt_tokens", 0)) + extra > budget.input_limit:
+                    # REV-08: never push the prompt past the selected model's
+                    # budget; the cue stays pending for a later turn.
+                    pending = None
             if pending:
                 followup_text = (
                     f'You may want to ask the user: "{pending}" '
@@ -841,15 +907,24 @@ class Assistant:
         history_store = getattr(self, "_history_store", None)
         if history_store is not None:
             try:
-                history_store.save_turn(uid, "user", transcript, now)
-                history_store.save_turn(uid, "assistant", completion, now)
+                conversation_id = getattr(self, "_conversation_id", None)
+                if conversation_id is None:
+                    history_store.save_turn(uid, "user", transcript, now)
+                    history_store.save_turn(uid, "assistant", completion, now)
+                else:
+                    history_store.save_turn(
+                        uid, "user", transcript, now, conversation_id=conversation_id
+                    )
+                    history_store.save_turn(
+                        uid, "assistant", completion, now, conversation_id=conversation_id
+                    )
             except Exception as exc:
                 logger.warning("Failed to persist conversation turn: %s", exc)
 
         hist = self._history_for(uid)
         hist.append(ConversationTurn("user", transcript))
         hist.append(ConversationTurn("assistant", completion))
-        self._histories[uid] = [
+        self._histories[self._history_key(uid)] = [
             ConversationTurn(**item) if isinstance(item, dict) else item
             for item in trim_history(hist, limit=self._history_limit)  # type: ignore[arg-type]
         ]
@@ -1086,7 +1161,9 @@ class Assistant:
                     raise cast(BaseException, payload)
                 yield str(payload)
         finally:
-            await task
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     def _get_or_create_turn_engine(self) -> TurnEngine:
         """Return the canonical turn engine, creating it for legacy test shells."""
@@ -1095,6 +1172,475 @@ class Assistant:
             engine = TurnEngine()
             self._turn_engine = engine
         return engine
+
+    def create_owner_agent_monitors(self, scheduler: Scheduler) -> OwnerAgentMonitors[str]:
+        """Bind the resident Core Assistant to the private scheduled-monitor adapter."""
+        from rex.agents.run import AgentRunStore
+        from rex.agents.store import AgentDefinitionStore
+        from rex.proactivity.scheduled_monitor import OwnerAgentMonitors
+        from rex.proactivity.unattended import UnattendedAuthority
+
+        definitions = AgentDefinitionStore()
+        authority = UnattendedAuthority()
+        runs = AgentRunStore()
+
+        runtime = self._create_text_agent_runtime(
+            definitions,
+            runs,
+            "Run the scheduled read-only check defined in your instructions.",
+            unattended_authority=authority,
+        )
+        return OwnerAgentMonitors(scheduler, runtime, definitions, authority, inbox_runs=runs)
+
+    async def invoke_desktop_agent(
+        self,
+        context: TurnContext,
+        *,
+        agent_id: str,
+        workspace_scope: str,
+        transcript: str,
+        is_current_visit: Callable[[], bool],
+    ) -> tuple[AgentRun, str]:
+        """Serve a trusted desktop adapter with a visit-bound local text turn."""
+        from rex.agents.run import AgentRunStore
+        from rex.agents.store import AgentDefinitionStore
+
+        if not callable(is_current_visit):
+            raise PermissionError("a current authenticated desktop visit is required")
+        if not isinstance(transcript, str) or len(transcript) > 4096 or not transcript.strip():
+            raise ValueError("agent text must be between 1 and 4096 characters")
+        runs = AgentRunStore()
+        try:
+            runtime = self._create_text_agent_runtime(
+                AgentDefinitionStore(), runs, transcript, enable_desktop_clock=True
+            )
+            return await runtime.invoke(
+                agent_id,
+                context,
+                workspace_scope=workspace_scope,
+                is_current_desktop_visit=is_current_visit,
+            )
+        finally:
+            runs.close()
+
+    def run_reviewed_desktop_plan(
+        self,
+        context: TurnContext,
+        *,
+        objective: str,
+        confirm: Callable[[str], object],
+        is_current_visit: Callable[[], bool],
+    ) -> str:
+        """Run the default-off typed plan pilot for the resident desktop channel."""
+        from rex.actions.desktop_plan import run_core_desktop_plan
+
+        return run_core_desktop_plan(
+            context,
+            objective=objective,
+            settings=self._settings,
+            confirm=confirm,
+            is_current_visit=is_current_visit,
+        )
+
+    def review_desktop_agent_motion(
+        self,
+        owner: str,
+        agent_id: str,
+        workspace_scope: str,
+        is_current: Callable[[], bool],
+        *,
+        binding: DeviceBinding | None = None,
+    ) -> str:
+        from rex.agents.lifecycle import AgentLifecycle
+        from rex.agents.store import AgentDefinitionStore, definition_revision
+        from rex.mobile_api.db import default_users_db_path
+        from rex.mobile_api.device_capabilities import SCOPE, has_current_motion_grant
+        from rex.permissions import read_agent_workspace_grants
+
+        def require_access() -> None:
+            if (
+                not is_current()
+                or workspace_scope not in read_agent_workspace_grants(owner)
+                or not is_current()
+            ):
+                raise PermissionError("Agent workspace access is unavailable")
+
+        require_access()
+        definition = AgentDefinitionStore().get(
+            owner, agent_id, actor_user_id=owner, require_current_access=require_access
+        )
+        if (
+            definition is None
+            or definition.workspace_scope != workspace_scope
+            or definition.lifecycle_status is not AgentLifecycle.ACTIVE
+        ):
+            raise PermissionError("Agent is unavailable")
+        rules = [
+            rule for rule in definition.capability_bindings if rule.get("capability_id") == SCOPE
+        ]
+        if not rules or any(
+            rule.get("effect") != "allow" or rule.get("requires_approval", False) for rule in rules
+        ):
+            raise PermissionError("The agent does not allow phone motion requests")
+        if binding is not None and (
+            binding.user_id != owner
+            or not has_current_motion_grant(default_users_db_path(), binding)
+        ):
+            raise PermissionError("The reviewed iPhone is unavailable")
+        require_access()
+        return definition_revision(definition)
+
+    async def invoke_reviewed_desktop_motion(
+        self,
+        context: TurnContext,
+        *,
+        agent_id: str,
+        workspace_scope: str,
+        binding: DeviceBinding,
+        reviewed_revision: str,
+        is_current_visit: Callable[[], bool],
+    ) -> tuple[AgentRun, str]:
+        from rex.agents.invocation import current_agent_invocation
+        from rex.agents.run import AgentRunStore
+        from rex.agents.runtime import AgentRuntime
+        from rex.agents.store import AgentDefinitionStore, definition_revision
+        from rex.mobile_api.db import default_users_db_path
+        from rex.mobile_api.device_capabilities import (
+            SCOPE,
+            create_agent_request,
+            has_current_motion_grant,
+            take_agent_result,
+        )
+        from rex.permissions import get_permissions
+        from rex.tools.registry import get_default_registry
+
+        db = default_users_db_path()
+
+        def permissions(owner: str) -> frozenset[str]:
+            granted = set(get_permissions(owner)) - {SCOPE}
+            if (
+                owner == binding.user_id
+                and is_current_visit()
+                and has_current_motion_grant(db, binding)
+            ):
+                granted.add(SCOPE)
+            return frozenset(granted)
+
+        async def read_motion(
+            events: TurnEventStream, definition: AgentDefinition, _authorize: AgentAuthorizer
+        ) -> str:
+            agent = current_agent_invocation()
+            if agent is None or definition_revision(definition) != reviewed_revision:
+                raise PermissionError("The reviewed agent changed")
+            request = await foreground_to_thread(
+                create_agent_request,
+                db,
+                binding,
+                capability_id="sensor.gyroscope",
+                purpose="Read one gyroscope sample for the reviewed desktop request",
+                duration_seconds=5,
+            )
+            events.emit(EventKind.ACTION_PROGRESS, {"stage": "phone_motion", "status": "waiting"})
+            while agent.remaining_seconds() > 1:
+                result = await foreground_to_thread(take_agent_result, db, binding, request)
+                if result is not None:
+                    if result.status == "ok":
+                        sample = result.value["samples"][0]
+                        return f"Gyroscope reading (rad/s): x {sample['x']}, y {sample['y']}, z {sample['z']}."
+                    if result.status == "denied":
+                        return "The iPhone declined the motion request."
+                    return "The iPhone did not provide a motion reading."
+                await asyncio.sleep(0.5)
+            return "No motion reading arrived before the request ended."
+
+        runs = AgentRunStore()
+        try:
+            runtime = AgentRuntime(
+                definitions=AgentDefinitionStore(),
+                runs=runs,
+                engine=self._get_or_create_turn_engine(),
+                registry=get_default_registry().capability_registry,
+                read_permissions=permissions,
+                pipeline=read_motion,
+            )
+            return await runtime.invoke(
+                agent_id,
+                context,
+                workspace_scope=workspace_scope,
+                is_current_desktop_visit=is_current_visit,
+            )
+        finally:
+            runs.close()
+
+    def inspect_agent_draft_model(
+        self,
+        *,
+        owner: str,
+        agent_id: str,
+        workspace_scope: str,
+        revision: str,
+        is_current_visit: Callable[[], bool],
+    ) -> str:
+        """Observe the resident local route for an exact private draft."""
+        from rex.agents.lifecycle import AgentLifecycle
+        from rex.agents.policy import inspect_model_policy
+        from rex.agents.store import (
+            AgentDefinitionStore,
+            AgentDraftConflictError,
+            definition_revision,
+        )
+        from rex.permissions import read_agent_workspace_grants
+
+        def authorized() -> bool:
+            return (
+                is_current_visit()
+                and workspace_scope in read_agent_workspace_grants(owner)
+                and is_current_visit()
+            )
+
+        def require_access() -> None:
+            if not authorized():
+                raise PermissionError("agent draft workspace access is unavailable")
+
+        require_access()
+        definitions = AgentDefinitionStore()
+        draft = definitions.get(
+            owner, agent_id, actor_user_id=owner, require_current_access=require_access
+        )
+        require_access()
+        if (
+            draft is None
+            or draft.workspace_scope != workspace_scope
+            or draft.lifecycle_status is not AgentLifecycle.DRAFT
+            or definition_revision(draft) != revision
+        ):
+            return "draft_conflict"
+        state = "route_unavailable"
+        if inspect_model_policy(draft) == "local_policy":
+            model = self._llm
+            route = ModelRouter.select_agent_local(
+                model.provider,
+                model.active_model_name(),
+                routing_mode=self._settings.llm_routing_mode,
+            )
+            if (
+                route.provider in draft.model_policy["allowed_providers"]
+                and route.model in draft.model_policy["allowed_models"]
+            ):
+                state = model.agent_model_resident_state()
+        try:
+            definitions.require_current_draft(draft, actor_user_id=owner, authorize=authorized)
+        except AgentDraftConflictError:
+            return "draft_conflict"
+        return state
+
+    def activate_confirmed_agent_draft(
+        self,
+        *,
+        owner: str,
+        agent_id: str,
+        workspace_scope: str,
+        confirmed_revision: str,
+        is_current_visit: Callable[[], bool],
+    ) -> str:
+        """Persist a confirmed activation or resumption at resident Core's commit boundary."""
+        from uuid import uuid4
+
+        from rex.agents.lifecycle import AgentLifecycle
+        from rex.agents.policy import (
+            agent_references_resolve,
+            allows_agent_route,
+            configured_agent_route,
+        )
+        from rex.agents.store import (
+            AgentDefinitionStore,
+            AgentDraftConflictError,
+            AgentDraftValidationError,
+            definition_revision,
+        )
+        from rex.audit import AuditLogger, LogEntry
+        from rex.permissions import read_agent_workspace_grants
+        from rex.runtime_paths import user_data_dir
+        from rex.tools.registry import get_default_registry
+
+        def authorized() -> bool:
+            return (
+                is_current_visit() is True
+                and workspace_scope in read_agent_workspace_grants(owner)
+                and is_current_visit() is True
+            )
+
+        def require_access() -> None:
+            if not authorized():
+                raise PermissionError("agent draft workspace access is unavailable")
+
+        require_access()
+        definitions = AgentDefinitionStore()
+        draft = definitions.get(
+            owner, agent_id, actor_user_id=owner, require_current_access=require_access
+        )
+        require_access()
+        if (
+            draft is None
+            or draft.workspace_scope != workspace_scope
+            or draft.lifecycle_status not in {AgentLifecycle.APPROVED, AgentLifecycle.PAUSED}
+            or definition_revision(draft) != confirmed_revision
+        ):
+            return "draft_conflict"
+
+        def ready(checked: AgentDefinition) -> bool:
+            if (
+                not agent_references_resolve(
+                    checked, get_default_registry().capability_registry, can_read=authorized
+                )
+                or not authorized()
+            ):
+                return False
+            configured = configured_agent_route(fresh=True)
+            if not allows_agent_route(checked, configured):
+                return False
+            model = self._llm
+            resident = ModelRouter.select_agent_local(
+                model.provider,
+                model.active_model_name(),
+                routing_mode=self._settings.llm_routing_mode,
+            )
+            if (configured.provider, configured.model) != (
+                resident.provider,
+                resident.model,
+            ) or model.agent_model_resident_state() != "ready":
+                return False
+            return not checked.skill_refs or (
+                authorized()
+                and agent_references_resolve(
+                    checked, get_default_registry().capability_registry, can_read=authorized
+                )
+            )
+
+        try:
+            definitions.activate_confirmed_definition(
+                draft,
+                actor_user_id=owner,
+                confirmed_revision=confirmed_revision,
+                authorize=authorized,
+                ready_to_activate=ready,
+            )
+        except AgentDraftConflictError:
+            return "draft_conflict"
+        except AgentDraftValidationError:
+            return "activation_blocked" if authorized() else "draft_conflict"
+        try:
+            AuditLogger(log_dir=user_data_dir(owner) / "logs").log(
+                LogEntry(
+                    action_id=uuid4().hex,
+                    tool="agent_draft_activation",
+                    policy_decision="allowed",
+                    tool_result={
+                        "outcome": (
+                            "resumed"
+                            if draft.lifecycle_status is AgentLifecycle.PAUSED
+                            else "activated"
+                        )
+                    },
+                )
+            )
+        except (OSError, ValueError):
+            logger.warning("Could not record agent draft activation")
+        if not authorized():
+            raise PermissionError("agent draft workspace access is unavailable")
+        return "activated"
+
+    def _create_text_agent_runtime(
+        self,
+        definitions: AgentDefinitionStore,
+        runs: AgentRunStore,
+        transcript: str,
+        *,
+        unattended_authority: UnattendedAuthority | None = None,
+        enable_desktop_clock: bool = False,
+    ) -> AgentRuntime[str]:
+        from rex.agents.runtime import AgentRuntime
+        from rex.permissions import get_permissions
+        from rex.tools.registry import get_default_registry
+
+        tools = get_default_registry()
+        text = transcript.strip()
+        plan_request = _DESKTOP_AGENT_PLAN.match(text) if enable_desktop_clock else None
+        clock_text = text[plan_request.end() :].strip() if plan_request else text
+        clock_request = _DESKTOP_AGENT_CLOCK.fullmatch(clock_text) if enable_desktop_clock else None
+        clock_location = (clock_request.group(1) or "UTC") if clock_request else None
+
+        async def generate(
+            events: TurnEventStream, _definition: AgentDefinition, _authorize: AgentAuthorizer
+        ) -> str:
+            if plan_request:
+                if clock_location is None:
+                    return "This agent only supports clock plans. Try /plan current time in UTC."
+                return await self._read_desktop_agent_clock_plan(events, tools, clock_location)
+            if clock_location is not None:
+                return await self._read_desktop_agent_clock(events, clock_location)
+            return await self.run_local_agent_text(events, transcript)
+
+        return AgentRuntime(
+            definitions=definitions,
+            runs=runs,
+            engine=self._get_or_create_turn_engine(),
+            registry=tools.capability_registry,
+            read_permissions=lambda owner: frozenset(get_permissions(owner)),
+            tools=tools if clock_location is not None else None,
+            unattended_authority=unattended_authority,
+            pipeline=generate,
+        )
+
+    async def _read_desktop_agent_clock_plan(
+        self, events: TurnEventStream, tools: ToolRegistry, location: str
+    ) -> str:
+        from rex.actions.typed_plan import PlanOutcome
+        from rex.actions.typed_plan_service import PlanRunStatus, run_admitted_clock_plan
+
+        run = await foreground_to_thread(
+            run_admitted_clock_plan,
+            location,
+            settings=self._settings,
+            registry=tools,
+            dispatcher=self._tool_dispatcher,
+        )
+        result = run.result
+        status = result.outcome if result is not None else run.status
+        events.emit(EventKind.ACTION_PROGRESS, {"stage": "agent_clock_plan", "status": status})
+        if run.status is PlanRunStatus.DISABLED:
+            return "Typed plans are turned off."
+        if result is not None and result.outcome is PlanOutcome.COMPLETED:
+            record = result.graph_result.records[f"{result.plan_id}:clock"]
+            reading = record.tool_result
+            if reading is not None and isinstance(reading.output, dict):
+                timestamp = reading.output.get("local_time")
+                timezone = reading.output.get("timezone")
+                if isinstance(timestamp, str) and isinstance(timezone, str):
+                    return f"Clock plan completed. {timestamp} ({timezone})."
+        return "The clock plan could not read the time."
+
+    async def _read_desktop_agent_clock(self, events: TurnEventStream, location: str) -> str:
+        from rex.agents.invocation import current_agent_invocation
+
+        agent = current_agent_invocation()
+        if agent is None or agent.turn is not events.context:
+            raise PermissionError("an admitted agent turn is required")
+        agent.check_current()
+        context = {"user_id": agent.turn.user_id}
+        result = await foreground_to_thread(
+            self._tool_dispatcher.dispatch, "time_now", {"location": location}, context
+        )
+        agent.check_current()
+        events.emit(EventKind.ACTION_PROGRESS, {"stage": "agent_clock", "status": result.status})
+        if result.status in {"denied", "unavailable", "confirmation_required"}:
+            return "Clock access is unavailable for this agent."
+        if result.success and isinstance(result.output, dict):
+            timestamp = result.output.get("local_time")
+            timezone = result.output.get("timezone")
+            if isinstance(timestamp, str) and isinstance(timezone, str):
+                return f"{timestamp} ({timezone})."
+        return "I couldn't read the clock for that location."
 
     def _build_turn_context(self, effective_user_id: str, *, voice_mode: bool) -> TurnContext:
         """Create a turn context without widening existing runtime authority."""
@@ -1153,6 +1699,51 @@ class Assistant:
             model_name=model_name,
         )
 
+    async def run_local_agent_text(self, turn_events: TurnEventStream, transcript: str) -> str:
+        """Generate text inside an admitted agent turn using the resident local model."""
+        from rex.agents.invocation import current_agent_invocation
+        from rex.response.builder import ResponseBuilder
+        from rex.response.conversational import classify_non_factual_request
+
+        agent = current_agent_invocation()
+        if agent is None or agent.turn is not turn_events.context:
+            raise PermissionError("an admitted agent turn is required")
+        agent.check_current()
+        if not transcript.strip():
+            raise ValueError("agent text must not be empty")
+        model = self._llm
+        route = ModelRouter.select_agent_local(
+            model.provider, model.active_model_name(), routing_mode=self._settings.llm_routing_mode
+        )
+        if not route.provider:
+            raise PermissionError("the local agent model route is unavailable")
+        agent.require_model(route.provider, route.model)
+        turn_events.emit(EventKind.ROUTE_PROGRESS, {"stage": route.evidence[0]})
+        context = self._get_or_create_context_builder().build(
+            transcript, active_user_id=agent.turn.user_id
+        )
+        turn_events.emit(EventKind.CONTEXT_PROGRESS, {"stage": "isolated_agent_context"})
+        answer = await foreground_to_thread(model.generate, prompt=context.prompt)
+        agent.check_current()
+        result = ActionResult(
+            success=True,
+            response=answer,
+            model_generated=True,
+            model_response_kind=classify_non_factual_request(transcript),
+        )
+        if self._validate_model_response(result, turn_events=turn_events, route="local_agent"):
+            raise RuntimeError("the local agent model returned an invalid response")
+        response = ResponseBuilder().build(result, context, user_id=agent.turn.user_id)
+        agent.check_current()
+        turn_events.emit(
+            EventKind.RESPONSE_PROGRESS,
+            {
+                "stage": "response_builder",
+                "status": "evidence_unavailable" if response.evidence_errors else "completed",
+            },
+        )
+        return response.text
+
     async def _run_reply_turn(
         self,
         turn_events: TurnEventStream,
@@ -1168,11 +1759,48 @@ class Assistant:
         stream_started_ns: int | None = None,
     ) -> str:
         """Run the shared verified reply pipeline for text and streaming delivery."""
+        from rex.agents.invocation import current_agent_invocation
+
+        if current_agent_invocation() is not None:
+            raise PermissionError("agent reply pipeline is unavailable")
         loop = asyncio.get_running_loop()
         check_cancelled = turn_context.cancellation.raise_if_cancelled
         check_cancelled()
         self._ensure_followup_session(effective_user_id)
         latency_trace.start("routing")
+
+        # C8: any new turn retires the previous held remainder for this owner and
+        # origin; only an immediate "tell me more" may receive it.
+        two_depth_key = self._two_depth_key(turn_context, voice_mode, response_sink)
+        if two_depth_key is not None:
+            from rex.response.two_depth import continuation_store, is_tell_me_more
+
+            remainder = continuation_store().take(two_depth_key)
+            if remainder is not None and is_tell_me_more(transcript):
+                latency_trace.end("routing")
+                latency_trace.start("completion")
+                check_cancelled()
+                self._record_completion(transcript, remainder, user_id=effective_user_id)
+                turn_events.emit(
+                    EventKind.RESPONSE_PROGRESS,
+                    {"stage": "completed", "source": "continuation", "history_recorded": True},
+                )
+                await self._deliver_safe_response(
+                    remainder,
+                    turn_events=turn_events,
+                    response_sink=response_sink,
+                    latency_trace=latency_trace,
+                    stream_started_ns=stream_started_ns,
+                )
+                latency_trace.end("completion")
+                latency_trace.finish()
+                latency_trace.log_summary(logger, event=latency_event)
+                return remainder
+
+        transcript = self._apply_spoken_lexicon(
+            transcript, effective_user_id, voice_mode=voice_mode, turn_events=turn_events
+        )
+        check_cancelled()
 
         intent = self._get_or_create_intent_router().route(
             transcript,
@@ -1209,7 +1837,7 @@ class Assistant:
             latency_trace.end("completion")
             latency_trace.finish()
             latency_trace.log_summary(logger, event=latency_event)
-            return completion
+            return self._spoken_two_depth(two_depth_key, completion, check_cancelled)
 
         check_cancelled()
         cached = None
@@ -1242,7 +1870,7 @@ class Assistant:
             latency_trace.end("completion")
             latency_trace.finish()
             latency_trace.log_summary(logger, event=latency_event)
-            return completion
+            return self._spoken_two_depth(two_depth_key, completion, check_cancelled)
 
         check_cancelled()
         route_cleanup, _route_decision = self._prepare_model_route(
@@ -1299,6 +1927,12 @@ class Assistant:
                 )
             else:
                 completion = str(result.response)
+        except ContextBudgetExceeded as exc:
+            # REV-08: mandatory content cannot fit the selected model. Nothing
+            # was truncated and no model ran; tell the user plainly.
+            completion = str(exc)
+            model_failure_reason = "context_too_large"
+            latency_trace.start("completion")
         except Exception:
             latency_trace.finish()
             latency_trace.log_summary(logger, event=latency_event)
@@ -1331,12 +1965,86 @@ class Assistant:
         latency_trace.end("completion")
         latency_trace.finish()
         latency_trace.log_summary(logger, event=latency_event)
-        return completion
+        if model_failure_reason is not None:
+            return completion
+        return self._spoken_two_depth(two_depth_key, completion, check_cancelled)
+
+    @staticmethod
+    def _spoken_two_depth(
+        key: tuple[str, str, str] | None,
+        completion: str,
+        check_cancelled: Callable[[], None],
+    ) -> str:
+        """C8: speak a verbatim summary of the delivered verified text and hold the rest.
+
+        Intent shortcut, cached and model replies all reach here only after history
+        recorded and delivery released the same full text.
+        """
+        if key is None:
+            return completion
+        from rex.response.two_depth import continuation_store, render_two_depth
+
+        rendering = render_two_depth(completion)
+        if rendering.remainder is None:
+            return completion
+        check_cancelled()
+        continuation_store().put(key, rendering.remainder)
+        return rendering.spoken
+
+    def _apply_spoken_lexicon(
+        self,
+        transcript: str,
+        user_id: str,
+        *,
+        voice_mode: bool,
+        turn_events: TurnEventStream,
+    ) -> str:
+        """C6: correct safe, unambiguous misheard owner terms in a spoken turn."""
+        if not voice_mode or getattr(self._settings, "phonetic_lexicon_enabled", False) is not True:
+            return transcript
+        from rex.voice.lexicon import LexiconError, SpokenLexiconStore, apply_lexicon
+
+        try:
+            entries = SpokenLexiconStore().list_entries(user_id)
+        except LexiconError:
+            turn_events.emit(
+                EventKind.ROUTE_PROGRESS, {"stage": "lexicon", "status": "unavailable"}
+            )
+            return transcript
+        if not entries:
+            return transcript
+        result = apply_lexicon(transcript, entries)
+        turn_events.emit(
+            EventKind.ROUTE_PROGRESS,
+            {"stage": "lexicon", "applied": result.applied, "suggested": result.suggested},
+        )
+        return result.text
+
+    def _two_depth_key(
+        self,
+        turn_context: TurnContext,
+        voice_mode: bool,
+        response_sink: Callable[[str], Awaitable[None]] | None,
+    ) -> tuple[str, str, str] | None:
+        """C8 applies only to non-streaming spoken replies with the flag on."""
+        if not voice_mode or response_sink is not None:
+            return None
+        if getattr(self._settings, "two_depth_answers_enabled", False) is not True:
+            return None
+        from rex.response.two_depth import ContinuationStore
+
+        source = getattr(turn_context.source, "value", turn_context.source)
+        return ContinuationStore.key(turn_context.user_id, str(source), turn_context.device_id)
 
     @staticmethod
     def _should_check_response_cache(intent: Any) -> bool:
-        """Current-info replies must be freshly verified instead of served from cache."""
-        return getattr(intent, "intent_type", None) != "current_info"
+        """Live information and a pending timer choice require an actual tool check."""
+        from rex.timekeeping.voice_selection import current_voice_timer_selection
+
+        return (
+            getattr(intent, "intent_type", None) != "current_info"
+            and current_voice_timer_selection.get() is None
+        )
 
     async def generate_reply(
         self,
@@ -1480,14 +2188,59 @@ class Assistant:
 
         return _VOICE_CONCISE_INSTRUCTION
 
+    def _model_context_budget(self, voice_mode: bool = False) -> ModelContextBudget:
+        """REV-08: budget for this request's actually selected provider/model.
+
+        Read at every context build, after routing has set the request-local
+        model, so a routed or substituted model is re-budgeted rather than
+        reusing the configured default's window.
+        """
+        llm = getattr(self, "_llm", None)
+        provider = getattr(llm, "provider", None)
+        model: str | None = None
+        active = getattr(llm, "active_model_name", None)
+        if callable(active):
+            try:
+                model = str(active())
+            except Exception:  # noqa: BLE001 - fall back to the configured model
+                model = None
+        if model is None and llm is not None:
+            model = getattr(llm, "model_name", None)
+        # IR-04: use the selected model's real tokenizer when it is already
+        # loaded, and reserve room for native tool schemas sent with the call.
+        count_tokens = None
+        tokenizer_name = None
+        loaded_tokenizer = getattr(llm, "loaded_tokenizer_for_request", None)
+        if callable(loaded_tokenizer):
+            count_tokens = tokenizer_counter(loaded_tokenizer())
+            if count_tokens is not None:
+                tokenizer_name = f"model:{model}"
+        loaded_window = getattr(llm, "loaded_context_window_for_request", None)
+        resident_window = loaded_window() if callable(loaded_window) else None
+        tool_schemas: list[Any] = []
+        request_tools = getattr(llm, "request_tool_schemas", None)
+        if callable(request_tools):
+            try:
+                tool_schemas = list(request_tools())
+            except Exception:  # noqa: BLE001 - budget stays valid without tools
+                tool_schemas = []
+        return resolve_model_budget(
+            getattr(self, "_settings", None),
+            provider=provider if isinstance(provider, str) else None,
+            model=model if isinstance(model, str) else None,
+            voice_mode=voice_mode,
+            count_tokens=count_tokens,
+            tokenizer_name=tokenizer_name,
+            tool_schemas=tool_schemas,
+            resident_context_window=resident_window,
+        )
+
     def _get_or_create_situational_assembler(self):
-        """Return the privacy-bound situational assembler for proactive evaluation."""
+        """Return the privacy-bound assembler for commute advice."""
         assembler = getattr(self, "_situational_assembler", None)
         if assembler is not None:
             return assembler
         from .context.situational import SituationalAssembler
-        from .knowledge_base import get_knowledge_base
-        from .user_facts import recall_all
 
         calendar = getattr(self, "_calendar_service", None)
         if calendar is None:
@@ -1498,9 +2251,6 @@ class Assistant:
         assembler = SituationalAssembler(
             source_policy_store=self._get_or_create_context_source_policy(),
             calendar_service=calendar,
-            knowledge_base=get_knowledge_base(),
-            active_context_store=self._get_or_create_active_context_store(),
-            memory_reader=recall_all,
             current_info_readers=getattr(self, "_situational_current_info_readers", None),
         )
         self._situational_assembler = assembler
@@ -1524,25 +2274,175 @@ class Assistant:
             self._context_privacy_service = service
         return service
 
+    def _contextual_daily_limit_for_owner(self, user_id: str) -> int:
+        privacy = self._get_or_create_context_privacy_service()
+        settings = privacy.preference_store.get(user_id)
+        return settings.contextual_daily_limit if settings.proactive_assistance else 0
+
+    def review_recent_friction(
+        self, user_id: str, recorder: FlightRecorder | None
+    ) -> dict[str, Any] | None:
+        """Build a content-free report for an already authorized owner visit."""
+        from rex.runtime.friction import friction_report_for_owner
+
+        return friction_report_for_owner(self._settings, recorder, user_id)
+
+    def review_deferred_contextual_suggestions(
+        self, user_id: str, *, is_current_visit: Callable[[], bool] = lambda: True
+    ) -> tuple[str, ...]:
+        """Project current advice for an already authorized owner visit."""
+        from .output_routing.runtime import optional_output_in_quiet_hours
+
+        engine = self._suggestion_engine if hasattr(self, "_suggestion_engine") else None
+        if engine is None:
+            return ()
+
+        def can_review() -> bool:
+            return (
+                is_current_visit()
+                and self._contextual_daily_limit_for_owner(user_id) > 0
+                and is_current_visit()
+                and not optional_output_in_quiet_hours(user_id)
+                and is_current_visit()
+            )
+
+        return engine.review_deferred_contextual(
+            user_id, can_review=can_review, is_current_visit=is_current_visit
+        )
+
+    def record_calendar_review(
+        self,
+        user_id: str,
+        events: list[CalendarEvent],
+        observed_at: datetime,
+        may_reuse: Callable[[], bool],
+    ) -> None:
+        """Evaluate an existing authorized resident observation for passive review."""
+        from .output_routing.runtime import optional_output_in_quiet_hours
+        from .proactivity.models import ProactiveCandidate
+
+        engine = getattr(self, "_suggestion_engine", None)
+        if engine is None:
+            return
+
+        def current_source() -> ContextSourcePolicy | None:
+            if not (
+                may_reuse()
+                and self._get_or_create_context_privacy_service()
+                .preference_store.get(user_id)
+                .proactive_assistance
+                is True
+                and may_reuse()
+                and not optional_output_in_quiet_hours(user_id)
+                and may_reuse()
+            ):
+                return None
+            source = self._get_or_create_context_source_policy().context_eligible_policy(
+                "integration:calendar", subject_user_id=user_id, requester_user_id=user_id
+            )
+            return source if may_reuse() else None
+
+        observed_source = current_source()
+
+        def still_authorized(candidate: ProactiveCandidate) -> bool:
+            return (
+                observed_source is not None
+                and current_source() == observed_source
+                and candidate.expires_at is not None
+                and datetime.now(UTC) < candidate.expires_at
+            )
+
+        candidate = (
+            self._get_or_create_proactive_evaluator().calendar_overlap(
+                user_id, events, observed_at=observed_at
+            )
+            if observed_source is not None
+            else None
+        )
+        engine.update_calendar_review(user_id, candidate, still_authorized=still_authorized)
+
     def _prepare_contextual_suggestion(self, user_id: str, *, response_text: str) -> None:
         """Queue one high-signal contextual suggestion without widening authority."""
+        from .output_routing.runtime import optional_output_in_quiet_hours
+        from .proactivity.models import ProactiveCandidate
+
         engine = getattr(self, "_suggestion_engine", None)
         if engine is None or "?" in response_text:
             return
         try:
             privacy = self._get_or_create_context_privacy_service()
-            preferences = privacy.preference_store.get(user_id)
-            if not preferences.proactive_assistance:
+
+            def can_suggest() -> bool:
+                return privacy.preference_store.get(
+                    user_id
+                ).proactive_assistance is True and not optional_output_in_quiet_hours(user_id)
+
+            def can_enrich() -> bool:
+                return can_suggest() and engine.can_offer_contextual_suggestion(user_id)
+
+            if not can_enrich():
                 return
             assembler = self._get_or_create_situational_assembler()
             evaluator = self._get_or_create_proactive_evaluator()
-            snapshot = assembler.build(user_id=user_id)
-            required = evaluator.required_current_info(snapshot)
-            if required:
-                snapshot = assembler.enrich_current_info(snapshot, required=required)
-            candidates = evaluator.evaluate(snapshot)
+            if not can_suggest():
+                return
+            snapshot = assembler.build_for_commute(user_id=user_id, can_read_calendar=can_suggest)
+            if not can_suggest() or not assembler.sources_are_eligible(
+                user_id, snapshot.source_ids
+            ):
+                return
+            required = evaluator.required_current_info(snapshot, at=assembler.current_time())
+            if required and can_enrich():
+
+                def can_continue_enrichment() -> bool:
+                    return can_suggest() and bool(
+                        evaluator.required_current_info(snapshot, at=assembler.current_time())
+                    )
+
+                def observation_is_current(
+                    name: str, observations: SituationalSnapshot, at: datetime
+                ) -> bool:
+                    # Weather cannot justify sharing the destination when the traffic
+                    # observation already rules out the combined advice.
+                    return (
+                        name != "weather"
+                        or evaluator.traffic_delay_for_advice(observations, at=at) is not None
+                    )
+
+                snapshot = assembler.enrich_current_info(
+                    snapshot,
+                    required=required,
+                    can_continue=can_continue_enrichment,
+                    can_read_more=lambda _name, _observations: engine.can_offer_contextual_suggestion(
+                        user_id
+                    ),
+                    read_before=evaluator.current_info_deadline(snapshot),
+                    observation_is_current=observation_is_current,
+                )
+            candidates = evaluator.evaluate(snapshot, at=assembler.current_time())
             if candidates:
-                engine.get_contextual_suggestion(candidates, user_id=user_id)
+
+                def still_authorized(candidate: ProactiveCandidate) -> bool:
+                    def can_use_candidate() -> bool:
+                        return can_suggest() and (
+                            candidate.expires_at is None
+                            or assembler.current_time() < candidate.expires_at
+                        )
+
+                    return (
+                        can_use_candidate()
+                        and assembler.sources_are_eligible(user_id, candidate.source_ids)
+                        and can_use_candidate()
+                        and assembler.current_info_consents_are_current(snapshot)
+                        and can_use_candidate()
+                    )
+
+                engine.get_contextual_suggestion(
+                    candidates,
+                    user_id=user_id,
+                    still_authorized=still_authorized,
+                    current_time=assembler.current_time,
+                )
         except Exception as exc:
             logger.debug("Contextual suggestion evaluation skipped: %s", type(exc).__name__)
 
@@ -1635,6 +2535,7 @@ class Assistant:
                 ),
                 source_policy_store=self._get_or_create_context_source_policy(),
                 active_context_store=self._get_or_create_active_context_store(),
+                model_budget_provider=self._model_context_budget,
             )
             self._context_builder = cb
         return cb

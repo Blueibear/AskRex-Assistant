@@ -90,7 +90,7 @@ def _make_site_config(
         base_url=base_url,
         enabled=True,
         consumer_key_ref="wc:myshop:key",
-        consumer_secret_ref="wc:myshop:secret",
+        consumer_secret_ref="wc:myshop:secret",  # pragma: allowlist secret -- credential reference fixture
     )
 
 
@@ -186,7 +186,7 @@ class TestWooCommerceClientSetOrderStatus:
         return WooCommerceClient(
             "https://example.com",
             consumer_key="ck_testkey",
-            consumer_secret="cs_testsecret",
+            consumer_secret="cs_testsecret",  # pragma: allowlist secret -- test credential fixture
             site_id="myshop",
         )
 
@@ -256,7 +256,7 @@ class TestWooCommerceClientAddOrderNote:
         return WooCommerceClient(
             "https://example.com",
             consumer_key="ck_testkey",
-            consumer_secret="cs_testsecret",
+            consumer_secret="cs_testsecret",  # pragma: allowlist secret -- client fixture
             site_id="myshop",
         )
 
@@ -313,7 +313,7 @@ class TestWooCommerceClientCreateCoupon:
         return WooCommerceClient(
             "https://example.com",
             consumer_key="ck_testkey",
-            consumer_secret="cs_testsecret",
+            consumer_secret="cs_testsecret",  # pragma: allowlist secret
             site_id="myshop",
         )
 
@@ -385,7 +385,7 @@ class TestWooCommerceClientDisableCoupon:
         return WooCommerceClient(
             "https://example.com",
             consumer_key="ck_testkey",
-            consumer_secret="cs_testsecret",
+            consumer_secret="cs_testsecret",  # pragma: allowlist secret
             site_id="myshop",
         )
 
@@ -1222,15 +1222,15 @@ class TestWcWriteSecuritySsrf:
             WooCommerceClient(
                 "https://localhost",
                 consumer_key="ck_testkey",
-                consumer_secret="cs_testsecret",
+                consumer_secret="cs_testsecret",  # pragma: allowlist secret -- fixture
             )
 
     def test_embedded_credentials_rejected(self):
         with pytest.raises(ValueError, match="embedded credentials"):
             WooCommerceClient(
-                "https://user:pass@example.com",
+                "https://user:pass@example.com",  # pragma: allowlist secret -- invalid basic-auth fixture
                 consumer_key="ck_testkey",
-                consumer_secret="cs_testsecret",
+                consumer_secret="cs_testsecret",  # pragma: allowlist secret -- fixture
             )
 
     def test_timeout_error_sanitized_for_write(self):
@@ -1240,7 +1240,7 @@ class TestWcWriteSecuritySsrf:
         client = WooCommerceClient(
             "https://example.com",
             consumer_key="ck_testkey",
-            consumer_secret="cs_testsecret",
+            consumer_secret="cs_testsecret",  # pragma: allowlist secret -- fixture
         )
         with patch("requests.put", side_effect=requests.Timeout("secret-token")):
             result = client.set_order_status(101, status="completed")
@@ -1255,11 +1255,14 @@ class TestWcWriteSecuritySsrf:
         client = WooCommerceClient(
             "https://example.com",
             consumer_key="ck_testkey",
-            consumer_secret="cs_testsecret",
+            consumer_secret="cs_testsecret",  # pragma: allowlist secret -- fake credential fixture
         )
         response = requests.Response()
         response.status_code = 403
-        err = requests.HTTPError("https://key:secret@example.com", response=response)
+        err = requests.HTTPError(
+            "https://key:secret@example.com",  # pragma: allowlist secret -- deliberately malformed credential URL
+            response=response,
+        )
 
         with patch("requests.put") as mock_put:
             mock_resp = MagicMock()

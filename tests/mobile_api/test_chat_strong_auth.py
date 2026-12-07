@@ -12,7 +12,7 @@ from tests.mobile_api.conftest import (
     auth_header,
     chat_payload,
     create_user,
-    paired_login_tokens,
+    paired_presence_tokens,
     parse_sse_events,
 )
 
@@ -59,12 +59,15 @@ def _challenge_from_wire(body: dict) -> StrongAuthChallenge:
         grant_id=body["grant_id"],
         grant_version=body["grant_version"],
         expires_at=body["expires_at"],
+        presence_key_id=body.get("presence_key_id"),
+        presence_enrollment_version=body.get("presence_enrollment_version"),
+        presence_policy_version=body.get("presence_policy_version"),
     )
 
 
 def _paired(client, services):
     create_user("james", "correct-horse", admin=True)
-    tokens = paired_login_tokens(
+    tokens = paired_presence_tokens(
         client,
         "james",
         "correct-horse",
@@ -97,7 +100,9 @@ def test_http_chat_returns_signable_exact_action_challenge(client, services):
     assert response.status_code == 403
     challenge = _assert_details(response.get_json()["error"])
 
-    signature = sign_transcript(tokens["_private_key"], canonical_strong_auth_transcript(challenge))
+    signature = sign_transcript(
+        tokens["_presence_key"], canonical_strong_auth_transcript(challenge)
+    )
     verified = client.post(
         "/mobile/auth/strong-auth/verify",
         json={"challenge_id": challenge.challenge_id, "signature": signature},

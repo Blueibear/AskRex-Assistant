@@ -59,7 +59,10 @@ class TestSetupStatus:
     def test_needs_setup_false_after_registration(self, flask_client) -> None:  # type: ignore[override]
         flask_client.post(
             "/api/auth/register",
-            json={"username": "alice", "password": "pass1234"},
+            json={
+                "username": "alice",
+                "password": "pass1234",  # pragma: allowlist secret -- registration fixture
+            },
             headers={"X-Setup-Token": _setup_token(flask_client)},
         )
         resp = flask_client.get("/api/setup/status")
@@ -85,7 +88,7 @@ class TestSetupComplete:
             "/api/setup/complete",
             json={
                 "username": "bob",
-                "password": "securepass1",
+                "password": "securepass1",  # pragma: allowlist secret -- registration fixture
                 "llm_provider": "local",
                 "tts_provider": "none",
             },
@@ -99,7 +102,7 @@ class TestSetupComplete:
     def test_missing_username_returns_400(self, flask_client) -> None:  # type: ignore[override]
         resp = flask_client.post(
             "/api/setup/complete",
-            json={"password": "securepass1"},
+            json={"password": "securepass1"},  # pragma: allowlist secret -- validation fixture
             headers={"X-Setup-Token": _setup_token(flask_client)},
         )
         assert resp.status_code == 400
@@ -116,7 +119,7 @@ class TestSetupComplete:
         """After setup completes the token is consumed; re-running returns 403."""
         payload = {
             "username": "carol",
-            "password": "securepass1",
+            "password": "securepass1",  # pragma: allowlist secret
             "llm_provider": "local",
             "tts_provider": "none",
         }
@@ -133,7 +136,7 @@ class TestSetupComplete:
             "/api/setup/complete",
             json={
                 "username": "dave",
-                "password": "securepass1",
+                "password": "securepass1",  # pragma: allowlist secret -- fixture
                 "llm_provider": "local",
                 "tts_provider": "none",
             },
@@ -161,7 +164,7 @@ class TestSetupComplete:
             "/api/setup/complete",
             json={
                 "username": "eve",
-                "password": "securepass1",
+                "password": "securepass1",  # pragma: allowlist secret -- fixture
                 "llm_provider": "openai",
                 "llm_api_key": "sk-test-key",  # pragma: allowlist secret
                 "tts_provider": "none",
@@ -170,7 +173,7 @@ class TestSetupComplete:
         )
 
         assert captured["values"] == {
-            "OPENAI_API_KEY": "sk-test-key",
+            "OPENAI_API_KEY": "sk-test-key",  # pragma: allowlist secret -- environment fixture
         }
         assert captured["config"] == {
             "llm": {"provider": "openai"},
@@ -189,7 +192,7 @@ class TestSetupComplete:
             "/api/setup/complete",
             json={
                 "username": "rollback-user",
-                "password": "securepass1",
+                "password": "securepass1",  # pragma: allowlist secret -- fixture
                 "llm_provider": "openai",
                 "llm_api_key": "secret-marker",  # pragma: allowlist secret
             },
@@ -219,11 +222,11 @@ class TestSetupComplete:
             "/api/setup/complete",
             json={
                 "username": "frank",
-                "password": "securepass1",
+                "password": "securepass1",  # pragma: allowlist secret -- registration fixture
                 "llm_provider": "local",
                 "tts_provider": "none",
                 "ha_base_url": "http://ha.local:8123",
-                "ha_token": "should-be-ignored",
+                "ha_token": "should-be-ignored",  # pragma: allowlist secret -- ignored fixture value
                 "defer_home_assistant": True,
             },
             headers={"X-Setup-Token": _setup_token(flask_client)},
@@ -253,7 +256,7 @@ class TestSetupComplete:
             "/api/setup/complete",
             json={
                 "username": "george",
-                "password": "securepass1",
+                "password": "securepass1",  # pragma: allowlist secret -- registration fixture
                 "llm_provider": "local",
                 "tts_provider": "none",
                 "ha_base_url": "http://ha.local:8123",

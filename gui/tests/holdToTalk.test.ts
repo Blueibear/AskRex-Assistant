@@ -78,7 +78,6 @@ vi.mock('electron', () => ({
   },
   ipcRenderer: { invoke, on, removeListener },
 }))
-vi.mock('@electron-toolkit/preload', () => ({ electronAPI: {} }))
 
 function buildCancelHandle(controller: AbortController): CancelHandle {
   return {

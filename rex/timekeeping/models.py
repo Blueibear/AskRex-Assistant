@@ -41,10 +41,12 @@ class TimerRecord(BaseModel):
     name: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
     deadline_at: datetime | None
+    schedule_revision: int = Field(default=0, strict=True, ge=0)
     original_duration_seconds: float
     paused_remaining_seconds: float | None = None
     status: TimerStatus = "active"
     fired_at: datetime | None = None
+    fired_deadline_at: datetime | None = None
     canceled_at: datetime | None = None
     output_target_id: str | None = None
 
@@ -53,7 +55,7 @@ class TimerRecord(BaseModel):
     def validate_owner(cls, value: str) -> str:
         return validate_user_id(value)
 
-    @field_validator("deadline_at", "created_at", "fired_at", "canceled_at")
+    @field_validator("deadline_at", "created_at", "fired_at", "fired_deadline_at", "canceled_at")
     @classmethod
     def normalize_datetime(cls, value: datetime | None) -> datetime | None:
         return ensure_utc(value) if value is not None else None

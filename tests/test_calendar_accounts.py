@@ -201,12 +201,15 @@ class TestDefaultsAndRouting:
         assert resolver.resolve_account_id(ALICE) == "alice-cal-2"
         assert resolver.resolve_account_id(BOB) == "bob-cal"
 
-    def test_foreign_default_is_ignored_fail_closed(self):
+    def test_foreign_default_is_ignored_fail_closed(self, caplog):
         raw = _two_user_raw_config()
         raw["users"][ALICE]["default_calendar_account_id"] = "bob-cal"
         resolver = CalendarAccountResolver.from_raw_config(raw)
         # Falls back to Alice's own first account, never to Bob's.
         assert resolver.resolve_account_id(ALICE) == "alice-cal"
+        assert "Ignoring default calendar account" in caplog.text
+        assert ALICE not in caplog.text
+        assert "bob-cal" not in caplog.text
 
     def test_first_assigned_account_fallback_is_deterministic(self):
         raw = _two_user_raw_config()

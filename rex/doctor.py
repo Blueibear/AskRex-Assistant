@@ -21,6 +21,7 @@ import stat
 import sys
 from dataclasses import dataclass, field
 from enum import Enum
+from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -231,8 +232,36 @@ def check_env_file(root: Path | None) -> CheckResult:
     )
 
 
+def check_credential_vault_backend() -> CheckResult:
+    """Report whether this platform has a production OS-backed credential vault."""
+    from rex.credential_vault import VaultUnavailableError, get_credential_vault
+
+    try:
+        vault = get_credential_vault()
+    except VaultUnavailableError as exc:
+        return CheckResult(
+            name="Credential Vault",
+            status=Status.WARNING,
+            message="Production credential vault unavailable",
+            details=str(exc),
+        )
+
+    backend_name = type(vault).__name__
+    if sys.platform == "darwin":
+        message = "macOS Keychain credential vault available"
+    elif sys.platform == "win32":
+        message = "Windows DPAPI credential vault available"
+    else:
+        message = f"OS-backed credential vault available ({backend_name})"
+    return CheckResult(
+        name="Credential Vault",
+        status=Status.OK,
+        message=message,
+    )
+
+
 def check_environment_variables() -> CheckResult:
-    """Check for presence of commonly required environment variables."""
+    """Check for legacy plaintext API-key environment variables."""
     # List of common API key environment variables
     # We don't hardcode specific key names, just check common patterns
     api_key_patterns = [
@@ -256,12 +285,12 @@ def check_environment_variables() -> CheckResult:
 
     if not present:
         return CheckResult(
-            name="API Keys",
-            status=Status.WARNING,
-            message="No API keys configured",
+            name="Legacy API Key Environment",
+            status=Status.INFO,
+            message="No plaintext API-key environment variables configured",
             details=(
-                "At least one API key is needed for full functionality. "
-                f"Missing: {', '.join(missing[:3])}..."
+                "This is expected when credentials are stored in the OS-backed vault. "
+                f"Legacy environment values absent: {', '.join(missing[:3])}..."
             ),
         )
 
@@ -824,12 +853,7 @@ def check_config_types(root: Path | None) -> CheckResult:
 
 
 def check_ffmpeg_for_tts() -> CheckResult:
-    """Check FFmpeg availability relative to the active TTS backend.
-
-    FFmpeg is required only when XTTS (Coqui TTS) is the active provider because
-    torio (a Coqui dependency) attempts to load FFmpeg extension libraries at
-    import time.  For edge-tts and pyttsx3, FFmpeg is not needed.
-    """
+    """Check FFmpeg availability and the active XTTS audio decoder."""
     # Determine the active TTS provider from config (default: "xtts")
     tts_provider = "xtts"
     try:
@@ -844,26 +868,34 @@ def check_ffmpeg_for_tts() -> CheckResult:
     xtts_providers = {"xtts", "coqui"}
     requires_ffmpeg = tts_provider.lower() in xtts_providers
 
+    if requires_ffmpeg:
+        from rex.tts_utils import verify_xtts_audio_decoder
+
+        try:
+            verify_xtts_audio_decoder()
+        except RuntimeError:
+            return CheckResult(
+                name="FFmpeg (TTS)",
+                status=Status.WARNING,
+                message="Working TorchCodec and FFmpeg shared libraries are required for XTTS",
+                details=(
+                    "Install the supported CPU or CUDA ML profile and compatible FFmpeg "
+                    "shared libraries. On Windows, put their bin directory containing "
+                    "ffmpeg.exe and the DLLs on PATH."
+                ),
+            )
+        return CheckResult(
+            name="FFmpeg (TTS)",
+            status=Status.OK,
+            message="FFmpeg shared libraries decoded synthetic XTTS reference audio",
+        )
+
     if ffmpeg_path:
         return CheckResult(
             name="FFmpeg (TTS)",
             status=Status.OK,
             message=f"FFmpeg found: {ffmpeg_path}",
             details=f"Active TTS provider: {tts_provider}",
-        )
-
-    if requires_ffmpeg:
-        return CheckResult(
-            name="FFmpeg (TTS)",
-            status=Status.WARNING,
-            message=f"FFmpeg not found — required for active TTS provider '{tts_provider}'",
-            details=(
-                "Install FFmpeg and ensure it is on your PATH.\n"
-                "Windows: https://ffmpeg.org/download.html\n"
-                "macOS:   brew install ffmpeg\n"
-                "Linux:   sudo apt install ffmpeg\n"
-                "Rex will attempt to fall back to edge-tts if XTTS fails to load."
-            ),
         )
 
     return CheckResult(
@@ -888,13 +920,23 @@ def check_xtts_transformers_compat() -> CheckResult:
             name="XTTS Compatibility",
             status=Status.WARNING,
             message="transformers not installed; XTTS may not work",
-            details="Install transformers: pip install 'transformers>=4.38.0,<5.0'",
+            details="Install transformers: pip install 'transformers>=5.22.2,<6.0'",
         )
 
     try:
         import transformers
 
         transformers_version = getattr(transformers, "__version__", "unknown")
+
+        if transformers_version.startswith("5."):
+            import_module("TTS.api")
+            import_module("TTS.tts.configs.xtts_config")
+            import_module("TTS.tts.layers.xtts.stream_generator")
+            return CheckResult(
+                name="XTTS Compatibility",
+                status=Status.OK,
+                message=f"transformers {transformers_version}: Coqui XTTS imports passed",
+            )
 
         if hasattr(transformers, "BeamSearchScorer"):
             return CheckResult(
@@ -1185,6 +1227,83 @@ def run_healthcheck() -> int:
     return 0
 
 
+def run_voice_diagnosis(*, follow_up: bool = False) -> int:
+    """Run opt-in voice inventory checks and suggest one discriminating test."""
+    checks = (
+        (
+            "Audio Input",
+            check_audio_input_device,
+            "Microphone selection or access may be blocking capture.",
+            "Check the Windows input level for the selected microphone. A moving meter "
+            "shows Windows receives a signal. A flat meter keeps device selection, "
+            "mute and access in scope.",
+            "Did the Windows input meter move when you spoke?",
+            "Windows received microphone input. Next, check AskRex capture and transcription.",
+            "The input meter stayed flat. Next, check the selected device, mute and microphone access.",
+        ),
+        (
+            "STT Backend",
+            check_stt_backend,
+            "A local speech-to-text backend may be unavailable.",
+            "Check whether the installed Voice runtime can load its configured speech-to-text "
+            "backend. A successful load shifts attention to capture and transcription. "
+            "A failed load keeps the runtime or model in scope.",
+            "Did the configured speech-to-text backend load in the installed Voice runtime?",
+            "The backend loaded. Next, test capture and transcription with the intended microphone.",
+            "The backend load failed. Next, inspect runtime and model availability.",
+        ),
+        (
+            "Audio Output",
+            check_audio_output_device,
+            "Output selection or access may be blocking playback.",
+            "Play the Windows output test tone through the selected device. An audible tone "
+            "shifts attention to AskRex synthesis and routing. An inaudible tone keeps "
+            "the device and Windows mixer in scope.",
+            "Did you hear the Windows output test tone on the selected device?",
+            "The test tone played. Next, check AskRex synthesis and output routing.",
+            "You could not hear the test tone. Next, check the selected output and Windows mixer.",
+        ),
+    )
+    failures: list[tuple[str, str, str, str, str]] = []
+    incomplete = False
+    print("AskRex voice diagnosis")
+    for label, check, hypothesis, next_check, question, positive, negative in checks:
+        try:
+            status = check().status
+        except Exception:
+            # Probe errors can include private environment details.
+            status = Status.INFO
+        observation = "inconclusive"
+        if status is Status.ERROR:
+            observation = "error"
+            failures.append((hypothesis, next_check, question, positive, negative))
+        elif status is Status.OK:
+            observation = "available"
+        else:
+            incomplete = True
+        print(f"Observed {label}: {observation}")
+
+    print("These inventory checks leave end-to-end voice behavior unverified.")
+    for hypothesis, *_ in failures:
+        print(f"Hypothesis: {hypothesis}")
+    if failures:
+        _, next_check, question, positive, negative = failures[0]
+        print(f"Next check: {next_check}")
+        if follow_up:
+            try:
+                answer = input(f"{question} [yes/no/skip] ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                answer = "skip"
+            if answer in {"yes", "no"}:
+                print("Reported follow-up")
+                print(positive if answer == "yes" else negative)
+            else:
+                print("No follow-up observation recorded.")
+        return 1
+    print("Next check: Try a short voice turn on the intended microphone and speaker.")
+    return 2 if incomplete else 0
+
+
 def run_diagnostics(
     verbose: bool = False,
     debug: bool = False,
@@ -1227,6 +1346,7 @@ def run_diagnostics(
     report.add(check_config_file(project_root))
     report.add(check_config_types(project_root))
     report.add(check_env_file(project_root))
+    report.add(check_credential_vault_backend())
     report.add(check_environment_variables())
     report.add(check_config_permissions(project_root))
 

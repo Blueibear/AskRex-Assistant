@@ -3,8 +3,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const writeFileSync = vi.fn()
 const quit = vi.fn()
 const appendElectronLog = vi.fn()
+const rendererPid = 42
 
-vi.mock('electron', () => ({ app: { quit } }))
+vi.mock('electron', () => ({
+  app: {
+    quit,
+    commandLine: { hasSwitch: () => false },
+    getAppMetrics: () => [{ pid: rendererPid, sandboxed: true }]
+  }
+}))
 vi.mock('fs', () => ({ writeFileSync }))
 vi.mock('../src/main/handlers/logs', () => ({ appendElectronLog }))
 
@@ -72,18 +79,32 @@ function makeFirstRunApi(calls: string[], overrides: SmokeApi = {}): SmokeApi {
 
 async function runFirstRunSmoke(
   api: SmokeApi,
-  bodyText = 'Set up Account'
+  bodyText = 'Set up Account',
+  collapsedLayout = false
 ): Promise<Record<string, unknown>> {
   process.env.ASKREX_ARTIFACT_SMOKE_OUTPUT = 'first-run-smoke.json'
   let loaded: (() => void) | undefined
   const executeJavaScript = vi.fn((script: string) => {
     const windowStub = { rex: api, location: { hash: '' } }
-    const documentStub = { body: { innerText: bodyText } }
-    const runner = new Function('window', 'document', 'setTimeout', 'Date', `return ${script}`)
-    return runner(windowStub, documentStub, setTimeout, Date)
+    const control = {
+      textContent: 'Next',
+      // Windows display scaling can round a 36px control slightly below 36.
+      getBoundingClientRect: () => ({ height: collapsedLayout ? 20 : 35.98 })
+    }
+    const documentStub = {
+      body: { innerText: bodyText },
+      querySelector: () => control,
+      querySelectorAll: () => [control]
+    }
+    const computedStyle = () => ({ paddingTop: collapsedLayout ? '0px' : '32px' })
+    const runner = new Function(
+      'window', 'document', 'setTimeout', 'Date', 'getComputedStyle', `return ${script}`
+    )
+    return runner(windowStub, documentStub, setTimeout, Date, computedStyle)
   })
   const window = {
     webContents: {
+      getOSProcessId: () => rendererPid,
       once: vi.fn((_event: string, cb: () => void) => {
         loaded = cb
       }),
@@ -114,7 +135,7 @@ describe('installed artifact smoke', () => {
   it('records a successful preload and bridge result then quits', async () => {
     process.env.ASKREX_ARTIFACT_SMOKE_OUTPUT = 'smoke-result.json'
     let loaded: (() => void) | undefined
-    const executeJavaScript = vi.fn().mockResolvedValue({
+    const executeJavaScript = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce({
       ok: true,
       typed_ipc: true,
       chat: 'AskRex installed artifact chat verified',
@@ -125,6 +146,7 @@ describe('installed artifact smoke', () => {
     })
     const window = {
       webContents: {
+        getOSProcessId: () => rendererPid,
         once: vi.fn((_event: string, callback: () => void) => {
           loaded = callback
         }),
@@ -135,8 +157,8 @@ describe('installed artifact smoke', () => {
     expect(runInstalledArtifactSmoke(window as never)).toBe(true)
     loaded?.()
     await vi.waitFor(() => expect(writeFileSync).toHaveBeenCalledOnce())
-    expect(executeJavaScript).toHaveBeenCalledOnce()
-    const smokeScript = executeJavaScript.mock.calls[0][0] as string
+    expect(executeJavaScript).toHaveBeenCalledTimes(2)
+    const smokeScript = executeJavaScript.mock.calls[1][0] as string
     expect(smokeScript).toContain('const waitFor = async')
     expect(smokeScript).toContain("window.location.hash = '#/settings'")
     expect(smokeScript).toContain("node.textContent?.trim() === 'Integrations'")
@@ -176,6 +198,14 @@ describe('installed first-run smoke', () => {
     const window = { webContents: { once: vi.fn() } }
     expect(runInstalledFirstRunSmoke(window as never)).toBe(false)
     expect(window.webContents.once).not.toHaveBeenCalled()
+  })
+
+  it('rejects collapsed spacing before creating a setup account', async () => {
+    const calls: string[] = []
+    const result = await runFirstRunSmoke(makeFirstRunApi(calls), 'Set up Account', true)
+    expect(result).toMatchObject({ ok: false, setup_layout: false, setup_completed: false })
+    expect(result.error).toBe('First-run layout lost card or control spacing')
+    expect(calls.some((call) => call.startsWith('completeSetup:'))).toBe(false)
   })
 
   it('enumerates wake words, checks readiness by the enumerated id, and persists that same id', async () => {

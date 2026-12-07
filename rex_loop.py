@@ -100,6 +100,7 @@ async def _run(args) -> None:
     # then the identify/session chain, then the configured profile, then the
     # explicit "default" profile.  Assistant no longer invents an identity.
     from rex.identity import resolve_entrypoint_user_id
+    from rex.runtime.foreground import configured_foreground_activity
 
     user_id = resolve_entrypoint_user_id(rex.settings, explicit_user=args.user)
     assistant = Assistant(
@@ -118,6 +119,7 @@ async def _run(args) -> None:
             device=rex.settings.whisper_device,
             language=rex.settings.whisper_language or "en",
             wake_sound_path=Path(wake_sound_path) if wake_sound_path else None,
+            foreground=configured_foreground_activity(),
         )
     except (AssistantError, WakeWordError) as exc:
         logger.error("Unable to initialise voice loop: %s", exc)

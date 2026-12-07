@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 
 class WarmState(StrEnum):
@@ -208,20 +208,32 @@ class WarmRuntimeManager:
 
     def acquire(self, name: str) -> WarmLease:
         """Serialize component use and return a retained or transient lease."""
+        started = time.perf_counter()
         # Sweep before taking this component's use lock. Calling get() after taking
         # it could make an expired component try to evict itself and deadlock.
         self.evict_idle()
         with self._lock:
             entry = self._entry(name)
             use_lock = entry.use_lock
-        use_lock.acquire()
+        waited = not use_lock.acquire(blocking=False)
+        if waited:
+            use_lock.acquire()
         try:
+            with self._lock:
+                was_resident = self._is_resident(entry)
             value = self._get_or_load(name)
             with self._lock:
                 retained = self._is_resident(entry) and entry.value is value
                 if retained:
                     entry.ref_count += 1
-            return WarmLease(
+                if entry.state is WarmState.DEGRADED:
+                    # A cached fallback is still the fallback, not a healthy resident engine.
+                    admission = "degraded"
+                elif was_resident:
+                    admission = "resident"
+                else:
+                    admission = "loaded" if retained else "transient"
+            lease = WarmLease(
                 self,
                 name,
                 value,
@@ -231,7 +243,41 @@ class WarmRuntimeManager:
             )
         except BaseException:
             use_lock.release()
+            _record_lease("failed", waited, started)
             raise
+        try:
+            _record_lease(admission, waited, started)
+        except BaseException:
+            # Never strand a granted lease if an interrupt lands while recording.
+            lease.release()
+            raise
+        return lease
+
+    def try_acquire_resident(self, name: str) -> WarmLease | None:
+        """Lease an idle-to-use resident component without loading or waiting."""
+        with self._lock:
+            entry = self._entry(name)
+            if not self._is_resident(entry) or not entry.use_lock.acquire(blocking=False):
+                return None
+            assert entry.value is not None
+            entry.ref_count += 1
+            entry.last_used = self._clock()
+            lease = WarmLease(self, name, entry.value, entry.use_lock, retained=True)
+            admission = "degraded" if entry.state is WarmState.DEGRADED else "resident"
+        try:
+            _record_lease(admission, False, None)
+        except BaseException:
+            lease.release()
+            raise
+        return lease
+
+    def resident_state(self, name: str) -> Literal["cold", "busy", "ready"]:
+        """Observe the existing lease boundary without loading or extending residency."""
+        with self._lock:
+            entry = self._entry(name)
+            if not self._is_resident(entry):
+                return "cold"
+            return "busy" if entry.use_lock.locked() else "ready"
 
     def _reserve_load(self, name: str, entry: _WarmEntry) -> bool:
         additional = entry.spec.estimated_cost_mb
@@ -430,6 +476,17 @@ class WarmRuntimeManager:
             error_type=entry.error_type,
             active_leases=entry.ref_count,
         )
+
+
+def _record_lease(admission: str, waited: bool, started: float | None) -> None:
+    """Report one admission to the opt-in flight recorder without affecting the lease."""
+    try:
+        from rex.runtime.flight_recorder import record_warm_lease
+
+        elapsed = None if started is None else (time.perf_counter() - started) * 1000
+        record_warm_lease(admission, waited=waited, duration_ms=elapsed)
+    except Exception:  # noqa: BLE001 - diagnostics must never change engine admission
+        return
 
 
 def _diagnostic_component_name(name: str) -> str:

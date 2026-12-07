@@ -218,6 +218,8 @@ def test_xtts_engine_is_shared_across_tts_wrappers(monkeypatch) -> None:
 
     fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
     monkeypatch.setattr(voice_loop, "_lazy_import_tts", lambda: FakeTTS)
+    # The fake engine stands in for an installed XTTS whose reviewed allowlist registered.
+    monkeypatch.setattr("rex.tts_utils.apply_xtts_safe_globals", lambda: True)
     monkeypatch.setattr(voice_loop, "import_module", lambda _name: fake_torch)
     monkeypatch.setattr(voice_loop.settings, "tts_provider", "xtts", raising=False)
     monkeypatch.setattr(voice_loop.settings, "tts_voice", None, raising=False)
@@ -386,21 +388,32 @@ def test_idle_eviction_rechecks_fresh_usage_before_evicting(monkeypatch) -> None
     assert manager.status("engine").state is WarmState.WARM
 
 
-def test_transformers_zero_budget_skips_constructor_load_until_inference(monkeypatch) -> None:
+@pytest.mark.parametrize("window", [None, 10])
+def test_transformers_zero_budget_skips_constructor_load_until_inference(
+    monkeypatch, window
+) -> None:
     import rex.llm_client as llm
+    from rex.context.budget import ContextBudgetExceeded
     from rex.runtime.warm import get_global_warm_runtime, reset_global_warm_runtime
 
     reset_global_warm_runtime()
     manager = get_global_warm_runtime()
     manager.set_budget(0)
     loads = {"tokenizer": 0, "model": 0, "pipeline": 0}
+    generations = []
 
     class FakeTokenizer:
         pad_token_id = 0
         eos_token_id = 0
+        model_max_length = window
+
+        def encode(self, prompt: str, *, add_special_tokens: bool) -> list[int]:
+            assert add_special_tokens
+            return list(prompt.encode()) + [self.eos_token_id]
 
     class FakePipeline:
-        def __call__(self, prompt: str, **_kwargs: object):
+        def __call__(self, prompt: str, **kwargs: object):
+            generations.append(kwargs["max_new_tokens"])
             return [{"generated_text": prompt + " ok"}]
 
     def load_tokenizer(_name: str) -> FakeTokenizer:
@@ -435,19 +448,20 @@ def test_transformers_zero_budget_skips_constructor_load_until_inference(monkeyp
     strategy = llm.TransformersStrategy("cold-on-demand")
     assert loads == {"tokenizer": 0, "model": 0, "pipeline": 0}
 
-    result = strategy.generate(
-        "hello",
-        llm.GenerationConfig(
-            max_new_tokens=8,
-            temperature=0.0,
-            top_p=1.0,
-            top_k=1,
-            seed=1,
-        ),
-    )
-    assert result == "ok"
-    assert loads == {"tokenizer": 1, "model": 1, "pipeline": 1}
-    reset_global_warm_runtime()
+    config = llm.GenerationConfig(max_new_tokens=8, temperature=0.0, top_p=1.0, top_k=1, seed=1)
+    try:
+        assert strategy.generate("hello", config) == "ok"
+        assert loads == {"tokenizer": 1, "model": 1, "pipeline": 1}
+        assert config.max_new_tokens == 8
+        if window is not None:
+            assert generations == [4]
+            with pytest.raises(ContextBudgetExceeded):
+                strategy.generate("x" * 10, config)
+            assert generations == [4]
+        else:
+            assert generations == [8]
+    finally:
+        reset_global_warm_runtime()
 
 
 def test_whisper_zero_budget_skips_constructor_load_until_acquire(monkeypatch) -> None:
@@ -487,6 +501,8 @@ def test_xtts_zero_budget_skips_constructor_load_until_acquire(monkeypatch) -> N
 
     fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
     monkeypatch.setattr(voice_loop, "_lazy_import_tts", lambda: FakeTTS)
+    # The fake engine stands in for an installed XTTS whose reviewed allowlist registered.
+    monkeypatch.setattr("rex.tts_utils.apply_xtts_safe_globals", lambda: True)
     monkeypatch.setattr(voice_loop, "import_module", lambda _name: fake_torch)
     monkeypatch.setattr(voice_loop.settings, "tts_provider", "xtts", raising=False)
 
@@ -613,6 +629,8 @@ def test_xtts_synthesis_holds_warm_lease_against_budget_eviction(monkeypatch, tm
 
     fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
     monkeypatch.setattr(voice_loop, "_lazy_import_tts", lambda: FakeTTS)
+    # The fake engine stands in for an installed XTTS whose reviewed allowlist registered.
+    monkeypatch.setattr("rex.tts_utils.apply_xtts_safe_globals", lambda: True)
     monkeypatch.setattr(voice_loop, "_lazy_import_soundfile", lambda: object())
     monkeypatch.setattr(voice_loop, "import_module", lambda _name: fake_torch)
     monkeypatch.setattr(voice_loop.settings, "tts_provider", "xtts", raising=False)
@@ -917,6 +935,8 @@ def test_xtts_cancelled_coroutine_keeps_worker_lease_until_synthesis_finishes(
 
     fake_torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
     monkeypatch.setattr(voice_loop, "_lazy_import_tts", lambda: FakeTTS)
+    # The fake engine stands in for an installed XTTS whose reviewed allowlist registered.
+    monkeypatch.setattr("rex.tts_utils.apply_xtts_safe_globals", lambda: True)
     monkeypatch.setattr(voice_loop, "_lazy_import_soundfile", lambda: object())
     monkeypatch.setattr(voice_loop, "import_module", lambda _name: fake_torch)
     monkeypatch.setattr(voice_loop.settings, "tts_provider", "xtts", raising=False)

@@ -6,11 +6,13 @@ import base64
 import hashlib
 import ipaddress
 import os
+import secrets
 import ssl
 import stat
+import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -107,22 +109,118 @@ def _tls_dir(data_dir: Path) -> Path:
     return Path(data_dir) / TLS_SUBDIR
 
 
-def _secure_private_key(path: Path) -> None:
-    if os.name == "nt":
-        try:
-            from rex.credential_vault import _harden_file_acl  # noqa: PLC2701
+def _windows_key_descriptor():
+    import win32api  # noqa: PLC0415
+    import win32con  # noqa: PLC0415
+    import win32security  # noqa: PLC0415
 
-            _harden_file_acl(path)
-        except Exception as exc:
-            raise MobileTlsConfigurationError(
-                "The TLS private-key ACL could not be secured."
-            ) from exc
-        return
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
     try:
-        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-        if stat.S_IMODE(path.stat().st_mode) != 0o600:
-            raise OSError("unexpected key mode")
-    except OSError as exc:
+        sid, _attributes = win32security.GetTokenInformation(token, win32security.TokenUser)
+    finally:
+        token.Close()
+    owner = win32security.ConvertSidToStringSid(sid)
+    # D:P protects the file from inherited ACL entries, even in a shared directory.
+    return win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        f"D:P(A;;FA;;;{owner})", win32security.SDDL_REVISION_1
+    )
+
+
+def _has_windows_key_acl(descriptor, expected_dacl) -> bool:
+    import win32security  # noqa: PLC0415
+
+    control, _revision = descriptor.GetSecurityDescriptorControl()
+    dacl = descriptor.GetSecurityDescriptorDacl()
+    return bool(
+        control & win32security.SE_DACL_PROTECTED
+        and dacl is not None
+        and dacl.GetAceCount() == 1
+        and dacl.GetAce(0) == expected_dacl.GetAce(0)
+    )
+
+
+def _write_windows_private_key(path: Path, data: bytes, cleanup: ExitStack) -> None:
+    import ntsecuritycon  # noqa: PLC0415
+    import pywintypes  # noqa: PLC0415
+    import win32con  # noqa: PLC0415
+    import win32file  # noqa: PLC0415
+    import win32security  # noqa: PLC0415
+
+    descriptor = _windows_key_descriptor()
+    attributes = pywintypes.SECURITY_ATTRIBUTES()
+    attributes.SECURITY_DESCRIPTOR = descriptor
+    attributes.bInheritHandle = False
+    handle = win32file.CreateFile(
+        str(path),
+        win32con.GENERIC_WRITE | ntsecuritycon.READ_CONTROL,
+        win32con.FILE_SHARE_READ,
+        attributes,
+        win32con.CREATE_NEW,
+        win32con.FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    try:
+        cleanup.callback(path.unlink, missing_ok=True)
+        actual = win32security.GetSecurityInfo(
+            handle, win32security.SE_FILE_OBJECT, win32security.DACL_SECURITY_INFORMATION
+        )
+        if not _has_windows_key_acl(actual, descriptor.GetSecurityDescriptorDacl()):
+            raise OSError("unexpected key ACL")
+        status, written = win32file.WriteFile(handle, data)
+        if status != 0 or written != len(data):
+            raise OSError("incomplete key write")
+        win32file.FlushFileBuffers(handle)
+    finally:
+        handle.Close()
+
+
+def _write_new_private_key(path: Path, data: bytes, cleanup: ExitStack) -> None:
+    try:
+        if sys.platform == "win32":
+            _write_windows_private_key(path, data, cleanup)
+        else:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            cleanup.callback(path.unlink, missing_ok=True)
+            try:
+                os.fchmod(fd, 0o600)
+                if os.write(fd, data) != len(data):
+                    raise OSError("incomplete key write")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    except Exception as exc:
+        raise MobileTlsConfigurationError(
+            "The TLS private key could not be written securely."
+        ) from exc
+
+
+def _secure_private_key(path: Path) -> None:
+    try:
+        if os.name == "nt":
+            import win32security  # noqa: PLC0415
+
+            expected_dacl = _windows_key_descriptor().GetSecurityDescriptorDacl()
+            info = win32security.DACL_SECURITY_INFORMATION
+            actual = win32security.GetFileSecurity(str(path), info)
+            if not _has_windows_key_acl(actual, expected_dacl):
+                win32security.SetNamedSecurityInfo(
+                    str(path),
+                    win32security.SE_FILE_OBJECT,
+                    info | win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    expected_dacl,
+                    None,
+                )
+                if not _has_windows_key_acl(
+                    win32security.GetFileSecurity(str(path), info), expected_dacl
+                ):
+                    raise OSError("unexpected key ACL")
+        else:
+            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+            if stat.S_IMODE(path.stat().st_mode) != 0o600:
+                raise OSError("unexpected key mode")
+    except Exception as exc:
         raise MobileTlsConfigurationError(
             "The TLS private-key permissions could not be secured."
         ) from exc
@@ -216,27 +314,18 @@ def _generate_pair(directory: Path, *, certificate_host: str) -> None:
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
     )
     cert_bytes = cert.public_bytes(serialization.Encoding.PEM)
-    suffix = f".tmp-{os.getpid()}"
+    suffix = f".tmp-{secrets.token_hex(8)}"
     key_tmp = directory / f"{KEY_FILENAME}{suffix}"
     cert_tmp = directory / f"{CERT_FILENAME}{suffix}"
-    try:
-        fd = os.open(key_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            os.write(fd, key_bytes)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        _secure_private_key(key_tmp)
+    with ExitStack() as cleanup:
+        _write_new_private_key(key_tmp, key_bytes, cleanup)
         with open(cert_tmp, "xb") as handle:
+            cleanup.callback(cert_tmp.unlink, missing_ok=True)
             handle.write(cert_bytes)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(key_tmp, directory / KEY_FILENAME)
         os.replace(cert_tmp, directory / CERT_FILENAME)
-        _secure_private_key(directory / KEY_FILENAME)
-    finally:
-        key_tmp.unlink(missing_ok=True)
-        cert_tmp.unlink(missing_ok=True)
 
 
 def _load_material(cert_path: Path, key_path: Path, *, certificate_host: str) -> TlsMaterial:

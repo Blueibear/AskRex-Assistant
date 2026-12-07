@@ -135,7 +135,7 @@ class ResponseCache:
         callers that deliberately use the non-private shared cache.
         """
         if _should_bypass(message):
-            logger.debug("[cache] bypass: %r", message[:60])
+            logger.debug("[cache] bypass")
             return None
 
         if user_id is not None:
@@ -149,21 +149,20 @@ class ResponseCache:
                 if entry is not None:
                     del self._store[key]
                 self._misses += 1
+                # Content-free: never log the request text or the user ID.
                 logger.debug(
-                    "[cache] miss (total hits=%d misses=%d): user=%r %r",
+                    "[cache] miss (total hits=%d misses=%d, partition=%s)",
                     self._hits,
                     self._misses,
-                    user_id,
-                    key[1][:60],
+                    "private" if user_id is not None else "shared",
                 )
                 return None
             self._hits += 1
             logger.debug(
-                "[cache] hit (total hits=%d misses=%d): user=%r %r",
+                "[cache] hit (total hits=%d misses=%d, partition=%s)",
                 self._hits,
                 self._misses,
-                user_id,
-                key[1][:60],
+                "private" if user_id is not None else "shared",
             )
             return entry.response
 

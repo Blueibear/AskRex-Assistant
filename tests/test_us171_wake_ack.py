@@ -1,5 +1,6 @@
 """Tests for US-171: Immediate audio acknowledgment on wake word (verify and enforce)."""
 
+import ast
 import asyncio
 from pathlib import Path
 
@@ -34,9 +35,12 @@ def _src() -> str:
 
 class TestSourceAck:
     def _get_run_body(self) -> str:
-        src = _src()
-        idx = src.index("async def run(self, max_interactions")
-        return src[idx : idx + 4000]
+        src = (REPO_ROOT / "rex" / "voice" / "loop.py").read_text(encoding="utf-8")
+        cls = next(
+            n for n in ast.parse(src).body if isinstance(n, ast.ClassDef) and n.name == "VoiceLoop"
+        )
+        fn = next(n for n in cls.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "run")
+        return ast.get_source_segment(src, fn) or ""
 
     def test_safe_acknowledge_method_exists(self):
         assert "_safe_acknowledge" in _src()

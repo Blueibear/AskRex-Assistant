@@ -95,7 +95,8 @@ export function computeRms(samples: number[]): number {
   return Math.sqrt(sumOfSquares / samples.length)
 }
 
-export async function captureEnrollmentSample(stream: MediaStream): Promise<number[]> {
+export async function captureEnrollmentSample(stream: MediaStream, signal: AbortSignal): Promise<number[]> {
+  signal.throwIfAborted()
   const audioContext = new AudioContext()
   const source = audioContext.createMediaStreamSource(stream)
   const processor = audioContext.createScriptProcessor(4096, 1, 1)
@@ -105,16 +106,18 @@ export async function captureEnrollmentSample(stream: MediaStream): Promise<numb
   sink.gain.value = 0
 
   return new Promise<number[]>((resolve, reject) => {
-    let settled = false
-
     const cleanup = (): void => {
-      if (!settled) {
-        settled = true
-        processor.disconnect()
-        sink.disconnect()
-        source.disconnect()
-        void audioContext.close()
-      }
+      window.clearTimeout(timer)
+      signal.removeEventListener('abort', abort)
+      processor.disconnect()
+      sink.disconnect()
+      source.disconnect()
+      void audioContext.close().catch(() => {})
+    }
+
+    const abort = (): void => {
+      cleanup()
+      reject(signal.reason)
     }
 
     processor.onaudioprocess = (event) => {
@@ -126,7 +129,7 @@ export async function captureEnrollmentSample(stream: MediaStream): Promise<numb
     processor.connect(sink)
     sink.connect(audioContext.destination)
 
-    window.setTimeout(() => {
+    const timer = window.setTimeout(() => {
       try {
         if (chunks.length === 0) {
           throw new Error('No microphone audio was captured')
@@ -144,15 +147,19 @@ export async function captureEnrollmentSample(stream: MediaStream): Promise<numb
         cleanup()
       }
     }, ENROLLMENT_SAMPLE_DURATION_MS)
+    signal.addEventListener('abort', abort, { once: true })
   })
 }
 
 export async function runEnrollmentCountdown(
-  onTick: (remaining: number) => void
+  onTick: (remaining: number) => void,
+  signal: AbortSignal
 ): Promise<void> {
   for (let remaining = ENROLLMENT_COUNTDOWN_SECONDS; remaining > 0; remaining -= 1) {
+    signal.throwIfAborted()
     onTick(remaining)
     await sleep(1000)
   }
+  signal.throwIfAborted()
   onTick(0)
 }

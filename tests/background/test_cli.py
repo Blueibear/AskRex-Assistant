@@ -6,6 +6,7 @@ import json
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from rex.background import cli as background_cli
 from rex.background.paths import BackgroundPaths
@@ -24,11 +25,15 @@ def _health() -> RuntimeHealth:
     )
 
 
-def test_status_emits_machine_readable_content_free_json(tmp_path: Path, capsys) -> None:
+def test_status_emits_machine_readable_content_free_json(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
     paths = BackgroundPaths.from_runtime_root(tmp_path)
     paths.state_dir.mkdir(parents=True)
     health = _health()
     paths.health_file.write_text(json.dumps(health.to_dict()) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(background_cli, "time", SimpleNamespace(time=lambda: health.observed_at))
 
     assert background_cli.main(["status", "--runtime-root", str(tmp_path)]) == 0
     payload = json.loads(capsys.readouterr().out)
@@ -111,7 +116,9 @@ def test_status_rejects_unbounded_detail_code_content(tmp_path: Path, capsys) ->
     assert "secret transcript words" not in json.dumps(result).lower()
 
 
-def test_status_accepts_bounded_restart_backoff_detail_code(tmp_path: Path, capsys) -> None:
+def test_status_accepts_bounded_restart_backoff_detail_code(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
     paths = BackgroundPaths.from_runtime_root(tmp_path)
     paths.state_dir.mkdir(parents=True)
     payload = _health().to_dict()
@@ -119,6 +126,10 @@ def test_status_accepts_bounded_restart_backoff_detail_code(tmp_path: Path, caps
     payload["core"]["detail_code"] = "restart_backoff"
     payload["core"]["pid"] = None
     paths.health_file.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        background_cli, "time", SimpleNamespace(time=lambda: float(payload["observed_at"]))
+    )
 
     assert background_cli.main(["status", "--runtime-root", str(tmp_path)]) == 0
     result = json.loads(capsys.readouterr().out)
@@ -141,7 +152,9 @@ def test_status_rejects_stale_health_snapshot(tmp_path: Path, capsys) -> None:
     assert result["voice_agent"]["state"] == "unavailable"
 
 
-def test_status_accepts_bounded_stop_failed_detail_code(tmp_path: Path, capsys) -> None:
+def test_status_accepts_bounded_stop_failed_detail_code(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
     paths = BackgroundPaths.from_runtime_root(tmp_path)
     paths.state_dir.mkdir(parents=True)
     payload = _health().to_dict()
@@ -149,6 +162,10 @@ def test_status_accepts_bounded_stop_failed_detail_code(tmp_path: Path, capsys) 
     payload["voice_agent"]["detail_code"] = "stop_failed"
     payload["voice_agent"]["pid"] = None
     paths.health_file.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        background_cli, "time", SimpleNamespace(time=lambda: float(payload["observed_at"]))
+    )
 
     assert background_cli.main(["status", "--runtime-root", str(tmp_path)]) == 0
     result = json.loads(capsys.readouterr().out)
@@ -278,7 +295,9 @@ def test_cli_import_does_not_preload_runtime_config() -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_status_accepts_bounded_listening_paused_detail_code(tmp_path: Path, capsys) -> None:
+def test_status_accepts_bounded_listening_paused_detail_code(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
     paths = BackgroundPaths.from_runtime_root(tmp_path)
     paths.state_dir.mkdir(parents=True)
     payload = _health().to_dict()
@@ -286,10 +305,34 @@ def test_status_accepts_bounded_listening_paused_detail_code(tmp_path: Path, cap
     payload["voice_agent"]["detail_code"] = "listening_paused"
     paths.health_file.write_text(json.dumps(payload) + "\n", encoding="utf-8")
 
+    monkeypatch.setattr(
+        background_cli, "time", SimpleNamespace(time=lambda: float(payload["observed_at"]))
+    )
+
     assert background_cli.main(["status", "--runtime-root", str(tmp_path)]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["voice_agent"]["state"] == "paused"
     assert result["voice_agent"]["detail_code"] == "listening_paused"
+
+
+def test_pause_and_resume_commands_persist_privacy_control(tmp_path: Path, capsys) -> None:
+    paths = BackgroundPaths.from_runtime_root(tmp_path)
+
+    assert background_cli.main(["pause", "--runtime-root", str(tmp_path)]) == 0
+    assert paths.pause_file.exists()
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "requested": True}
+
+    assert background_cli.main(["resume", "--runtime-root", str(tmp_path)]) == 0
+    assert not paths.pause_file.exists()
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "requested": True}
+
+
+def test_recover_voice_command_persists_bounded_recovery_request(tmp_path: Path, capsys) -> None:
+    paths = BackgroundPaths.from_runtime_root(tmp_path)
+
+    assert background_cli.main(["recover-voice", "--runtime-root", str(tmp_path)]) == 0
+    assert paths.voice_recovery_file.exists()
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "requested": True}
 
 
 def test_stop_wait_option_waits_for_supervisor_release(tmp_path: Path, capsys, monkeypatch) -> None:

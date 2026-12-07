@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 
 import pytest
 
@@ -118,6 +119,70 @@ async def test_engine_cancel_turn_is_identity_bound_and_interrupts_wait() -> Non
     with pytest.raises(TurnCancelledError, match="replacement_turn"):
         await asyncio.wait_for(task, timeout=1.0)
     assert observed[-1].kind is EventKind.CANCELLED
+
+
+@pytest.mark.anyio
+async def test_finished_worker_error_is_consumed_when_turn_is_cancelled() -> None:
+    from rex.runtime.cancellation import await_with_cancellation
+
+    context = _context()
+    diagnostics = []
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+
+    async def worker():
+        context.cancellation.cancel("deadline")
+        raise ValueError("synthetic private worker error")
+
+    async def operation(_events):
+        return await await_with_cancellation(worker())
+
+    loop.set_exception_handler(lambda _, diagnostic: diagnostics.append(diagnostic))
+    try:
+        with pytest.raises(TurnCancelledError, match="deadline"):
+            await TurnEngine().execute_async(context, operation)
+        gc.collect()
+        await asyncio.sleep(0)
+        assert diagnostics == []
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("worker_pending", [False, True])
+async def test_async_task_cancellation_consumes_abandoned_worker_error(worker_pending) -> None:
+    from rex.runtime.cancellation import await_with_cancellation
+
+    context = _context()
+    diagnostics = []
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    worker_started = asyncio.Event()
+    finish_worker = asyncio.Event()
+
+    async def worker():
+        worker_started.set()
+        try:
+            if worker_pending:
+                await finish_worker.wait()
+        finally:
+            raise ValueError("synthetic private worker error")
+
+    async def operation(_events):
+        return await await_with_cancellation(worker(), poll_seconds=30)
+
+    loop.set_exception_handler(lambda _, diagnostic: diagnostics.append(diagnostic))
+    try:
+        task = asyncio.create_task(TurnEngine().execute_async(context, operation))
+        await worker_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        gc.collect()
+        await asyncio.sleep(0)
+        assert diagnostics == []
+    finally:
+        loop.set_exception_handler(previous_handler)
 
 
 @pytest.mark.asyncio
@@ -344,6 +409,10 @@ async def test_tts_provider_wait_is_cancelled_without_stale_fallback() -> None:
     entered = asyncio.Event()
     tts = TextToSpeech.__new__(TextToSpeech)
     tts._provider = "edge"
+    # This fixture bypasses ``__init__`` to isolate the provider boundary.
+    # Preserve the constructor's disabled-router state so ``speak`` reaches
+    # the deliberately slow provider below.
+    tts._speech_router = None
     tts._edge_voice = "test"
     tts._tts_output_device = None
     tts._xtts_init_error = None
@@ -362,11 +431,18 @@ async def test_tts_provider_wait_is_cancelled_without_stale_fallback() -> None:
     engine = TurnEngine()
 
     task = asyncio.create_task(engine.execute_async(context, lambda _events: tts.speak("hello")))
-    await entered.wait()
-    assert engine.cancel_turn(context.turn_id, user_id="james", reason="barge_in")
+    try:
+        # A bounded wait turns a fixture/setup regression into a useful
+        # failure instead of allowing the release suite to hang forever.
+        await asyncio.wait_for(entered.wait(), timeout=0.5)
+        assert engine.cancel_turn(context.turn_id, user_id="james", reason="barge_in")
 
-    with pytest.raises(TurnCancelledError, match="barge_in"):
-        await asyncio.wait_for(task, timeout=0.5)
+        with pytest.raises(TurnCancelledError, match="barge_in"):
+            await asyncio.wait_for(task, timeout=0.5)
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
     assert tts.is_speaking() is False
 
 

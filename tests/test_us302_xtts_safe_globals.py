@@ -35,43 +35,107 @@ def test_apply_xtts_safe_globals_returns_false_when_torch_not_installed():
     assert result is False
 
 
-def test_apply_xtts_safe_globals_registers_xtts_config_and_audio_config():
-    """Registers XttsConfig and XttsAudioConfig with torch.serialization."""
+def _fake_xtts_modules(*, drop: tuple[str, str] | None = None, shared_audio: bool = False):
+    """Synthetic TTS modules holding plain classes with the reviewed qualified names."""
+    import types
+
+    def cls(module: str, name: str) -> type:
+        return type(name, (), {"__module__": module})
+
+    configs = types.ModuleType("TTS.tts.configs.xtts_config")
+    models = types.ModuleType("TTS.tts.models.xtts")
+    shared = types.ModuleType("TTS.config.shared_configs")
+    configs.XttsConfig = cls(configs.__name__, "XttsConfig")
+    configs.XttsArgs = cls(configs.__name__, "XttsArgs")
+    configs.XttsAudioConfig = cls(configs.__name__, "XttsAudioConfig")
+    models.XttsArgs = configs.XttsArgs if shared_audio else cls(models.__name__, "XttsArgs")
+    models.XttsAudioConfig = (
+        configs.XttsAudioConfig if shared_audio else cls(models.__name__, "XttsAudioConfig")
+    )
+    shared.BaseDatasetConfig = cls(shared.__name__, "BaseDatasetConfig")
+    modules = {module.__name__: module for module in (configs, models, shared)}
+    if drop is not None:
+        delattr(modules[drop[0]], drop[1])
+    return modules
+
+
+def _register_with(modules: dict) -> tuple[bool, list]:
     from rex.tts_utils import apply_xtts_safe_globals
-
-    mock_xtts_config = MagicMock(name="XttsConfig")
-    mock_xtts_audio_config = MagicMock(name="XttsAudioConfig")
-
-    mock_tts_module = MagicMock()
-    mock_tts_module.XttsConfig = mock_xtts_config
-    mock_tts_module.XttsAudioConfig = mock_xtts_audio_config
 
     mock_torch = MagicMock()
     registered: list[list] = []
-
-    def _capture_safe_globals(classes: list) -> None:
-        registered.append(classes)
-
-    mock_torch.serialization.add_safe_globals.side_effect = _capture_safe_globals
-
+    mock_torch.serialization.add_safe_globals.side_effect = registered.append
     with patch("rex.tts_utils.find_spec", return_value=MagicMock()):
-        with patch.dict(
-            sys.modules,
-            {
-                "torch": mock_torch,
-                "TTS": MagicMock(),
-                "TTS.tts": MagicMock(),
-                "TTS.tts.configs": MagicMock(),
-                "TTS.tts.configs.xtts_config": mock_tts_module,
-            },
-        ):
+        with patch.dict(sys.modules, {"torch": mock_torch, **modules}):
             result = apply_xtts_safe_globals()
+    return result, registered
+
+
+def test_apply_xtts_safe_globals_registers_the_exact_reviewed_checkpoint_classes():
+    """The maintained xtts_v2 checkpoint needs XttsArgs, XttsAudioConfig and BaseDatasetConfig."""
+    result, registered = _register_with(_fake_xtts_modules())
 
     assert result is True
-    assert registered, "add_safe_globals was never called"
-    registered_classes = registered[0]
-    assert mock_xtts_config in registered_classes, "XttsConfig not in safe globals"
-    assert mock_xtts_audio_config in registered_classes, "XttsAudioConfig not in safe globals"
+    [classes] = registered
+    names = sorted(
+        item[1] if isinstance(item, tuple) else f"{item.__module__}.{item.__name__}"
+        for item in classes
+    )
+    assert names == [
+        "TTS.config.shared_configs.BaseDatasetConfig",
+        "TTS.tts.configs.xtts_config.XttsArgs",
+        "TTS.tts.configs.xtts_config.XttsAudioConfig",
+        "TTS.tts.configs.xtts_config.XttsConfig",
+        "TTS.tts.models.xtts.XttsArgs",
+        "TTS.tts.models.xtts.XttsAudioConfig",
+    ]
+
+
+def test_apply_xtts_safe_globals_binds_reexported_classes_to_both_serialized_names():
+    modules = _fake_xtts_modules(shared_audio=True)
+    result, registered = _register_with(modules)
+    assert result is True
+    [classes] = registered
+    by_name = {
+        item[1] if isinstance(item, tuple) else f"{item.__module__}.{item.__name__}": (
+            item[0] if isinstance(item, tuple) else item
+        )
+        for item in classes
+    }
+    configs = modules["TTS.tts.configs.xtts_config"]
+    for name in ("XttsArgs", "XttsAudioConfig"):
+        assert by_name[f"TTS.tts.configs.xtts_config.{name}"] is getattr(configs, name)
+        assert by_name[f"TTS.tts.models.xtts.{name}"] is getattr(configs, name)
+
+
+def test_apply_xtts_safe_globals_registers_nothing_if_any_reviewed_class_is_missing():
+    """All or nothing: a partial allowlist would only defer the failure to the load."""
+    result, registered = _register_with(
+        _fake_xtts_modules(drop=("TTS.tts.models.xtts", "XttsArgs"))
+    )
+    assert result is False
+    assert registered == []
+
+
+def test_initialize_xtts_refuses_to_load_without_the_reviewed_allowlist(monkeypatch):
+    """XTTS init fails closed with a specific error and never constructs the engine."""
+    import rex.voice_loop as voice_facade
+    from rex.voice_loop import TextToSpeech
+
+    constructed: list[object] = []
+
+    def _engine(*args, **kwargs):
+        constructed.append((args, kwargs))
+        raise AssertionError("XTTS must not load without the reviewed allowlist")
+
+    tts = TextToSpeech.__new__(TextToSpeech)
+    tts._tts = None
+    monkeypatch.setattr(voice_facade, "_lazy_import_tts", lambda: _engine)
+    monkeypatch.setattr("rex.tts_utils.apply_xtts_safe_globals", lambda: False)
+
+    assert tts._initialize_xtts() is False
+    assert tts._xtts_init_error == "XTTSSafeLoadUnavailable"
+    assert constructed == []
 
 
 def test_apply_xtts_safe_globals_called_before_torch_load_in_initialize_xtts():

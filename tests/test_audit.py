@@ -21,6 +21,31 @@ from rex.audit import (
 )
 
 
+@pytest.mark.parametrize(
+    "malformed",
+    [b'{"policy_decision":"synthetic-secret-canary"}', b"\xffsynthetic-secret-canary"],
+)
+def test_corrupt_audit_records_do_not_leak_or_hide_later_entries(tmp_path, caplog, malformed):
+    audit = AuditLogger(log_path=tmp_path / "audit.jsonl")
+    audit.log_path.write_bytes(malformed + b"\n")
+    audit.log(LogEntry(action_id="after-corruption", tool="time_now", policy_decision="allowed"))
+
+    assert [entry.action_id for entry in audit.read()] == ["after-corruption"]
+    assert audit.read_by_action_id("after-corruption") is not None
+    assert "Skipping malformed audit record" in caplog.text
+    assert "synthetic-secret-canary" not in caplog.text
+
+
+def test_bounded_audit_read_skips_a_partial_first_record(tmp_path):
+    audit = AuditLogger(log_dir=tmp_path)
+    for action_id in ("first", "second"):
+        audit.log(LogEntry(action_id=action_id, tool="test", policy_decision="allowed"))
+    last_line_size = len(audit.log_path.read_bytes().splitlines(keepends=True)[-1])
+    for size in (last_line_size, last_line_size + 20):
+        entries = audit.iter_entries(strict_io=True, tail_bytes=size)
+        assert [entry.action_id for entry in entries] == ["second"]
+
+
 class TestLogEntry:
     """Tests for the LogEntry model."""
 
@@ -390,7 +415,10 @@ class TestRedactionInAuditLog:
             entry = LogEntry(
                 action_id="act_001",
                 tool="login",
-                tool_call_args={"username": "admin", "password": "hunter2"},
+                tool_call_args={
+                    "username": "admin",
+                    "password": "hunter2",  # pragma: allowlist secret -- audit redaction fixture
+                },
                 policy_decision="allowed",
             )
             logger.log(entry)
@@ -409,7 +437,10 @@ class TestRedactionInAuditLog:
                 tool="get_credentials",
                 tool_call_args={},
                 policy_decision="allowed",
-                tool_result={"api_key": "sk-secret", "endpoint": "https://api.example.com"},
+                tool_result={
+                    "api_key": "sk-secret",  # pragma: allowlist secret -- audit redaction fixture
+                    "endpoint": "https://api.example.com",
+                },
             )
             logger.log(entry)
 
@@ -429,7 +460,7 @@ class TestRedactionInAuditLog:
                     "config": {
                         "database": {
                             "host": "localhost",
-                            "password": "db_secret",
+                            "password": "db_secret",  # pragma: allowlist secret -- audit redaction fixture
                         }
                     }
                 },

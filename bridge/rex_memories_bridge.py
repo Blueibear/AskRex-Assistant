@@ -28,7 +28,7 @@ Commands:
     -> {"ok": true}                       (ownership enforced)
 
 Memory format (GUI):
-  {id, text, category, createdAt (ISO), updatedAt (ISO)}
+  {id, text, category, createdAt (ISO), updatedAt (ISO), creationSource, preview (optional)}
 """
 
 from __future__ import annotations
@@ -36,14 +36,18 @@ from __future__ import annotations
 import json
 import sys
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rex.bridge_utils import bridge_error_response
+
+if TYPE_CHECKING:
+    from rex.procedural_memory import ProcedureRecord
 
 _NO_USER_ERROR = (
     "No active user for memories. Set one with 'rex identify --user <id>' "
     "or include a 'user' field in the request."
 )
+_MEMORY_PREVIEW_LIMIT = 480
 
 
 def _utc_now_iso() -> str:
@@ -76,8 +80,8 @@ def _resolve_user(payload: dict[str, Any]) -> str | None:
 
 def _entry_to_gui(entry: Any) -> dict[str, Any]:
     """Convert a LongTermMemory MemoryEntry to the GUI Memory dict format."""
-    content: dict[str, Any] = entry.content or {}
-    text = str(content.get("text") or "")
+    content: dict[str, Any] = {} if entry.sensitive else entry.content
+    text = content.get("text")
     updated_at = content.get("updated_at") or None
 
     created_at_str: str
@@ -88,13 +92,23 @@ def _entry_to_gui(entry: Any) -> dict[str, Any]:
 
     updated_at_str: str = updated_at if isinstance(updated_at, str) else created_at_str
 
-    return {
+    row = {
         "id": entry.entry_id,
-        "text": text,
+        "text": text if isinstance(text, str) else "",
         "category": entry.category,
+        "creationSource": entry.creation_source,
         "createdAt": created_at_str,
         "updatedAt": updated_at_str,
     }
+    if entry.sensitive:
+        row["preview"] = "Sensitive memory. Content hidden."
+    elif not row["text"].strip():
+        fields = {key: value for key, value in content.items() if key != "updated_at"}
+        preview = json.dumps(fields, ensure_ascii=False) if fields else "No saved content."
+        if len(preview) > _MEMORY_PREVIEW_LIMIT:
+            preview = preview[: _MEMORY_PREVIEW_LIMIT - 3] + "..."
+        row["preview"] = preview
+    return row
 
 
 def _knowledge_doc_to_gui(doc: Any) -> dict[str, Any]:
@@ -181,6 +195,7 @@ def _handle_add(user_id: str, data: dict[str, Any]) -> dict[str, Any]:
     entry = ltm.add_entry(
         category=category,
         content={"text": text, "updated_at": now},
+        creation_source="desktop",
     )
     return {"ok": True, "memory": _entry_to_gui(entry)}
 
@@ -195,15 +210,12 @@ def _handle_update(user_id: str, entry_id: str, data: dict[str, Any]) -> dict[st
         return {"ok": False, "error": "Memory text is required"}
 
     ltm = get_long_term_memory(user_id=user_id)
-    entry = ltm.get_entry(entry_id)
+    try:
+        entry = ltm.update_entry_text(entry_id, text=text, category=category)
+    except OSError:
+        return {"ok": False, "error": "Could not confirm the memory edit. Refresh to check."}
     if entry is None:
         return {"ok": False, "error": f"Memory {entry_id!r} not found"}
-
-    entry.content["text"] = text
-    entry.content["updated_at"] = _utc_now_iso()
-    if category:
-        entry.category = category
-    ltm._save()  # noqa: SLF001
 
     return {"ok": True, "memory": _entry_to_gui(entry)}
 
@@ -263,20 +275,83 @@ def _handle_procedures_list(user_id: str) -> dict[str, Any]:
     return {"ok": True, "procedures": [_procedure_to_gui(record) for record in records]}
 
 
+def _reviewed_light_preview(record: ProcedureRecord, user_id: str) -> str:
+    from rex.ha.configured import HAConnection
+    from rex.ha.workflow_activation import resolve_learned_light_step
+    from rex.runtime.turn import AuthorizationSnapshotRef, TurnContext, TurnScope, TurnSource
+    from rex.runtime.turn_engine import TurnEngine
+
+    connection = HAConnection.read_current()
+    if connection is None:
+        raise PermissionError("The reviewed Home Assistant connection is unavailable")
+
+    def current_connection() -> str | None:
+        current = HAConnection.read_current()
+        return current.digest() if current is not None else None
+
+    context = TurnContext.create(
+        user_id=user_id,
+        source=TurnSource.ELECTRON,
+        scope=TurnScope.USER,
+        device_id=None,
+        response_mode="screen",
+        authorization=AuthorizationSnapshotRef("desktop:procedure-review", "owner"),
+        timeout_seconds=10,
+    )
+    service = connection.mutation_service(expected_connection=connection.digest())
+    action = TurnEngine().execute(
+        context,
+        lambda _: resolve_learned_light_step(
+            context, record, service=service, current_connection=current_connection
+        ),
+    )
+    return f"Turn {action.power} {action.entity_id}"
+
+
 def _handle_procedure_action(
-    user_id: str, procedure_id: str, command: str, *, confirmed: bool = False
+    user_id: str,
+    procedure_id: str,
+    command: str,
+    *,
+    confirmed: bool = False,
+    expected_revision: str | None = None,
+    private_session: bool = False,
 ) -> dict[str, Any]:
     from rex.procedural_memory import ProceduralMemory
 
     if not procedure_id:
         return {"ok": False, "error": "Procedure id is required"}
     memory = ProceduralMemory()
+    if command == "procedures-review":
+        record, revision = memory.review_approval(procedure_id, requester_user_id=user_id)
+        result = {
+            "ok": True,
+            "revision": revision,
+            "procedure": _procedure_to_gui(record),
+            "steps": list(record.steps),
+        }
+        if record.reviewed_light is not None:
+            if not private_session:
+                raise PermissionError("A private desktop procedure review is required")
+            result["reviewedLight"] = _reviewed_light_preview(record, user_id)
+            if memory.review_approval(procedure_id, requester_user_id=user_id)[1] != revision:
+                raise PermissionError("The learned light review changed")
+        return result
     if command == "procedures-approve":
+
+        def require_current_authority(pending: ProcedureRecord) -> None:
+            if pending.reviewed_light is not None:
+                if not private_session:
+                    raise PermissionError("A private desktop procedure confirmation is required")
+                _reviewed_light_preview(pending, user_id)
+
         record = memory.approve(
             procedure_id,
             requester_user_id=user_id,
             approver_user_id=user_id,
             confirmed=confirmed,
+            expected_revision=expected_revision,
+            require_current_authority=require_current_authority,
         )
     elif command == "procedures-disable":
         record = memory.disable(
@@ -303,6 +378,7 @@ _SUPPORTED_COMMANDS = frozenset(
         "documents-list",
         "document-policy",
         "procedures-list",
+        "procedures-review",
         "procedures-approve",
         "procedures-disable",
         "procedures-revoke",
@@ -334,11 +410,16 @@ def _dispatch_user_command(
         return _handle_delete(user_id, entry_id)
     if command == "document-policy":
         return _handle_document_policy(user_id, entry_id, data)
+    revision = payload.get("expected_revision")
     return _handle_procedure_action(
         user_id,
         entry_id,
         command,
         confirmed=payload.get("confirmed") is True,
+        expected_revision=revision if isinstance(revision, str) else None,
+        private_session=payload.get("data_scope") == "private"
+        and isinstance(payload.get("session_id"), str)
+        and bool(payload["session_id"]),
     )
 
 

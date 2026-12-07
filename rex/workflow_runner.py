@@ -48,6 +48,7 @@ from typing import Any
 
 from rex.audit import AuditLogger, LogEntry, get_audit_logger
 from rex.contracts import ToolCall
+from rex.file_transactions import file_transaction, is_redirected_path
 from rex.openclaw.tool_executor import (
     execute_tool,
 )
@@ -56,6 +57,7 @@ from rex.policy_engine import PolicyEngine, get_policy_engine
 from rex.workflow import (
     DEFAULT_APPROVAL_DIR,
     DEFAULT_WORKFLOW_DIR,
+    ConditionFunc,
     StepResult,
     Workflow,
     WorkflowApproval,
@@ -66,6 +68,18 @@ from rex.workflow import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_step_conditions(
+    step: WorkflowStep,
+) -> tuple[ConditionFunc | None, ConditionFunc | None]:
+    precondition = get_condition(step.precondition) if step.precondition else None
+    if step.precondition and precondition is None:
+        raise ValueError("Workflow precondition is unavailable.")
+    postcondition = get_condition(step.postcondition) if step.postcondition else None
+    if step.postcondition and postcondition is None:
+        raise ValueError("Workflow postcondition is unavailable.")
+    return precondition, postcondition
 
 
 @dataclass
@@ -172,6 +186,32 @@ class WorkflowRunner:
         Returns:
             RunResult with execution summary.
         """
+        self.workflow.require_legacy_workflow()
+        path = Workflow.record_path(self.workflow.workflow_id, self.workflow_dir)
+        with file_transaction(path):
+            current = self._stale_outcome(path)
+            if current is not None:
+                return current
+            return self._run(recovering=self.workflow.status == "running")
+
+    def _stale_outcome(self, path: Path) -> RunResult | None:
+        if not path.is_file():
+            return None
+        stored = Workflow.load(self.workflow.workflow_id, self.workflow_dir)
+        if stored is None:
+            raise ValueError("Current workflow state could not be read")
+        if stored != self.workflow:
+            return RunResult(
+                workflow_id=stored.workflow_id,
+                status=stored.status,
+                steps_executed=0,
+                steps_total=len(stored.steps),
+                error=stored.error,
+                blocking_approval_id=stored.blocking_approval_id,
+            )
+        return None
+
+    def _run(self, *, recovering: bool = False) -> RunResult:
         steps_executed = 0
 
         # Validate all step inputs before executing
@@ -192,7 +232,7 @@ class WorkflowRunner:
             )
 
         # Mark as running if not already blocked
-        if self.workflow.status != "blocked":
+        if not self.workflow.is_finished() and not self.workflow.is_blocked():
             self.workflow.mark_running()
             self._save_workflow()
 
@@ -217,7 +257,8 @@ class WorkflowRunner:
                 if self.pre_step_hook:
                     self.pre_step_hook(step)
 
-                step_result = self._execute_step(step)
+                step_result = self._execute_step(step, recovering=recovering)
+                recovering = False
                 steps_executed += 1
 
                 if step_result.success or step_result.skipped:
@@ -271,6 +312,13 @@ class WorkflowRunner:
         Raises:
             ValueError: If the workflow is not in blocked state.
         """
+        self.workflow.require_legacy_workflow()
+        path = Workflow.record_path(self.workflow.workflow_id, self.workflow_dir)
+        with file_transaction(path):
+            current = self._stale_outcome(path)
+            return current if current is not None else self._resume()
+
+    def _resume(self) -> RunResult:
         if self.workflow.status != "blocked":
             raise ValueError(
                 f"Cannot resume workflow in status '{self.workflow.status}', " "expected 'blocked'"
@@ -279,23 +327,14 @@ class WorkflowRunner:
         if not self.workflow.blocking_approval_id:
             raise ValueError("Workflow is blocked but has no blocking approval ID")
 
-        # Load the approval
-        approval = WorkflowApproval.load(
-            self.workflow.blocking_approval_id,
-            approval_dir=self.approval_dir,
-        )
-
+        current_step = self.workflow.current_step()
+        if current_step is None:
+            raise ValueError("Workflow is blocked but has no current step")
+        approval = self._load_step_approval(current_step, self.workflow.blocking_approval_id)
         if approval is None:
-            raise ValueError(f"Approval {self.workflow.blocking_approval_id} not found")
+            self._create_approval_and_block(current_step, "Approve the current workflow step.")
 
-        logger.info(
-            "Checking approval %s status=%s for workflow %s",
-            approval.approval_id,
-            approval.status,
-            self.workflow.workflow_id,
-        )
-
-        if approval.status == "pending":
+        if approval is None or approval.status == "pending":
             # Still waiting for approval
             return RunResult(
                 workflow_id=self.workflow.workflow_id,
@@ -337,16 +376,11 @@ class WorkflowRunner:
             self.workflow.workflow_id,
         )
 
-        # Update the step to mark approval received
-        current_step = self.workflow.current_step()
-        if current_step and current_step.step_id == approval.step_id:
-            current_step.approval_id = approval.approval_id
-
         # Clear blocked state and run
         self.workflow.mark_running()
         self._save_workflow()
 
-        return self.run()
+        return self._run()
 
     def dry_run(self) -> DryRunResult:
         """Preview workflow execution without making changes.
@@ -372,11 +406,16 @@ class WorkflowRunner:
             # Evaluate precondition
             precondition_passed = True
             precondition_name = step.precondition
-            if step.precondition:
-                condition_func = get_condition(step.precondition)
-                if condition_func:
+            condition_error = None
+            try:
+                precondition, _ = _resolve_step_conditions(step)
+            except ValueError as exc:
+                condition_error = str(exc)
+                precondition_passed = False
+            else:
+                if precondition is not None:
                     try:
-                        precondition_passed = condition_func(self.workflow.state)
+                        precondition_passed = precondition(self.workflow.state)
                     except Exception as e:
                         logger.warning("Precondition %s failed: %s", step.precondition, e)
                         precondition_passed = False
@@ -402,7 +441,10 @@ class WorkflowRunner:
                     policy_decision = "allowed"
                     reason = decision.reason
 
-            if not precondition_passed:
+            if condition_error is not None:
+                reason = blocking_reason = condition_error
+                would_complete = False
+            elif not precondition_passed:
                 reason = f"Precondition '{step.precondition}' would fail"
                 would_execute = False
 
@@ -428,7 +470,7 @@ class WorkflowRunner:
             blocking_reason=blocking_reason,
         )
 
-    def _execute_step(self, step: WorkflowStep) -> StepResult:
+    def _execute_step(self, step: WorkflowStep, *, recovering: bool = False) -> StepResult:
         """Execute a single workflow step.
 
         Args:
@@ -441,6 +483,26 @@ class WorkflowRunner:
             ApprovalBlockedError: If the step requires approval.
         """
         logger.debug("Executing step %s: %s", step.step_id, step.description)
+        stored_approval = (
+            WorkflowApproval.load(step.approval_id, self.approval_dir) if step.approval_id else None
+        )
+        if (stored_approval is not None and stored_approval.used_at is not None) or (
+            recovering
+            and step.approval_id is not None
+            and (stored_approval is None or "used_at" not in stored_approval.model_fields_set)
+        ):
+            result = StepResult(
+                step_id=step.step_id,
+                success=False,
+                error="Workflow approval was already used or could have been used. The tool outcome is unknown.",
+            )
+            step.result = result
+            return result
+        approval = (
+            stored_approval
+            if stored_approval is not None and self._matches_step_approval(step, stored_approval)
+            else None
+        )
 
         # Check idempotency
         if step.idempotency_key:
@@ -460,35 +522,34 @@ class WorkflowRunner:
                 step.result = result
                 return result
 
-        # Evaluate precondition
-        if step.precondition:
-            condition_func = get_condition(step.precondition)
-            if condition_func:
-                try:
-                    passed = condition_func(self.workflow.state)
-                except Exception as e:
-                    logger.warning("Precondition %s raised exception: %s", step.precondition, e)
-                    passed = False
+        try:
+            precondition, postcondition = _resolve_step_conditions(step)
+        except ValueError as exc:
+            result = StepResult(step_id=step.step_id, success=False, error=str(exc))
+            step.result = result
+            return result
 
-                if not passed:
-                    logger.info(
-                        "Skipping step %s: precondition '%s' returned False",
-                        step.step_id,
-                        step.precondition,
-                    )
-                    result = StepResult(
-                        step_id=step.step_id,
-                        success=True,
-                        skipped=True,
-                        skip_reason=f"Precondition '{step.precondition}' returned False",
-                    )
-                    step.result = result
-                    return result
-            else:
-                logger.warning(
-                    "Precondition '%s' not found in registry, skipping check",
+        if precondition is not None:
+            try:
+                passed = precondition(self.workflow.state)
+            except Exception as e:
+                logger.warning("Precondition %s raised exception: %s", step.precondition, e)
+                passed = False
+
+            if not passed:
+                logger.info(
+                    "Skipping step %s: precondition '%s' returned False",
+                    step.step_id,
                     step.precondition,
                 )
+                result = StepResult(
+                    step_id=step.step_id,
+                    success=True,
+                    skipped=True,
+                    skip_reason=f"Precondition '{step.precondition}' returned False",
+                )
+                step.result = result
+                return result
 
         # If no tool call, step is just a checkpoint
         if step.tool_call is None:
@@ -504,42 +565,49 @@ class WorkflowRunner:
         # Check policy
         decision = self._evaluate_policy(step.tool_call)
 
-        if decision.denied:
-            logger.warning(
-                "Step %s denied by policy: %s",
-                step.step_id,
-                decision.reason,
-            )
-            self._log_step_to_audit(step, "denied", None, decision.reason)
+        if decision.denied or not (decision.allowed or decision.requires_approval):
+            return self._policy_denial(step, decision)
+
+        if decision.requires_approval or step.requires_approval or step.approval_id:
+            if approval is None or approval.status != "approved":
+                raise self._create_approval_and_block(step, decision.reason)
+
+        # Hooks may inspect the step before dispatch.
+        if self.before_tool_call_hook:
+            checked_step = step.approval_digest()
+            self.before_tool_call_hook(step)
+            if step.approval_digest() != checked_step or (
+                approval is not None
+                and self._load_step_approval(step, step.approval_id) != approval
+            ):
+                raise self._create_approval_and_block(step, "The workflow step changed.")
+
+        if approval is not None and not approval.consume(self.approval_dir):
             result = StepResult(
                 step_id=step.step_id,
                 success=False,
-                error=f"Denied by policy: {decision.reason}",
+                error="Workflow approval could not be claimed for dispatch.",
             )
             step.result = result
             return result
 
-        if decision.requires_approval:
-            # Check if step already has an approved approval
-            if step.approval_id:
-                approval = WorkflowApproval.load(step.approval_id, self.approval_dir)
-                if approval and approval.status == "approved":
-                    logger.debug(
-                        "Step %s already approved via %s",
-                        step.step_id,
-                        step.approval_id,
-                    )
-                    # Continue to execution
-                else:
-                    # Re-block if approval not found or not approved
-                    raise self._create_approval_and_block(step, decision.reason)
-            else:
-                # Create new approval and block
+        if approval is not None or self.before_tool_call_hook is not None:
+            # An approval write can wait on the store lock. It does not preserve
+            # permissions across that wait or across work in a dispatch hook.
+            decision = self._evaluate_policy(step.tool_call)
+            if decision.denied or not (decision.allowed or decision.requires_approval):
+                return self._policy_denial(step, decision)
+            if decision.requires_approval and approval is None:
                 raise self._create_approval_and_block(step, decision.reason)
 
-        # Execute the tool call
-        if self.before_tool_call_hook:
-            self.before_tool_call_hook(step)
+        if approval is not None and not self._matches_step_approval(step, approval):
+            result = StepResult(
+                step_id=step.step_id,
+                success=False,
+                error="The approved workflow step changed before dispatch.",
+            )
+            step.result = result
+            return result
 
         try:
             tool_result = execute_tool(
@@ -612,31 +680,29 @@ class WorkflowRunner:
         self.workflow.state[f"step_{step.step_id}_output"] = tool_result
 
         # Evaluate postcondition
-        if step.postcondition:
-            condition_func = get_condition(step.postcondition)
-            if condition_func:
-                try:
-                    passed = condition_func(self.workflow.state)
-                except Exception as e:
-                    logger.warning("Postcondition %s raised exception: %s", step.postcondition, e)
-                    passed = False
+        if postcondition is not None:
+            try:
+                passed = postcondition(self.workflow.state)
+            except Exception as e:
+                logger.warning("Postcondition %s raised exception: %s", step.postcondition, e)
+                passed = False
 
-                if not passed:
-                    logger.warning(
-                        "Step %s postcondition '%s' failed",
-                        step.step_id,
-                        step.postcondition,
-                    )
-                    result = StepResult(
-                        step_id=step.step_id,
-                        success=False,
-                        output=tool_result,
-                        error=f"Postcondition '{step.postcondition}' failed",
-                    )
-                    step.result = result
-                    if self.after_tool_call_hook:
-                        self.after_tool_call_hook(step, result)
-                    return result
+            if not passed:
+                logger.warning(
+                    "Step %s postcondition '%s' failed",
+                    step.step_id,
+                    step.postcondition,
+                )
+                result = StepResult(
+                    step_id=step.step_id,
+                    success=False,
+                    output=tool_result,
+                    error=f"Postcondition '{step.postcondition}' failed",
+                )
+                step.result = result
+                if self.after_tool_call_hook:
+                    self.after_tool_call_hook(step, result)
+                return result
 
         # Success!
         result = StepResult(
@@ -650,6 +716,16 @@ class WorkflowRunner:
 
         self._log_step_to_audit(step, "allowed", tool_result, None)
 
+        return result
+
+    def _policy_denial(self, step: WorkflowStep, decision: PolicyDecision) -> StepResult:
+        self._log_step_to_audit(step, "denied", None, decision.reason)
+        result = StepResult(
+            step_id=step.step_id,
+            success=False,
+            error=f"Denied by policy: {decision.reason}",
+        )
+        step.result = result
         return result
 
     def _evaluate_policy(self, tool_call: ToolCall) -> PolicyDecision:
@@ -687,6 +763,37 @@ class WorkflowRunner:
 
         return metadata
 
+    @staticmethod
+    def _approval_tool_summary(step: WorkflowStep) -> str | None:
+        if step.tool_call is None:
+            return None
+        return f"{step.tool_call.tool}({step.tool_call.args})"
+
+    def _load_step_approval(
+        self, step: WorkflowStep, approval_id: str | None
+    ) -> WorkflowApproval | None:
+        if not approval_id or approval_id != step.approval_id:
+            return None
+        approval = WorkflowApproval.load(approval_id, self.approval_dir)
+        if approval is None or not self._matches_step_approval(step, approval):
+            return None
+        return approval
+
+    def _matches_step_approval(self, step: WorkflowStep, approval: WorkflowApproval) -> bool:
+        if (
+            approval.approval_id != step.approval_id
+            or approval.workflow_id != self.workflow.workflow_id
+            or approval.step_id != step.step_id
+            or approval.step_description != step.description
+            or approval.tool_call_summary != self._approval_tool_summary(step)
+        ):
+            return False
+        if approval.step_digest is not None:
+            return approval.step_digest == step.approval_digest()
+        # Older records carry no conditions or idempotency binding. Respect
+        # their refusals while requiring a fresh review before dispatch.
+        return approval.status in {"denied", "expired"}
+
     def _create_approval_and_block(
         self,
         step: WorkflowStep,
@@ -701,10 +808,6 @@ class WorkflowRunner:
         Returns:
             ApprovalBlockedError to be raised.
         """
-        tool_summary = None
-        if step.tool_call:
-            tool_summary = f"{step.tool_call.tool}({step.tool_call.args})"
-
         approval = WorkflowApproval(
             approval_id=generate_approval_id(),
             workflow_id=self.workflow.workflow_id,
@@ -713,9 +816,10 @@ class WorkflowRunner:
             reason=reason,
             requested_by="workflow_runner",
             step_description=step.description,
-            tool_call_summary=tool_summary,
+            tool_call_summary=self._approval_tool_summary(step),
+            step_digest=step.approval_digest(),
         )
-        approval.save(self.approval_dir)
+        approval.create(self.approval_dir)
 
         step.requires_approval = True
         step.approval_id = approval.approval_id
@@ -766,11 +870,8 @@ class WorkflowRunner:
             logger.warning("Failed to log step to audit: %s", e)
 
     def _save_workflow(self) -> None:
-        """Save the workflow to disk."""
-        try:
-            self.workflow.save(self.workflow_dir)
-        except Exception as e:
-            logger.error("Failed to save workflow: %s", e)
+        """Persist progress before further dispatch or a successful result."""
+        self.workflow.save(self.workflow_dir)
 
 
 class ApprovalBlockedError(Exception):
@@ -800,23 +901,15 @@ def approve_workflow(
         approval_dir: Directory containing approvals.
 
     Returns:
-        True if approval was updated, False if not found.
+        True if the pending decision was recorded.
     """
-    if approval_dir is None:
-        approval_dir = DEFAULT_APPROVAL_DIR
-
-    approval = WorkflowApproval.load(approval_id, approval_dir)
-    if approval is None:
-        return False
-
-    approval.status = "approved"
-    approval.decided_by = decided_by
-    approval.reason = reason
-    approval.decided_at = datetime.now(UTC)
-    approval.save(approval_dir)
-
-    logger.info("Approved workflow approval %s by %s", approval_id, decided_by)
-    return True
+    return WorkflowApproval.decide(
+        approval_id,
+        status="approved",
+        decided_by=decided_by,
+        reason=reason,
+        approval_dir=approval_dir,
+    )
 
 
 def deny_workflow(
@@ -835,23 +928,15 @@ def deny_workflow(
         approval_dir: Directory containing approvals.
 
     Returns:
-        True if approval was updated, False if not found.
+        True if the pending decision was recorded.
     """
-    if approval_dir is None:
-        approval_dir = DEFAULT_APPROVAL_DIR
-
-    approval = WorkflowApproval.load(approval_id, approval_dir)
-    if approval is None:
-        return False
-
-    approval.status = "denied"
-    approval.decided_by = decided_by
-    approval.reason = reason
-    approval.decided_at = datetime.now(UTC)
-    approval.save(approval_dir)
-
-    logger.info("Denied workflow approval %s by %s", approval_id, decided_by)
-    return True
+    return WorkflowApproval.decide(
+        approval_id,
+        status="denied",
+        decided_by=decided_by,
+        reason=reason,
+        approval_dir=approval_dir,
+    )
 
 
 def list_pending_approvals(
@@ -869,18 +954,18 @@ def list_pending_approvals(
         approval_dir = DEFAULT_APPROVAL_DIR
     approval_dir = Path(approval_dir)
 
-    if not approval_dir.exists():
+    try:
+        if is_redirected_path(approval_dir) or not approval_dir.is_dir():
+            return []
+    except OSError:
+        logger.warning("Could not access workflow approvals")
         return []
 
     pending = []
     for file_path in approval_dir.glob("*.json"):
-        try:
-            with open(file_path, encoding="utf-8") as f:
-                approval = WorkflowApproval.model_validate_json(f.read())
-                if approval.status == "pending":
-                    pending.append(approval)
-        except Exception as e:
-            logger.warning("Failed to load approval from %s: %s", file_path, e)
+        approval = WorkflowApproval.load(file_path.stem, approval_dir)
+        if approval is not None and approval.status == "pending":
+            pending.append(approval)
 
     return sorted(pending, key=lambda a: a.requested_at)
 

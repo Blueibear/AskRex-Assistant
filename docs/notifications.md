@@ -40,6 +40,11 @@ Channel preferences supported by the dispatcher:
 - `sms`
 - `ha_tts`
 
+The routing store takes a validated owner from the calling surface's
+authenticated context. Reads, updates, and digests use that owner.
+Historical rows without a known recipient remain in quarantine for
+manual review. They are excluded from all delivery and read paths.
+
 The dashboard channel currently logs the notification. The legacy persistent
 dashboard notification store is pending retirement in favor of the newer UI and
 OpenClaw-oriented path.

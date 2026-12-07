@@ -21,6 +21,7 @@ bridge filenames are never hardcoded inline in handler files.
 | `rex_ha_mutation_bridge.py` | Policy-controlled Home Assistant mutations and verification |
 | `rex_identity_bridge.py` | Immutable Electron session identity resolution |
 | `rex_memories_bridge.py` | User memory read/write |
+| `rex_notifications_bridge.py` | Owner-scoped notification inbox read and mark-read |
 | `rex_reminders_bridge.py` | Reminder CRUD |
 | `rex_shopping_list_bridge.py` | Shopping list CRUD |
 | `rex_sms_bridge.py` | SMS send via configured backend |

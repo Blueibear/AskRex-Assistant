@@ -23,6 +23,7 @@ const BRIDGE_REGISTRY: Record<string, string> = {
   rex_speaker_bridge: 'rex_speaker_bridge.py',
   rex_chat_bridge: 'rex_chat_bridge.py',
   rex_chat_stream_bridge: 'rex_chat_stream_bridge.py',
+  rex_conversation_bridge: 'rex_conversation_bridge.py',
   rex_voices_bridge: 'rex_voices_bridge.py',
   rex_voice_enrollment_bridge: 'rex_voice_enrollment_bridge.py',
   rex_voice_sample_bridge: 'rex_voice_sample_bridge.py',
@@ -31,9 +32,11 @@ const BRIDGE_REGISTRY: Record<string, string> = {
   rex_wakeword_train_bridge: 'rex_wakeword_train_bridge.py',
   rex_wakeword_sample_bridge: 'rex_wakeword_sample_bridge.py',
   rex_stt_bridge: 'rex_stt_bridge.py',
+  rex_microphone_foreground_bridge: 'rex_microphone_foreground_bridge.py',
   rex_memories_bridge: 'rex_memories_bridge.py',
   rex_file_extract_bridge: 'rex_file_extract_bridge.py',
   rex_history_bridge: 'rex_history_bridge.py',
+  rex_notifications_bridge: 'rex_notifications_bridge.py',
   rex_ha_mutation_bridge: 'rex_ha_mutation_bridge.py',
   rex_identity_bridge: 'rex_identity_bridge.py',
   rex_voice_bridge: 'rex_voice_bridge.py',
@@ -43,7 +46,10 @@ const BRIDGE_REGISTRY: Record<string, string> = {
   rex_setup_bridge: 'rex_setup_bridge.py',
   rex_credential_vault_bridge: 'rex_credential_vault_bridge.py',
   rex_pairing_bridge: 'rex_pairing_bridge.py',
-  rex_profile_bridge: 'rex_profile_bridge.py'
+  rex_profile_bridge: 'rex_profile_bridge.py',
+  rex_chatgpt_subscription_bridge: 'rex_chatgpt_subscription_bridge.py',
+  rex_agent_workspaces_bridge: 'rex_agent_workspaces_bridge.py',
+  rex_desktop_agent_bridge: 'rex_desktop_agent_bridge.py'
 }
 
 // ---------------------------------------------------------------------------
@@ -96,6 +102,9 @@ export function bridgeSpawnOptions(): { cwd: string; env: NodeJS.ProcessEnv } {
     // plaintext credential escape hatch. Every managed Python child is
     // vault-only even when the parent environment contains the flag.
     delete env.REX_ALLOW_PLAINTEXT_CREDENTIAL_FALLBACK
+    // The managed runtime must not resolve Python modules or its prefix from
+    // an operator shell.  Doing so can load user-controlled code ahead of the
+    // packaged application, or make the child use incompatible libraries.
     delete env.PYTHONPATH
     delete env.PYTHONHOME
     env.PYTHONNOUSERSITE = '1'

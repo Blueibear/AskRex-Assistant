@@ -13,13 +13,16 @@ authenticated chat (`POST /mobile/chat`), SSE streaming
 `(user_id, message_id)` idempotency store so a retried or replayed message
 never executes twice.
 
-Home Assistant, notifications, approvals, tasks, workflows, audit-log, and
-settings routes remain explicit HTTP 501 `NOT_IMPLEMENTED` scaffolds and are
-reported as `false` in `/mobile/capabilities` until they are really
-implemented. `live_voice` (real-time duplex audio) is not implemented and
-stays `false`. Voice and TTS capabilities are runtime-aware: they report
-`true` only when their dependencies (Whisper + ffmpeg + a downloaded model;
-the configured TTS engine) are actually available.
+The paired Home Assistant inventory and command routes use live device
+scopes and user permissions. The authenticated inventory reports an empty
+successful result only when the current provider read is empty or all entities
+are filtered. A provider outage returns a retryable error. The public Home
+Assistant flag remains false while full mobile availability is gated.
+Notifications, approvals, tasks, workflows, audit log, and settings remain
+HTTP 501 scaffolds. `live_voice` stays false. Voice and TTS capabilities
+report `true` only when their runtime dependencies are available. Voice
+upload requires Whisper, FFmpeg and a cached model. TTS requires the
+configured engine.
 
 ## 1. Prerequisites
 
@@ -150,7 +153,7 @@ Remove it when finished:
 Remove-NetFirewallRule -DisplayName "AskRex Mobile API (private)"
 ```
 
-Find your PC's LAN IP for the phone's server URL (`http://<PC-LAN-IP>:8765`):
+Find your PC's LAN IP for the phone's pinned server URL (`https://<PC-LAN-IP>:8765`):
 
 ```powershell
 Get-NetIPAddress -AddressFamily IPv4 -PrefixOrigin Dhcp |
@@ -278,9 +281,8 @@ curl.exe -X POST http://127.0.0.1:8765/mobile/voice/upload `
 - Logout invalidates otherwise-unexpired access tokens through server-side
   session checks; logout-all revokes only your own sessions.
 - Passwords, tokens, hashes, and request bodies never appear in server logs.
-- LAN binding without TLS is a development-only configuration for trusted
-  networks; public deployment is separately gated on TLS and reverse-proxy
-  work.
+- Every non-loopback bind requires TLS. Public deployment also requires
+  its own reviewed transport binding and reverse-proxy configuration.
 
 ## Validation record (Session 1)
 

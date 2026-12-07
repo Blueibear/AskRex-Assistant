@@ -1,0 +1,200 @@
+"""Exercise resident IMAP trigger admission with a synthetic mailbox source."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
+
+import pytest
+
+from rex.agents.run import AgentRunStore
+from rex.agents.runtime import AgentRuntime
+from rex.agents.store import AgentDefinitionStore, definition_revision
+from rex.email_backends.imap_smtp import ImapInboxPosition
+from rex.email_service import EmailInboxPoll, EmailInboxPosition, EmailService
+from rex.proactivity import inbox_monitor
+from rex.proactivity.scheduled_monitor import OwnerAgentMonitors
+from rex.proactivity.unattended import AgentConsentTarget, UnattendedAuthority, UnattendedGrantStore
+from rex.runtime.turn_engine import TurnEngine
+from rex.scheduler import INBOX_AGENT_JOB_ID, Scheduler
+from rex.tools.dispatcher import ToolDispatcher
+from rex.tools.registry import Tool, ToolRegistry
+from tests.test_agent_run import OTHER, OWNER, _definition
+
+MAILBOX = "a" * 64
+GENERATION = "b" * 64
+MESSAGE_KEYS = ("c" * 64, "d" * 64)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "change", ["replay", "pause", "scheduler-pause", "mailbox", "revocation", "expiry"]
+)
+async def test_resident_inbox_uses_the_post_consent_cursor_and_claims_only_live_work(
+    tmp_path, monkeypatch, change
+):
+    now = datetime(2030, 1, 5, 12, tzinfo=UTC)
+    authority = UnattendedAuthority(UnattendedGrantStore(tmp_path), clock=lambda: now)
+    definitions = AgentDefinitionStore(users_data_dir=tmp_path)
+    agent = definitions.save(
+        _definition(
+            capability_bindings=(
+                {"capability_id": "read_status", "effect": "allow"},
+                {"capability_id": "write_status", "effect": "allow"},
+            )
+        ),
+        actor_user_id=OWNER,
+    )
+    workspace = agent.workspace_scope
+    target = AgentConsentTarget(agent.agent_id, workspace, definition_revision(agent))
+    review = {
+        "owner_user_id": OWNER,
+        "actor_user_id": OWNER,
+        "target": target,
+        "mailbox_key": MAILBOX,
+    }
+    selected_mailbox = MAILBOX
+    effects = []
+    observations = []
+    tools = ToolRegistry()
+    tools.register(Tool("read_status", "Read status", [], [], lambda **_: effects.append("read")))
+    tools.register(
+        Tool(
+            "write_status",
+            "Write status",
+            [],
+            [],
+            lambda **_: effects.append("write"),
+            operation="mutation",
+        )
+    )
+    dispatcher = ToolDispatcher(tools)
+    email = Mock(spec=EmailService)
+    resolver = Mock()
+    resolver.configured_user_ids.return_value = [OWNER, OTHER]
+    resolver.resolve_account_id.side_effect = lambda owner: "inbox" if owner == OWNER else None
+    email.inbox_arrival_account_key.side_effect = lambda **_: selected_mailbox
+    monkeypatch.setattr(inbox_monitor.EmailAccountResolver, "load", lambda: resolver)
+    monkeypatch.setattr(inbox_monitor, "get_email_service", lambda: email)
+
+    def poll(*, user_id, account_id, expected_account_key, after, authorized):
+        assert (user_id, account_id, expected_account_key) == (OWNER, "inbox", MAILBOX)
+        assert authorized(user_id, account_id)
+        observations.append(after)
+        if after is None:
+            # UID 15 and below were present at the post-approval baseline.
+            return EmailInboxPoll(
+                EmailInboxPosition(MAILBOX, ImapInboxPosition(GENERATION, 16), now), ()
+            )
+        return EmailInboxPoll(
+            EmailInboxPosition(MAILBOX, ImapInboxPosition(GENERATION, 18), now),
+            MESSAGE_KEYS,
+            after.observed_from,
+        )
+
+    email.poll_inbox_arrivals.side_effect = poll
+
+    def workspaces(owner):
+        return frozenset({workspace}) if owner == OWNER else frozenset()
+
+    async def pipeline(events, active, _authorize):
+        assert events.context.user_id == OWNER
+        assert active == agent
+        assert dispatcher.dispatch("write_status", {}, {"user_id": OWNER}).status == "denied"
+        dispatcher.dispatch("read_status", {}, {"user_id": OWNER})
+        return "private result"
+
+    def open_scheduler(runs):
+        runtime = AgentRuntime(
+            definitions=definitions,
+            runs=runs,
+            registry=tools.capability_registry,
+            tools=tools,
+            engine=TurnEngine(),
+            read_workspaces=workspaces,
+            read_permissions=lambda _owner: frozenset(),
+            unattended_authority=authority,
+            pipeline=pipeline,
+        )
+        scheduler = Scheduler(tmp_path / "jobs.json", now_func=lambda: now)
+        OwnerAgentMonitors(
+            scheduler, runtime, definitions, authority, read_workspaces=workspaces, inbox_runs=runs
+        ).install_callback(asyncio.get_running_loop())
+        assert scheduler.get_job(INBOX_AGENT_JOB_ID) is not None
+        return scheduler
+
+    async def tick(scheduler):
+        nonlocal now
+        now += timedelta(minutes=1)
+        await asyncio.to_thread(scheduler.run_due_jobs, owner_automation_only=True)
+
+    def retire():
+        nonlocal now, selected_mailbox
+        if change == "expiry":
+            now = observations[-1].observed_from + timedelta(minutes=10)
+        elif change == "mailbox":
+            selected_mailbox = "e" * 64
+        else:
+            authority.clear_inbox_agent_consent(
+                owner_user_id=OWNER, actor_user_id=OWNER, require_current_review=lambda: None
+            )
+
+    class RestartedJournal(AgentRunStore):
+        @contextmanager
+        def _connect(self, owner, **kwargs):
+            with super()._connect(owner, **kwargs) as db:
+                if change in {"expiry", "mailbox", "revocation"}:
+                    db.set_trace_callback(
+                        lambda statement: (
+                            retire() if statement.startswith("INSERT INTO agent_runs") else None
+                        )
+                    )
+                yield db
+
+    with closing(AgentRunStore(root=tmp_path)) as runs:
+        scheduler = open_scheduler(runs)
+        await tick(scheduler)
+        assert observations == []
+        authority.set_inbox_agent_consent(
+            **review,
+            confirmed_digest=authority.review_inbox_agent_consent(**review),
+            require_current_review=lambda: None,
+        )
+        await tick(scheduler)
+        assert observations == [None] and effects == []
+
+    with closing(RestartedJournal(root=tmp_path)) as runs:
+        scheduler = open_scheduler(runs)
+        if change == "pause":
+            authority.set_paused(owner_user_id=OWNER, actor_user_id=OWNER, paused=True)
+            await tick(scheduler)
+            assert observations == [None]
+            authority.set_paused(owner_user_id=OWNER, actor_user_id=OWNER, paused=False)
+        if change == "scheduler-pause":
+            scheduler.update_job(INBOX_AGENT_JOB_ID, enabled=False)
+            await tick(scheduler)
+            assert observations == [None]
+            scheduler.update_job(INBOX_AGENT_JOB_ID, enabled=True)
+        await tick(scheduler)
+        if change in {"pause", "scheduler-pause"}:
+            assert observations == [None, None]
+        else:
+            assert observations[-1].mailbox.next_uid == 16
+        if change == "replay":
+            assert effects == ["read"]
+            await tick(scheduler)
+            assert observations[-1].mailbox.next_uid == 16
+            assert effects == ["read", "read"]
+        with runs._connect(OWNER) as db:
+            keys = db.execute(
+                "SELECT trigger_id FROM agent_monitor_occurrences ORDER BY trigger_id"
+            )
+            assert [row[0] for row in keys] == (list(MESSAGE_KEYS) if change == "replay" else [])
+            assert db.execute("SELECT COUNT(*) FROM agent_runs").fetchone()[0] == (
+                2 if change == "replay" else 0
+            )
+            if change == "replay":
+                assert db.execute("SELECT next_uid FROM agent_inbox_position").fetchone()[0] == 18
+    assert effects == (["read", "read"] if change == "replay" else [])

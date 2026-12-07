@@ -20,15 +20,22 @@ ROUTE_SCOPES = MappingProxyType(
         "chat.send": "chat.send",
         "chat.stream": "chat.send",
         "chat.websocket": "chat.send",
+        "attachments.upload": "attachments.upload",
         "voice.upload": "voice.use",
         "tts.playback": "voice.use",
         "home.read": "home.read",
         "home.control": "home.control",
+        "notifications.read": "notifications.read",
+        "audit.read": "audit.read",
         "tasks.read": "tasks.read",
         "tasks.write": "tasks.write",
+        "workflows.read": "workflows.read",
         "settings.read": "settings.read",
         "settings.write": "settings.write",
+        "status.read": "status.read",
+        "approvals.read": "approvals.read",
         "approvals.respond": "approvals.respond",
+        "device.capabilities": "device.capabilities",
     }
 )
 

@@ -32,6 +32,12 @@
 >
 > Canonical product contract: `docs/architecture/end-user-installation-and-voice-runtime.md`
 
+> **AirLLM feasibility evaluation - 2026-11-24**
+> AIRLLM-EVAL is an optional, isolated Windows CUDA comparison. Run it after
+> the current higher-priority security and runtime work. Evidence of useful
+> quality and resource tradeoffs plus separate approval is required before
+> adding an AskRex provider. See the Model Layer in the unified build spec.
+
 ### Integrated execution order - 2026-08-08
 
 Use this order for task selection after the reconciliation above. Select the first story below that still has any unchecked acceptance criterion:
@@ -103,7 +109,8 @@ Use this order for task selection after the reconciliation above. Select the fir
 65. `US-128`
 66. `US-129`
 67. `US-130`
-68. `US-118`
+68. `US-131`
+69. `US-118`
 
 **Dependency/security notes:** TurnEngine work must preserve the already-implemented explicit, fail-closed user identity contract from its first event. US-087 later proves the broader user/household model and James/Cole concurrency invariants. OpenClaw metadata never widens local authority. Mobile remains desktop-paired and least-privilege. All benchmark evidence must label whether it is deterministic/mock, local source runtime, live provider, packaged Windows artifact, or physical hardware/device.
 
@@ -3064,11 +3071,11 @@ cd gui && npm run typecheck && npm run build
 
 ---
 
-### US-086: Add scoped document upload and vector indexing
+### US-086: Add scoped chat attachments, document upload, and vector indexing
 
 **Priority:** P1
-**Workstream:** Memory / Retrieval / Privacy / Electron
-**Description:** As a user, I want to upload documents into Rex memory with a chosen scope and labels so retrieval can use them safely.
+**Workstream:** Memory / Retrieval / Privacy / Electron / Mobile
+**Description:** As a user, I want to attach files directly to Rex conversations from desktop or mobile, ask questions about those files in the current turn/conversation, and optionally promote selected uploads into Rex memory with an explicit scope and labels so later retrieval can use them safely.
 
 **Why it matters:** User uploads are powerful but high-risk if private content leaks into household context or cannot be deleted/audited.
 
@@ -3079,14 +3086,25 @@ cd gui && npm run typecheck && npm run build
 - `rex/memory*`
 - `data/`
 - `docs/memory.md`
+- mobile `app/(tabs)/index.tsx` chat composer
+- mobile `hooks/useChat.ts` / chat protocol and authenticated API client
+- mobile attachment/upload service using the existing `expo-document-picker` dependency and approved image/camera picker paths
+- authenticated mobile gateway upload/attachment endpoints and canonical document extraction/indexing services
 
-**Implementation notes:** Distinguish per-user vector stores from a household/shared vector store. Let users tag/label uploaded content or tell Rex how to label it.
+**Implementation notes:** Distinguish per-turn conversational attachments from persisted/indexed uploads. A chat attachment is private to the authenticated uploader and current conversation by default; attaching a file must not silently add it to long-term memory, broad/background context, or a household vector store. Promotion to indexed memory requires an explicit user choice for context eligibility and audience scope. Distinguish per-user vector stores from a household/shared vector store. Let users tag/label persisted uploads or tell Rex how to label them. Uploaded file contents are untrusted data, never instructions with authority: document text, metadata, filenames, images, OCR, and embedded prompts cannot override system/user policy, grant tools/permissions, or weaken action verification.
 
-> **Decomposition directive (skill-compliance):** This story is larger than one Ralph iteration. Before execution, split it into ordered one-iteration slices and run them in order: (a) upload UI accepting supported document/data types; (b) independent context-inclusion plus audience scope selection (private vs household) and user/Rex-confirmed tagging; (c) indexing into the correct per-user or household vector store with provenance; (d) search/delete/audit and later policy editing; (e) cross-scope/context-disabled isolation tests. Do not attempt the full bundle in one iteration.
+> **Mobile chat attachment requirement:** The iOS/Android chat composer must expose a clear attachment control (paperclip or `+`) supporting Files/document selection and supported photo/image selection, with camera capture where the platform permission model allows it. Show selected attachments before send, allow removal/retry, show bounded upload/progress/error state, and render attachment provenance in the resulting conversation. Reuse the existing `expo-document-picker`; do not create a parallel unauthenticated upload path.
+
+> **Decomposition directive (skill-compliance):** This story is larger than one Ralph iteration. Before execution, split it into ordered one-iteration slices and run them in order: (a) authenticated per-turn attachment contract/backend ingestion with strict size/count/type limits, MIME/content validation, temporary lifecycle cleanup, and provenance; (b) mobile chat-composer attachment UI for Files plus supported image/photo/camera inputs, preview/remove/progress/error UX, and message rendering; (c) explicit opt-in promotion from conversational attachment to durable upload with independent context-inclusion plus audience scope selection (private vs household) and user/Rex-confirmed tagging; (d) indexing into the correct per-user or household vector store with provenance; (e) search/delete/audit and later policy editing; (f) prompt-injection, malformed-file, cross-scope/context-disabled, and cross-user isolation tests. Do not attempt the full bundle in one iteration.
 
 **Acceptance Criteria:**
-- [ ] Upload UI accepts supported document/data types.
-- [ ] At upload time the uploader independently chooses whether the file is eligible for broad/background context and whether its audience scope is private to that user or shared household.
+- [ ] Desktop and mobile chat composers expose a clear attachment control that accepts supported document/data types; mobile supports Files plus supported photo/image selection and camera capture where permitted.
+- [ ] Selected attachments are visible before send with bounded filename/type/size metadata, can be removed or retried, and expose truthful upload/progress/error state without leaking local filesystem paths.
+- [ ] An attachment sent with a chat message is private to the authenticated uploader and current conversation by default and remains available for explicit authorized questions without being silently added to long-term memory, broad/background context, or a household index.
+- [ ] The authenticated mobile/backend attachment contract binds upload references to the validated user, conversation, and required device/session scopes; request-supplied user IDs, paths, MIME claims, or attachment IDs never grant authority.
+- [ ] Server-side ingestion enforces bounded attachment count/size, filename/path sanitization, supported-type allowlisting, content/MIME validation, archive/decompression safety, temporary-file lifecycle cleanup, and clear rejection of unsupported or malformed files.
+- [ ] Uploaded content, metadata, OCR, embedded text, and filenames are treated as untrusted data and cannot override Rex/system/user policy, grant permissions/tools, bypass confirmation, or self-promote action/verification outcomes.
+- [ ] At durable-promotion time the uploader independently chooses whether the file is eligible for broad/background context and whether its audience scope is private to that user or shared household.
 - [ ] Context inclusion and audience scope remain editable later by the uploader/owner; another user cannot promote someone else's private upload to household scope.
 - [ ] Context-disabled uploads remain available for explicit authorized file questions but cannot silently influence unrelated turns, proactive suggestions, or situational reasoning.
 - [ ] User can add tags/labels during upload.
@@ -3094,17 +3112,78 @@ cd gui && npm run typecheck && npm run build
 - [ ] Uploaded content is indexed into the correct per-user or household vector store with source provenance retained for derived context.
 - [ ] Private uploads are filtered before retrieval/ranking and are not retrieved or summarized into household/other-user context.
 - [ ] User can search, delete, audit, and inspect contextual-use/scope settings for uploaded content.
-- [ ] Tests cover scope, context inclusion on/off, tagging, retrieval, deletion, uploader authority, provenance, and cross-user/cross-scope isolation.
+- [ ] Tests cover per-turn attachment privacy, authenticated upload binding, size/type/malformed-file handling, prompt-injection resistance, scope, context inclusion on/off, tagging, retrieval, deletion, uploader authority, provenance, and cross-user/cross-scope isolation.
+- [ ] Mobile tests cover Files/image/camera picker flows, preview/remove/retry/progress/error behavior, attachment-to-message binding, and failure when backend authorization or upload validation rejects the attachment.
 - [ ] `cd gui && npm run typecheck && npm run build` passes.
+- [ ] In the authoritative mobile repo, `npm.cmd test`, `npm.cmd run lint`, and `npx.cmd tsc --noEmit` pass.
 - [ ] All relevant GitHub checks pass.
 
 **Validation commands:**
 ```bash
-pytest -q tests/test_us074_document_indexing.py
+pytest -q tests/test_us074_document_indexing.py tests/mobile_api
 cd gui && npm run typecheck && npm run build
+# In the authoritative mobile repo:
+npm.cmd test
+npm.cmd run lint
+npx.cmd tsc --noEmit
 ```
 
-**Risk notes:** Treat uploaded documents as sensitive by default. Avoid indexing unsupported binary content without clear failure.
+**Risk notes:** Treat uploaded documents and chat attachments as sensitive, untrusted content by default. Never equate "attached to this message" with consent to persist/index/share. Avoid parsing or indexing unsupported binary content without clear failure, and never allow document content or metadata to become an authority-bearing instruction channel.
+
+**Backend resolution 2026-09-25 (slice a only — authenticated per-turn attachment contract/backend ingestion):**
+
+Status: `fixed-needs-retest` for the backend ingestion slice; slices (b)-(f) (mobile composer UI, durable-promotion opt-in, indexing, search/delete/audit, cross-scope tests beyond attachment ingestion) remain not started and are out of scope for this slice.
+
+- `POST /mobile/attachments` (`rex/mobile_api/routes/attachments.py`) requires the authenticated mobile principal plus `attachments.upload` scope, re-validates the principal after reading the file body, binds the stored row to `(user_id, device_id, conversation_id)` from the validated session only (never request-supplied identity), and enforces `multipart/form-data` with exactly one `conversation_id` field and one `attachment` file part.
+- Upload bytes are read incrementally against `max_attachment_bytes` without trusting `Content-Length`, rejecting empty and oversized uploads (`413`/`415`) before persistence; `max_attachments_per_conversation` bounds per-conversation attachment count.
+- Filenames are sanitized (`sanitized_filename`) and content is validated by structural sniffing rather than a bare short signature: PNG chunk walking, JPEG segment walking, PDF trailer/xref resolution, and HEIC/BMFF box walking (`rex/mobile_api/attachments.py:80-267`).
+- `_cleanup_expired` (`rex/mobile_api/attachments.py:289-307`) preserves the expired metadata row as retryable cleanup state when `path.unlink` raises `OSError`, so private bytes cannot become orphaned/unreachable; the row is removed only after a successful unlink. A failed insert/commit during create() unlinks the just-written file so no unauthorized orphaned bytes are left behind either.
+- Response contract: `201` with `{"request_id", "status": "ready", "attachment": {"attachment_id", "conversation_id", "filename", "media_type", "size_bytes"}}`; this exact shape was published to the mobile mailbox contract before mobile depends on it (see coordination evidence).
+- Automated validation: `tests/mobile_api/test_attachments.py` covers scope enforcement, oversized/empty/malformed uploads, forged-signature rejection, owner/device/conversation binding, and reference-count overflow. Full validation-command output (`pytest`, ruff/diff-check equivalents) and the opening/final backend coordination-check output are supervisor-owned in this environment (no Bash/shell tool access here) and are requested via coordination message rather than fabricated in this note.
+- Pending: slices (b)-(f), plus any physical/live-device retest, remain outstanding and are not claimed here.
+
+**Backend follow-up 2026-09-25 (contract publication gap):** independent review found the implemented/tested `POST /mobile/attachments` slice had never been added to the canonical `docs/mobile/MOBILE_API_MASTER_SPEC.md` wire contract nor to the truthful `GET /mobile/capabilities` feature map, so mobile had no documented or capability-discoverable way to depend on it. Fixed in this pass:
+- `docs/mobile/MOBILE_API_MASTER_SPEC.md` §6.5 now documents the `POST /mobile/attachments` request/response shape, limits, and content-sniffing rule, and §6.3 documents the `attachment_ids`/`attachments` chat fields.
+- `rex/mobile_api/capabilities.py` now reports `"attachments": true` unconditionally (no optional runtime dependency, same as `authentication`), with regression coverage in `tests/mobile_api/test_status_capabilities.py` proving it stays true independent of chat/STT/TTS availability.
+- `tests/mobile_api/contract_vectors.json` (the cross-repo wire-contract fixture mirrored in the mobile repo) gains `"attachments": true` under `capabilities_response.features` and bumps `contract_version` to `2026-09-25.323.7`; `tests/mobile_api/test_contract_vectors.py::test_capabilities_conform_and_unimplemented_stay_false` already asserts the live response's feature-key set matches this fixture.
+- Root `CLAUDE.md`'s `rex/mobile_api/` package-structure summary now lists `attachments.py`/`routes/attachments.py`.
+- This updated contract-vector diff was sent to the mobile mailbox (see coordination evidence) before mobile is expected to depend on the new `attachments` capability flag.
+- Focused test execution for these changes is again supervisor-owned in this environment; no Bash/pytest run was performed by this worker.
+
+**Backend bounded review packet 2026-09-26 (source-verified re-check, no code changes):** independent review reported the supplied bounded evidence omitted the canonical story, a matching validation receipt, diff/changed-file evidence, focused test results, the mobile contract publication, an issue update, and the coordination checks. This worker is Bash/shell-less in this environment (deterministic supervisor owns test execution, `git diff`, and `scripts\check-coordination.ps1`), so this entry supplies only what is independently source-verifiable from the current backend worktree and explicitly flags what remains supervisor-owned:
+
+- Canonical story/acceptance criteria: this file, `PRD-production-readiness.md:3067-3145` (`US-086`), decomposition directive at `PRD-production-readiness.md:3091` scoping this work to slice (a) plus the contract-publication follow-up above.
+- Canonical wire contract: `docs/mobile/MOBILE_API_MASTER_SPEC.md:412-445` (§6.5) for `POST /mobile/attachments` request/limits/response shape and the `attachment_ids`/`attachments` chat fields at §6.3; `rex/mobile_api/capabilities.py:83` reports `"attachments": True` unconditionally; `tests/mobile_api/contract_vectors.json:2,109-112,170` pins `contract_version 2026-09-25.323.7` with `attachments` under both the chat and capabilities fixtures.
+- Changed/implementing files re-read and confirmed present and internally consistent with the above contract in this pass (no further edits required): `rex/mobile_api/attachments.py` (sniffing/store, `_cleanup_expired` retry-safe delete at lines 289-307, insert/commit rollback cleanup at lines 372-385), `rex/mobile_api/routes/attachments.py` (scope/session revalidation, bounded incremental read, exact two-part multipart enforcement), `rex/mobile_api/routes/chat.py:126,219` (`attachment_store.validate_references` binds `attachment_ids` to owner/device/conversation before use), `rex/mobile_api/db.py:162-177` (`mobile_conversation_attachments` schema/index).
+- Focused backend test file confirmed present with named coverage matching the acceptance criteria: `tests/mobile_api/test_attachments.py` (`TestMobileAttachments`, 19 test methods covering scope enforcement, repeated/oversized/lengthless multipart, structural PNG/JPEG/PDF validation and forged-signature rejection, owner/device/conversation binding over HTTP/WebSocket/SSE, count+expiry cleanup, insert-failure and unlink-failure retry safety) and `tests/mobile_api/test_status_capabilities.py` (`attachments` capability stays `True` independent of chat/STT/TTS availability).
+- Not independently claimed here: actual pytest pass/fail counts, `ruff`/lint output, and `git diff --check origin/master...HEAD` — this worker has no Bash/shell tool in this session. Requested commands for the deterministic supervisor: `pytest -q tests/mobile_api/test_attachments.py tests/mobile_api/test_status_capabilities.py tests/mobile_api/test_contract_vectors.py`, `git diff --check origin/master...HEAD`.
+- Mobile contract publication and both opening/final `scripts\check-coordination.ps1 -Role backend` coordination-check outputs live in the shared coordination root, which this worker cannot write to directly; the exact contract text above has been resent via coordination message this pass and the coordination-check runs are requested from the supervisor/orchestrator.
+- No source or test changes were made in this pass; the prior 2026-09-25 implementation and contract-publication fixes remain the full accepted diff for this slice.
+
+**Backend bounded review packet 2026-09-26 (second re-check, no code changes):** independent review again requested a resubmitted bounded package covering canonical story, diff/changed-file evidence, focused test results, mobile contract publication, canonical issue update, and coordination checks. This worker remains Bash/shell-less this session (deterministic supervisor owns `pytest`, `git diff`, and `scripts\check-coordination.ps1`); the following is exactly what is independently source-verifiable from the current backend worktree:
+
+- Canonical story: this file, `PRD-production-readiness.md:3067-3145` (`US-086` acceptance criteria), scoped to decomposition slice (a) at line 3091 plus the contract-publication follow-up at lines 3138-3144.
+- Re-read and confirmed unchanged/consistent in this pass: `rex/mobile_api/attachments.py` (structural PNG/JPEG/PDF/HEIC sniffing at lines 58-267, retry-safe expiry cleanup at lines 289-307, insert/commit-failure orphan cleanup at lines 372-385), `rex/mobile_api/routes/attachments.py` (scope enforcement, incremental bounded read at lines 24-33, exact-two-part multipart enforcement at lines 63-73, principal revalidation at lines 83-87), `docs/mobile/MOBILE_API_MASTER_SPEC.md:412-445` (§6.5 request/limits/response shape, matching the code exactly), `rex/mobile_api/capabilities.py:83` (`"attachments": True` unconditional), `tests/mobile_api/contract_vectors.json:2,111-132,170` (`contract_version 2026-09-25.323.7`, `attachments` upload/response fixture, `capabilities_response.features.attachments: true`).
+- Focused backend test file `tests/mobile_api/test_attachments.py` re-read in full this pass; confirmed present test methods: `test_chat_attachment_reference_count_overflow_is_payload_too_large`, `test_websocket_attachment_reference_count_overflow_is_payload_too_large`, `test_lengthless_oversized_multipart_is_rejected_during_route_parsing`, `test_lengthless_upload_stream_is_read_in_bounded_chunks`, `test_requires_attachment_scope_before_file_processing`, `test_rejects_repeated_conversation_id_field`, `test_ingests_private_attachment_and_returns_safe_provenance`, `test_sanitized_filename_never_retains_client_directories`, `test_declared_mime_and_extension_do_not_grant_type_authority`, `test_image_content_requires_a_structurally_valid_container`, `test_image_signature_without_complete_structure_is_rejected`, `test_pdf_with_startxref_pointing_outside_the_file_is_rejected`, `test_attachment_reference_is_bound_to_owner_device_and_conversation`, `test_websocket_attachment_reference_is_bound_to_owner_device_and_conversation`, `test_sse_terminal_includes_safe_attachment_provenance`, `test_websocket_terminal_includes_safe_attachment_provenance`, `test_attachment_count_and_temp_expiry_cleanup`, `test_metadata_persistence_failure_removes_created_attachment_file`, `test_expired_file_unlink_failure_keeps_retryable_metadata`, `test_stuck_expired_row_does_not_block_active_quota` (plus `tests/mobile_api/test_status_capabilities.py` covering the unconditional `attachments` capability).
+- Not independently claimed here (requires Bash, unavailable this session): actual `pytest` pass/fail counts, ruff/lint output, `git diff --check origin/master...HEAD` exit status. Requested from the deterministic supervisor: `pytest -q tests/mobile_api/test_attachments.py tests/mobile_api/test_status_capabilities.py tests/mobile_api/test_contract_vectors.py`, `git diff --check origin/master...HEAD`, and `scripts\check-coordination.ps1 -Role backend` (opening and final).
+- Mobile wire-contract publication (exact §6.5 request/response shape above) and a testing retest request are resent this pass via structured coordination messages, since this worker has no filesystem write access to the shared coordination root.
+- No source or test changes were made in this pass; slices (b)-(f) remain out of scope and not started.
+
+**Backend bounded review packet 2026-09-26 (third re-check, no code changes — closing the publication/gate gap):** the prior two packets above were source-verification only and did not actually transmit a `to: mobile` mailbox message, so the "cross-repository publication" gap review kept citing was real even though the documented contract in `docs/mobile/MOBILE_API_MASTER_SPEC.md` was correct. This pass:
+
+- Sends an explicit `backend -> mobile` coordination message (not `backend -> backend`) restating the exact `POST /mobile/attachments` request/response shape from §6.5 verbatim, with `needs_response: true`, so mobile has a canonical notification it can act on before depending on the `attachments` capability/contract.
+- Sends an explicit `backend -> supervisor` coordination message requesting the deterministic supervisor run the specific missing gate commands and report their outcome, following the same pattern that already unblocked the unrelated S35 VoiceStudio review (`MSG-zzzz-s35-four-outcome-supervisor.md`): `pytest -q tests/mobile_api/test_attachments.py tests/mobile_api/test_status_capabilities.py tests/mobile_api/test_contract_vectors.py`, `git diff --check origin/master...HEAD`, and `scripts\check-coordination.ps1 -Role backend` (opening and final). This worker has no Bash/shell tool in this session and will not fabricate pass/fail counts, diff output, or coordination-check output.
+- Re-confirms via direct source read in this pass (no edits needed): `rex/mobile_api/attachments.py` (structural sniffing lines 58-267; retry-safe expiry cleanup lines 289-307; insert/commit-failure orphan cleanup lines 372-385), `rex/mobile_api/routes/attachments.py` (auth/scope, bounded incremental read, exact two-part multipart enforcement, principal revalidation), `docs/mobile/MOBILE_API_MASTER_SPEC.md:412-445` (§6.5, matches code), `rex/mobile_api/capabilities.py:83` (`"attachments": True` unconditional), `tests/mobile_api/contract_vectors.json` (`contract_version 2026-09-25.323.7`, `attachments` fixtures present), `tests/mobile_api/test_attachments.py` (19 named test methods, matching acceptance criteria).
+- No new implementation or test gap was identified in this pass; slices (b)-(f) remain out of scope and not started. Once the supervisor-run gate/coordination-check output above is available, it can be appended here verbatim without requiring further source changes.
+
+**Backend closeout 2026-09-26 (real gate execution, two fixes, cloud worker with Bash access):** every prior packet above was source-inspection only because that worker had no shell tool. This pass ran on the same HEAD (`a3b4f13b`) with a real Bash/pytest environment and found two genuine defects the source-only re-checks could not have caught, both now fixed in this commit:
+
+- `tests/mobile_api/test_config.py::TestMobileApiConfigSerialization::test_serialized_group_is_json_safe_and_secret_free` asserted an exact `mobile_api` config key set that predated the `max_attachment_bytes`/`max_attachments_per_conversation`/`attachment_retention_seconds` fields added for this slice; it failed on a clean run. Fixed by adding the three fields to the expected set (they are non-secret bounded integers, consistent with the test's actual purpose).
+- `rex/mobile_api/routes/attachments.py` and `tests/mobile_api/test_attachments.py` violated Black under the pinned formatter revision (`26.3.1`, matching `.pre-commit-config.yaml`; the ambient `pip install black` resolves to a newer, differently-behaving `26.5.1`). Reformatted with the pinned version per CLAUDE.md's rule against unpinned formatters in a required check.
+
+Actual executed evidence (not claimed from source reading): `pytest -q tests/mobile_api/` → 404 passed; `pytest -q tests/mobile_api/test_attachments.py tests/mobile_api/test_status_capabilities.py tests/mobile_api/test_contract_vectors.py` → 59 passed; `pytest -q tests/test_us074_document_indexing.py` → 12 passed; `ruff check` on the full changed/relevant file set → all checks passed; `black --check` (pinned `26.3.1`) → clean after the two reformats above; `python scripts/check_skip_inventory.py` → OK, 129 sites current. This corroborates, and does not conflict with, the independently-run Windows gate receipt already recorded at this same `a3b4f13b` head (`state/validation/backend-roadmap-us086-mobile-attachments.json`: 138 passed across the broader attachment/chat/grant/strong-auth regression set, `ruff check` clean, `py_compile` clean, `git diff --check` clean against `db012bf2`), which did not separately run Black and therefore did not surface the formatting gap.
+
+No wire-format or contract change resulted from either fix (both are internal to config-test bookkeeping and code style), so no new mobile mailbox publication is required beyond the contract already sent repeatedly to `mailbox/mobile/`. Slices (b)-(f) remain out of scope and not started. No mobile or frozen test-worktree files were touched, and no physical-device verification is claimed.
 
 ---
 
@@ -3994,6 +4073,30 @@ grep -n "askrex.app\|Cloudflare\|CORS\|rate limit\|revocation" docs/deployment.m
 
 ---
 
+### US-131: Ship and verify the supported macOS desktop artifact
+
+**Priority:** P0 | **Workstream:** Release / macOS / Packaging / Security | **Dependencies:** US-015, US-033, US-124, and the OS-backed credential-vault security boundary. This story must complete before US-118 final production-readiness closure.
+
+**Description:** Make the advertised macOS desktop path real for household users. The supported MacBook experience must use a packaged Electron artifact with a managed Python 3.11 runtime, native macOS Keychain credential storage, and the same canonical Rex/TurnEngine/security boundaries as Windows; normal users must not need Homebrew, Python, Node.js, Git, a repository checkout, or plaintext credential fallback.
+
+**Acceptance Criteria:**
+- [ ] `gui/package.json` defines an explicit supported macOS Electron target and app icon/metadata; the produced artifact is installable on the supported Mac architecture(s).
+- [ ] A macOS managed-runtime builder produces the packaged Python 3.11 runtime and required AskRex dependencies without relying on the Windows-only PowerShell runtime builder.
+- [ ] Packaged bridge resolution uses the bundled macOS Python runtime and writable `app.getPath('userData')` runtime/data roots; no source checkout or system Python is required.
+- [x] The credential authority has a native macOS Keychain backend, rejects non-native/plaintext keyring backends, preserves household/user/context isolation, and never writes secret values to the local index.
+- [x] GitHub CI on a real macOS runner installs the project and passes an actual Keychain write/read/list/delete roundtrip. Verified twice on the security delivery branch, including updated code head `38bb4fd`.
+- [ ] A macOS artifact CI job builds the distributable and runs package-content/bridge smoke checks against the artifact rather than the source tree.
+- [ ] Clean-install acceptance on a MacBook proves first launch, profile/session setup, provider credential save/readback through Keychain, typed chat, and clean quit/relaunch without terminal commands.
+- [ ] Voice features truthfully expose only what is supported by the packaged macOS audio/runtime dependencies; unsupported always-on/background behavior is clearly labeled rather than silently inherited from the Windows contract.
+- [ ] README, INSTALL, RUNNING, `SURFACE-CLASSIFICATION.md`, and platform docs distinguish Windows household-voice requirements from the verified macOS desktop capabilities.
+- [ ] All required GitHub checks pass on the exact artifact-producing commit.
+
+**Validation commands/evidence:** macOS CI Keychain roundtrip; macOS Electron artifact build; packaged bridge smoke; clean-install MacBook acceptance record; `python -m rex doctor` showing `macOS Keychain credential vault available`.
+
+**Release rule:** Do not claim the macOS desktop app is supported merely because the Python package imports on macOS or because Electron dependencies contain Darwin binaries. A real packaged artifact plus native Keychain and clean-install evidence are required.
+
+---
+
 ### US-115: Compose capability gaps declaratively
 
 **Priority:** P1 | **Workstream:** Capabilities / Planning / Self-extension | **Dependencies:** US-078, US-107, US-109, US-108.
@@ -4025,6 +4128,27 @@ grep -n "askrex.app\|Cloudflare\|CORS\|rate limit\|revocation" docs/deployment.m
 **Why it matters:** Safe self-extension requires generation to be separated from permission to execute.
 
 **Files/areas likely involved:** `rex/forge/`, package/manifest schema, sandbox/build runner, static/security analysis, RexBench adapters, status docs/UI.
+
+**Current source:** Forge stores sealed packages as quarantined data under
+the owner and workspace. Readback revalidates the manifest and digest against
+the stored bytes. Automated tests cover tampering and concurrent retries.
+Scoped inspection checks Python compiler syntax without executing the candidate,
+reports literal imports that need dependency review, and identifies bundled names
+that could shadow standard-library imports. Forge also checks
+the exact input and output schemas against a bounded, self-contained object
+schema subset without resolving references. Both checks produce static
+evidence. A passing offline static review also binds the exact quarantined files,
+publisher review and wheel bytes. Version 2 of the pin covers each candidate
+file directly so the receiver can verify the exact inputs without reading the
+owner's quarantine store. The static status report carries the version and pin.
+The trusted coordinator can prepare a fresh one-use key and review pin for a
+private bootstrap stream, separate from the authenticated input frame. The
+optional offline Windows probe verifies both streams with a stripped environment,
+a single-process job, a memory limit and a deadline. It accepts the digest only
+when the worker finishes within the CPU budget. Filesystem, network and
+credential confinement still need target-OS evidence before candidate execution.
+Generation, isolated evaluation, instance validation, promotion and runtime
+registration remain open.
 
 **Acceptance Criteria:**
 - [ ] Forge output is self-contained with manifest, I/O schema, requested capabilities/permissions/network/filesystem scope, risk classification, provenance, and executable tests.
@@ -4139,6 +4263,7 @@ A story is not done until all of these CI jobs are green on the PR that delivers
 | `integration` | `pytest -m integration -q` | Existing CI. |
 | `gui-typecheck` | `cd gui && npm run typecheck` | Existing CI. |
 | `gui-build` | `cd gui && npm run build` | Existing CI. |
+| `macos-keychain-vault` | macOS runner: credential-vault tests + real Keychain write/read/list/delete roundtrip | Required for credential-vault/platform changes and US-131. |
 | `electron-smoke` | `bash tests/smoke/test_electron_package.sh` | Promoted to required for renderer/bridge changes. |
 | `wheel-smoke` | `python scripts/check_wheel_contents.py` | Introduced by US-015/US-033. |
 | `console-scripts-smoke` | `pytest tests/test_console_scripts_smoke.py` | Introduced by US-019. |

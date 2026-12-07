@@ -18,12 +18,34 @@ interface ArtifactSmokeResult {
 
 interface FirstRunArtifactSmokeResult {
   ok: boolean
+  setup_layout: boolean
   setup_ui: boolean
   preauth_ipc: boolean
   setup_completed: boolean
   authenticated_ipc: boolean
   background_voice_enabled: boolean
   error?: string
+}
+
+async function checkInstalledRenderer(contents: Electron.WebContents): Promise<void> {
+  if (app.commandLine.hasSwitch('no-sandbox')) {
+    throw new Error('The installed smoke requires Chromium sandboxing')
+  }
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    const rendererPid = contents.getOSProcessId()
+    const renderer = app.getAppMetrics().find(({ pid }) => pid === rendererPid)
+    if (renderer?.sandboxed !== true) {
+      throw new Error('The installed renderer is missing OS sandboxing')
+    }
+  }
+  const isolated: unknown = await contents.executeJavaScript(`(() => {
+    return typeof window.process === 'undefined' &&
+      typeof window.require === 'undefined' &&
+      typeof window.electron === 'undefined' &&
+      typeof window.rex?.ipcRenderer === 'undefined' &&
+      typeof window.rex?.invoke === 'undefined';
+  })()`)
+  if (isolated !== true) throw new Error('The installed renderer exposes privileged globals')
 }
 
 export function runInstalledFirstRunSmoke(mainWindow: BrowserWindow): boolean {
@@ -39,9 +61,10 @@ export function runInstalledFirstRunSmoke(mainWindow: BrowserWindow): boolean {
     app.quit()
   }
 
-  mainWindow.webContents.once('did-finish-load', () => {
-    void mainWindow.webContents
-      .executeJavaScript(`(async () => {
+  const contents = mainWindow.webContents
+  contents.once('did-finish-load', () => {
+    void checkInstalledRenderer(contents)
+      .then(() => contents.executeJavaScript(`(async () => {
         const api = window.rex;
         if (!api || typeof api.getSetupStatus !== 'function' ||
             typeof api.completeSetup !== 'function') {
@@ -71,6 +94,20 @@ export function runInstalledFirstRunSmoke(mainWindow: BrowserWindow): boolean {
         const preauthIpc = preauthMethods.every((name) => typeof api[name] === 'function');
         if (!initialStatus.needs_setup || !setupUi || !preauthIpc) {
           throw new Error('Fresh install did not expose the first-run setup surface');
+        }
+
+        const card = document.querySelector('.rounded-2xl');
+        const input = document.querySelector('input[autocomplete="username"]');
+        const nextButton = Array.from(document.querySelectorAll('button')).find(
+          (node) => node.textContent?.trim().startsWith('Next')
+        );
+        const padded = (node, minimum) => node &&
+          parseFloat(getComputedStyle(node).paddingTop) >= minimum;
+        const setupLayout = Boolean(padded(card, 24) && padded(input, 8) &&
+          padded(nextButton, 8) && Math.round(input.getBoundingClientRect().height) >= 36 &&
+          Math.round(nextButton.getBoundingClientRect().height) >= 36);
+        if (!setupLayout) {
+          throw new Error('First-run layout lost card or control spacing');
         }
 
         const wakeInventory = await api.listWakeWords();
@@ -117,18 +154,20 @@ export function runInstalledFirstRunSmoke(mainWindow: BrowserWindow): boolean {
           authenticatedStatus &&
           typeof authenticatedStatus.status === 'string';
         return {
-          ok: setupUi && preauthIpc && completed.ok && authenticatedIpc,
+          ok: setupUi && setupLayout && preauthIpc && completed.ok && authenticatedIpc,
+          setup_layout: setupLayout,
           setup_ui: setupUi,
           preauth_ipc: preauthIpc,
           setup_completed: completed.ok,
           authenticated_ipc: authenticatedIpc,
           background_voice_enabled: false
         };
-      })()`)
+      })()`))
       .then((result: FirstRunArtifactSmokeResult) => finish(result))
       .catch((error: unknown) =>
         finish({
           ok: false,
+          setup_layout: false,
           setup_ui: false,
           preauth_ipc: false,
           setup_completed: false,
@@ -155,9 +194,10 @@ export function runInstalledArtifactSmoke(mainWindow: BrowserWindow): boolean {
     app.quit()
   }
 
-  mainWindow.webContents.once('did-finish-load', () => {
-    void mainWindow.webContents
-      .executeJavaScript(`(async () => {
+  const contents = mainWindow.webContents
+  contents.once('did-finish-load', () => {
+    void checkInstalledRenderer(contents)
+      .then(() => contents.executeJavaScript(`(async () => {
         const api = window.rex;
         if (!api || typeof api.getVersionInfo !== 'function' ||
             typeof api.sendChat !== 'function' || typeof api.getMemories !== 'function') {
@@ -273,7 +313,7 @@ export function runInstalledArtifactSmoke(mainWindow: BrowserWindow): boolean {
           settings_section_failure: settingsSectionFailure,
           openclaw_settings_failure: openclawSettingsFailure
         };
-      })()`)
+      })()`))
       .then((result: ArtifactSmokeResult) => finish(result))
       .catch((error: unknown) =>
         finish({

@@ -159,6 +159,24 @@ def migrate_users_db(db_path: Path | str) -> None:
             ON mobile_message_requests(created_at)
             """)
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS mobile_conversation_attachments (
+                attachment_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                storage_name TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+            """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_mobile_conversation_attachments_owner
+            ON mobile_conversation_attachments(user_id, device_id, conversation_id, expires_at)
+            """)
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS mobile_pairing_authority (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 desktop_id TEXT UNIQUE NOT NULL,
@@ -367,6 +385,67 @@ def migrate_users_db(db_path: Path | str) -> None:
             CREATE INDEX IF NOT EXISTS idx_mobile_strong_auth_challenges_binding
             ON mobile_strong_auth_challenges(session_id, device_id, grant_id, action_hash)
             """)
+        # Key-bound user presence (strong-auth v2). Challenges record the
+        # presence key and enrollment version they were issued for; legacy
+        # rows keep NULL and are rejected at verification.
+        strong_auth_migrations = {
+            "presence_key_id": "TEXT NULL",
+            "presence_enrollment_version": "INTEGER NULL",
+            "presence_policy_version": "TEXT NULL",
+        }
+        strong_auth_columns = _table_columns(conn, "mobile_strong_auth_challenges")
+        for column, definition in strong_auth_migrations.items():
+            if column not in strong_auth_columns:
+                conn.execute(
+                    f"ALTER TABLE mobile_strong_auth_challenges ADD COLUMN {column} {definition}"
+                )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS mobile_presence_enrollment_challenges (
+                challenge_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                grant_id TEXT NOT NULL,
+                grant_version INTEGER NOT NULL,
+                desktop_id TEXT NOT NULL,
+                nonce_b64 TEXT NOT NULL,
+                policy_version TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                used_at TEXT NULL
+            )
+            """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS mobile_presence_keys (
+                enrollment_id TEXT PRIMARY KEY,
+                key_id TEXT NOT NULL UNIQUE,
+                device_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                desktop_id TEXT NOT NULL,
+                grant_id TEXT NOT NULL,
+                grant_version INTEGER NOT NULL,
+                public_key_b64 TEXT NOT NULL,
+                role TEXT NOT NULL CHECK (role = 'presence'),
+                policy_version TEXT NOT NULL,
+                status TEXT NOT NULL
+                    CHECK (status IN ('pending', 'active', 'rotated', 'revoked',
+                                      'denied', 'superseded')),
+                enrollment_version INTEGER NULL,
+                created_at TEXT NOT NULL,
+                decided_at TEXT NULL,
+                decided_by TEXT NULL,
+                reason TEXT NULL,
+                FOREIGN KEY (device_id) REFERENCES mobile_paired_devices(device_id)
+            )
+            """)
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_mobile_presence_one_active
+            ON mobile_presence_keys(device_id) WHERE status = 'active'
+            """)
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_mobile_presence_one_pending
+            ON mobile_presence_keys(device_id) WHERE status = 'pending'
+            """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS mobile_strong_auth_audit (
                 event_id TEXT PRIMARY KEY,
@@ -400,6 +479,49 @@ def migrate_users_db(db_path: Path | str) -> None:
                 created_at TEXT NOT NULL,
                 detail TEXT NULL
             )
+            """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS mobile_device_capability_requests (
+                request_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                grant_id TEXT NOT NULL,
+                desktop_id TEXT NOT NULL,
+                capability_id TEXT NOT NULL,
+                skill_id TEXT NOT NULL,
+                purpose TEXT NOT NULL,
+                access_mode TEXT NOT NULL CHECK (access_mode IN ('once', 'foreground_session')),
+                duration_seconds INTEGER NOT NULL CHECK (duration_seconds BETWEEN 1 AND 60),
+                parameters_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                state TEXT NOT NULL
+                    CHECK (state IN ('pending', 'completed', 'consumed', 'expired', 'cancelled')),
+                result_status TEXT NULL,
+                result_value TEXT NULL,
+                completed_at TEXT NULL
+            )
+            """)
+        if "requester_run_id" not in _table_columns(conn, "mobile_device_capability_requests"):
+            conn.execute(
+                "ALTER TABLE mobile_device_capability_requests ADD COLUMN requester_run_id TEXT NULL"
+            )
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_mobile_device_capability_pending
+            ON mobile_device_capability_requests(user_id, device_id, state, created_at)
+            """)
+        conn.execute("""
+            CREATE TRIGGER IF NOT EXISTS cancel_capability_requests_on_grant_revocation
+            AFTER UPDATE OF revoked_at ON mobile_device_grants
+            WHEN OLD.revoked_at IS NULL AND NEW.revoked_at IS NOT NULL
+            BEGIN
+                UPDATE mobile_device_capability_requests
+                SET state = 'cancelled', result_status = NULL, result_value = NULL,
+                    completed_at = NEW.revoked_at
+                WHERE user_id = NEW.user_id AND device_id = NEW.device_id
+                    AND grant_id = NEW.grant_id AND desktop_id = NEW.desktop_id
+                    AND state IN ('pending', 'completed');
+            END
             """)
         conn.execute("COMMIT")
     except BaseException:

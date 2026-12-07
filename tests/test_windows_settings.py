@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from subprocess import TimeoutExpired
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -60,6 +61,15 @@ class TestPlatformGuard:
 
 
 class TestGetVolume:
+    @pytest.mark.parametrize("output", ["", "101", "diagnostic 0"])
+    def test_unusable_readback_does_not_report_a_volume(self, output: str) -> None:
+        with (
+            patch.object(_mod, "_IS_WINDOWS", True),
+            patch("subprocess.run", return_value=_ps_result(output)),
+        ):
+            result = get_volume()
+        assert "volume" not in result and "error" in result
+
     def test_returns_volume(self) -> None:
         with (
             patch.object(_mod, "_IS_WINDOWS", True),
@@ -78,6 +88,15 @@ class TestGetVolume:
             get_volume()
         call_args = mock_run.call_args[0][0]
         assert "powershell" in call_args[0].lower()
+        declarations, commands = call_args[-1].split('"@', 1)
+        assert declarations.index("GetChannelCount") < declarations.index("SetMasterVolumeLevel(")
+        assert declarations.index("SetMasterVolumeLevelScalar") < declarations.index(
+            "GetMasterVolumeLevel("
+        )
+        assert declarations.index("GetMasterVolumeLevel(") < declarations.index(
+            "GetMasterVolumeLevelScalar"
+        )
+        assert "SetMasterVolume" not in commands and "SetChannelVolume" not in commands
 
     def test_subprocess_error_returns_error_dict(self) -> None:
         with (
@@ -95,6 +114,23 @@ class TestGetVolume:
 
 
 class TestSetVolume:
+    @pytest.mark.parametrize("output", ["", "-1", "diagnostic 42"])
+    def test_unusable_readback_cannot_verify_a_write(self, output: str) -> None:
+        from rex.tools.dispatcher import ToolDispatcher
+        from rex.tools.registry import get_default_registry
+
+        with (
+            patch.object(_mod, "_IS_WINDOWS", True),
+            patch("subprocess.run", return_value=_ps_result(output)) as run,
+        ):
+            result = ToolDispatcher(get_default_registry()).dispatch(
+                "set_volume",
+                {"level": 42},
+                {"user_id": "owner", "granted_permissions": {"computer_control"}},
+            )
+        assert run.call_count == 1
+        assert result.status == "attempted_unverified" and not result.success
+
     def test_requires_confirmation_by_default(self) -> None:
         with patch.object(_mod, "_IS_WINDOWS", True):
             result = set_volume(level=60, config=_config(require_confirm=True))
@@ -146,6 +182,14 @@ class TestSetVolume:
             mock_run.return_value = _ps_result("", returncode=1)
             result = set_volume(level=50, confirmed=True)
         assert "error" in result
+
+    def test_write_timeout_leaves_volume_outcome_unverified(self) -> None:
+        with (
+            patch.object(_mod, "_IS_WINDOWS", True),
+            patch("subprocess.run", side_effect=TimeoutExpired("powershell", 10)),
+        ):
+            result = set_volume(level=50, confirmed=True)
+        assert result["status"] == "attempted_unverified"
 
 
 # ---------------------------------------------------------------------------

@@ -1,10 +1,16 @@
 """One-time, action-bound strong authentication for privileged mobile actions (S8).
 
 The server issues a short-lived challenge for one exact canonical action.  The
-paired device signs a domain-separated transcript with its enrolled P-256 key.
-Successful verification creates a second short-lived approval identifier that
-is consumed atomically by the exact action.  Neither a recent biometric
- timestamp nor a reusable session flag can authorize another action.
+paired device signs a domain-separated transcript with its enrolled
+*presence* key (strong-auth v2): a separate P-256 key whose private-key use
+requires user presence on the device, registered through trusted enrollment
+(``rex.mobile_api.presence``).  The pairing key is never accepted here, so a
+prompt-free pairing signature cannot approve an action.  Successful
+verification creates a second short-lived approval identifier that is
+consumed atomically by the exact action, and only while the same presence key
+and enrollment version remain active.  Neither a recent biometric timestamp
+nor a reusable session flag can authorize another action.  Legacy v1
+challenges (no presence key) are rejected; there is no compatibility switch.
 """
 
 from __future__ import annotations
@@ -17,22 +23,27 @@ import math
 import secrets
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
 from rex.ha.mutation_service import HARisk, classify_ha_risk
-from rex.mobile_api.authorization import require_scope
+from rex.mobile_api.authorization import (
+    GrantAuthorizationError,
+    require_scope,
+    resolve_session_grant,
+)
 from rex.mobile_api.db import connect
 from rex.mobile_api.device_proof import ProofError, verify_proof
+from rex.mobile_api.presence import PRESENCE_ROLE, load_active_presence_key
 
 logger = logging.getLogger(__name__)
 
-STRONG_AUTH_DOMAIN = b"AskRex-Strong-Auth-v1"
+STRONG_AUTH_DOMAIN = b"AskRex-Strong-Auth-v2"
 STRONG_AUTH_TRANSCRIPT_TYPE = "askrex-strong-auth-proof"
-STRONG_AUTH_TRANSCRIPT_VERSION = 1
+STRONG_AUTH_TRANSCRIPT_VERSION = 2
 CHALLENGE_TTL_SECONDS = 90
 APPROVAL_TTL_SECONDS = 45
 _MAX_ACTION_BYTES = 32 * 1024
@@ -76,6 +87,9 @@ class StrongAuthChallenge:
     grant_id: str
     grant_version: int
     expires_at: str
+    presence_key_id: str | None = None
+    presence_enrollment_version: int | None = None
+    presence_policy_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -254,12 +268,27 @@ def public_challenge_payload(challenge: StrongAuthChallenge) -> dict[str, Any]:
         "grant_id": challenge.grant_id,
         "grant_version": challenge.grant_version,
         "expires_at": challenge.expires_at,
+        "presence_key_id": challenge.presence_key_id,
+        "presence_enrollment_version": challenge.presence_enrollment_version,
+        "presence_policy_version": challenge.presence_policy_version,
+        "key_role": PRESENCE_ROLE,
         "transcript_type": STRONG_AUTH_TRANSCRIPT_TYPE,
         "transcript_version": STRONG_AUTH_TRANSCRIPT_VERSION,
     }
 
 
 def canonical_strong_auth_transcript(challenge: StrongAuthChallenge) -> bytes:
+    """Exact v2 bytes the enrolled presence key signs.
+
+    Raises ``StrongAuthError`` for a legacy challenge without a presence key,
+    so no code path can build a v2 transcript that a pairing key could sign.
+    """
+    if (
+        not challenge.presence_key_id
+        or challenge.presence_enrollment_version is None
+        or not challenge.presence_policy_version
+    ):
+        raise StrongAuthError("legacy_proof", "This approval request uses a retired protocol.")
     payload = {
         "typ": STRONG_AUTH_TRANSCRIPT_TYPE,
         "v": STRONG_AUTH_TRANSCRIPT_VERSION,
@@ -276,6 +305,10 @@ def canonical_strong_auth_transcript(challenge: StrongAuthChallenge) -> bytes:
         "grant_id": challenge.grant_id,
         "grant_version": challenge.grant_version,
         "expires_at": challenge.expires_at,
+        "presence_key_id": challenge.presence_key_id,
+        "presence_enrollment_version": challenge.presence_enrollment_version,
+        "presence_policy_version": challenge.presence_policy_version,
+        "key_role": PRESENCE_ROLE,
     }
     body = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
         "utf-8"
@@ -378,39 +411,34 @@ class StrongAuthAuthority:
         )
 
     @staticmethod
-    def _load_active_binding(conn: Any, principal: PrincipalBinding, now: datetime) -> Any:
+    def _load_active_binding(conn: Any, principal: PrincipalBinding, now: datetime) -> None:
         device_id, grant_id, desktop_id, grant_version = StrongAuthAuthority._require_paired(
             principal
         )
-        row = conn.execute(
-            """
-            SELECT d.public_key_b64, d.revoked_at AS device_revoked_at,
-                   g.revoked_at AS grant_revoked_at, g.expires_at, g.scopes_json,
-                   g.version, g.desktop_id, g.user_id, g.device_id
-            FROM mobile_paired_devices d
-            JOIN mobile_device_grants g ON g.device_id = d.device_id
-            WHERE d.device_id = ? AND d.desktop_id = ? AND d.user_id = ?
-              AND g.grant_id = ? AND g.desktop_id = ? AND g.user_id = ?
-            """,
-            (device_id, desktop_id, principal.user_id, grant_id, desktop_id, principal.user_id),
+        session = conn.execute(
+            "SELECT * FROM mobile_sessions WHERE session_id = ? AND user_id = ?",
+            (principal.session_id, principal.user_id),
         ).fetchone()
-        if (
-            row is None
-            or row["device_revoked_at"] is not None
-            or row["grant_revoked_at"] is not None
-        ):
-            raise StrongAuthError("binding_revoked", "The paired device grant is no longer valid.")
-        if int(row["version"]) != grant_version or str(row["device_id"]) != device_id:
-            raise StrongAuthError("binding_changed", "The paired device grant has changed.")
+        if session is None or session["revoked_at"] is not None:
+            raise StrongAuthError("binding_revoked", "The paired session is no longer valid.")
         try:
-            if now >= _parse_time(str(row["expires_at"])):
-                raise StrongAuthError("binding_expired", "The paired device grant has expired.")
-            scopes = frozenset(json.loads(str(row["scopes_json"])))
-        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            if now >= _parse_time(str(session["expires_at"])):
+                raise StrongAuthError("binding_expired", "The paired session has expired.")
+            grant = resolve_session_grant(conn, session, now=now)
+        except GrantAuthorizationError as exc:
+            raise StrongAuthError(
+                "binding_revoked", "The paired device grant is no longer valid."
+            ) from exc
+        except (ValueError, TypeError) as exc:
             raise StrongAuthError("binding_invalid", "The paired device grant is invalid.") from exc
-        if scopes != principal.scopes:
+        if grant is None or (
+            grant.device_id,
+            grant.grant_id,
+            grant.desktop_id,
+            grant.version,
+            frozenset(grant.scopes),
+        ) != (device_id, grant_id, desktop_id, grant_version, principal.scopes):
             raise StrongAuthError("binding_changed", "The paired device grant has changed.")
-        return row
 
     def create_challenge(
         self,
@@ -470,13 +498,27 @@ class StrongAuthAuthority:
         try:
             conn.execute("BEGIN IMMEDIATE")
             self._load_active_binding(conn, principal, now)
+            presence = load_active_presence_key(conn, device_id)
+            if presence is None:
+                raise StrongAuthError(
+                    "presence_enrollment_required",
+                    "Set up action approvals on this iPhone and approve it on the desktop "
+                    "before confirming high-risk actions.",
+                )
+            challenge = replace(
+                challenge,
+                presence_key_id=presence.key_id,
+                presence_enrollment_version=presence.enrollment_version,
+                presence_policy_version=presence.policy_version,
+            )
             conn.execute(
                 """
                 INSERT INTO mobile_strong_auth_challenges (
                     challenge_id, session_id, user_id, device_id, grant_id, grant_version,
                     desktop_id, action_name, action_hash, risk_level, required_scope,
-                    nonce_b64, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    nonce_b64, created_at, expires_at, presence_key_id,
+                    presence_enrollment_version, presence_policy_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     challenge.challenge_id,
@@ -493,6 +535,9 @@ class StrongAuthAuthority:
                     challenge.nonce_b64,
                     now.isoformat(),
                     challenge.expires_at,
+                    challenge.presence_key_id,
+                    challenge.presence_enrollment_version,
+                    challenge.presence_policy_version,
                 ),
             )
             self._insert_audit(
@@ -540,7 +585,44 @@ class StrongAuthAuthority:
             grant_id=str(row["grant_id"]),
             grant_version=int(row["grant_version"]),
             expires_at=str(row["expires_at"]),
+            presence_key_id=(
+                str(row["presence_key_id"]) if row["presence_key_id"] is not None else None
+            ),
+            presence_enrollment_version=(
+                int(row["presence_enrollment_version"])
+                if row["presence_enrollment_version"] is not None
+                else None
+            ),
+            presence_policy_version=(
+                str(row["presence_policy_version"])
+                if row["presence_policy_version"] is not None
+                else None
+            ),
         )
+
+    @staticmethod
+    def _require_bound_presence_key(conn: Any, row: Any) -> Any:
+        """The active presence key this challenge was issued for, or deny.
+
+        Legacy rows, rotated, revoked or replaced keys, and enrollment-version
+        changes all fail closed.
+        """
+        key_id = row["presence_key_id"]
+        version = row["presence_enrollment_version"]
+        if key_id is None or version is None:
+            raise StrongAuthError("legacy_proof", "This approval request uses a retired protocol.")
+        presence = load_active_presence_key(conn, str(row["device_id"]))
+        if (
+            presence is None
+            or presence.key_id != str(key_id)
+            or presence.enrollment_version != int(version)
+            or presence.policy_version != str(row["presence_policy_version"])
+        ):
+            raise StrongAuthError(
+                "presence_key_changed",
+                "This iPhone's approval key changed. Start the action again.",
+            )
+        return presence
 
     @staticmethod
     def _require_same_principal(row: Any, principal: PrincipalBinding) -> None:
@@ -601,11 +683,14 @@ class StrongAuthAuthority:
                 raise StrongAuthError(
                     "challenge_expired", "The strong-authentication challenge has expired."
                 )
-            binding = self._load_active_binding(conn, principal, now)
+            self._load_active_binding(conn, principal, now)
+            presence = self._require_bound_presence_key(conn, row)
             challenge = self._challenge_from_row(row)
             try:
+                # Only the enrolled presence key; never the pairing key and
+                # never a key supplied with the request.
                 verify_proof(
-                    public_key_b64=str(binding["public_key_b64"]),
+                    public_key_b64=presence.public_key_b64,
                     signature_b64=signature_b64,
                     transcript=canonical_strong_auth_transcript(challenge),
                 )
@@ -714,6 +799,7 @@ class StrongAuthAuthority:
                     "action_changed", "The approved action does not match this request."
                 )
             self._load_active_binding(conn, principal, now)
+            self._require_bound_presence_key(conn, row)
             updated = conn.execute(
                 """
                 UPDATE mobile_strong_auth_challenges SET consumed_at = ?

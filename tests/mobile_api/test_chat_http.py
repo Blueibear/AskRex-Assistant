@@ -17,6 +17,37 @@ from tests.mobile_api.conftest import (
 )
 
 
+def test_new_text_request_tracks_foreground_without_claiming_a_replay(
+    client, services, fake_chat_service, tmp_path, monkeypatch
+) -> None:
+    from rex.runtime.foreground import ForegroundActivity
+
+    foreground = services.foreground = ForegroundActivity(tmp_path)
+    idle = foreground.capture_idle()
+    assert idle is not None
+    generate = fake_chat_service.generate
+    complete = services.message_store.complete
+
+    def generate_busy(*args, **kwargs):
+        assert foreground.capture_idle() is None
+        return generate(*args, **kwargs)
+
+    def complete_busy(*args, **kwargs):
+        assert foreground.capture_idle() is None
+        return complete(*args, **kwargs)
+
+    monkeypatch.setattr(fake_chat_service, "generate", generate_busy)
+    monkeypatch.setattr(services.message_store, "complete", complete_busy)
+    _, headers = _authed(client)
+    payload = chat_payload()
+    assert client.post("/mobile/chat", json=payload, headers=headers).status_code == 200
+    assert not idle()
+    new_idle = foreground.capture_idle()
+    assert new_idle is not None
+    assert client.post("/mobile/chat", json=payload, headers=headers).status_code == 200
+    assert new_idle()
+
+
 def _authed(client, username: str = "james", password: str = "pw-123456") -> tuple[str, dict]:
     user_id = create_user(username, password)
     tokens = paired_login_tokens(client, username, password)

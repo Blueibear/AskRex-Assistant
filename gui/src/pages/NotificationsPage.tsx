@@ -1,5 +1,4 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { useNavigate } from 'react-router-dom'
 import type { GuiNotification, NotificationPriority } from '../types/ipc'
 import { PageLoadingFallback } from '../components/ui/PageLoadingFallback'
 import { useNotificationsStore } from '../store/notificationsStore'
@@ -130,15 +129,13 @@ interface NotificationDetailPanelProps {
   onClose: () => void
   onMarkRead: (id: string) => void
   onDismiss: (id: string) => void
-  onNavigate: (url: string) => void
 }
 
 function NotificationDetailPanel({
   notification,
   onClose,
   onMarkRead,
-  onDismiss,
-  onNavigate
+  onDismiss
 }: NotificationDetailPanelProps): React.ReactElement {
   const panelRef = useRef<HTMLDivElement>(null)
   const isOpen = notification !== null
@@ -231,17 +228,6 @@ function NotificationDetailPanel({
               </div>
             </div>
             <div className="shrink-0 px-4 py-4 border-t border-border space-y-2">
-              {notification.action_url && notification.action_label && (
-                <button
-                  onClick={() => {
-                    onNavigate(notification.action_url!)
-                    onClose()
-                  }}
-                  className="w-full px-3 py-2 rounded text-sm font-medium bg-accent text-white hover:bg-accent/90 transition-colors"
-                >
-                  {notification.action_label}
-                </button>
-              )}
               <div className="flex gap-2">
                 <button
                   onClick={() => onMarkRead(notification.id)}
@@ -266,10 +252,12 @@ function NotificationDetailPanel({
 }
 
 export function NotificationsPage(): React.ReactElement {
-  const navigate = useNavigate()
   const [notifications, setNotifications] = useState<GuiNotification[]>([])
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
+  // A failed read is shown as unavailable, never as an empty inbox.
+  const [loadFailed, setLoadFailed] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
   const [selected, setSelected] = useState<GuiNotification | null>(null)
   const fetchUnreadCount = useNotificationsStore((state) => state.fetchUnreadCount)
 
@@ -279,8 +267,11 @@ export function NotificationsPage(): React.ReactElement {
     try {
       const data = await window.rex.getNotifications()
       setNotifications(data)
+      setLoadFailed(false)
     } catch {
-      // Keep previous state on error
+      setNotifications([])
+      setSelected(null)
+      setLoadFailed(true)
     } finally {
       setLoading(false)
       setRefreshing(false)
@@ -291,32 +282,47 @@ export function NotificationsPage(): React.ReactElement {
     void loadNotifications(false)
   }, [loadNotifications])
 
+  // Apply only the record the backend read back after storing the change.
+  function applyStored(stored: GuiNotification): void {
+    setNotifications((prev) => prev.map((n) => (n.id === stored.id ? stored : n)))
+    setSelected((prev) => (prev?.id === stored.id ? stored : prev))
+  }
+
   async function handleMarkRead(id: string): Promise<void> {
-    await window.rex.markNotificationRead(id)
-    const now = new Date().toISOString()
-    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read_at: now } : n)))
-    setSelected((prev) => (prev?.id === id ? { ...prev, read_at: now } : prev))
+    setActionError(null)
+    try {
+      applyStored(await window.rex.markNotificationRead(id))
+    } catch {
+      setActionError('Rex could not mark that notification as read.')
+    }
     void fetchUnreadCount()
   }
 
+  // The inbox has no separate dismissed state: dismissing records the read.
   async function handleDismiss(id: string): Promise<void> {
-    await window.rex.dismissNotification(id)
-    const now = new Date().toISOString()
-    setNotifications((prev) =>
-      prev.map((n) =>
-        n.id === id ? { ...n, read_at: n.read_at ?? now, escalation_due_at: undefined } : n
-      )
-    )
-    setSelected(null)
+    setActionError(null)
+    try {
+      applyStored(await window.rex.dismissNotification(id))
+      setSelected(null)
+    } catch {
+      setActionError('Rex could not dismiss that notification.')
+    }
     void fetchUnreadCount()
   }
 
   async function handleMarkAllRead(): Promise<void> {
-    const unread = notifications.filter((n) => !n.read_at)
-    await Promise.all(unread.map((n) => window.rex.markNotificationRead(n.id)))
-    const now = new Date().toISOString()
-    setNotifications((prev) => prev.map((n) => (n.read_at ? n : { ...n, read_at: now })))
-    setSelected((prev) => (prev && !prev.read_at ? { ...prev, read_at: now } : prev))
+    setActionError(null)
+    const unread = notifications.filter((n) => !n.read_at).map((n) => n.id)
+    if (unread.length === 0) return
+    try {
+      const confirmed = await window.rex.markNotificationsRead(unread)
+      confirmed.forEach(applyStored)
+      if (confirmed.length !== unread.length) {
+        setActionError('Some notifications could not be marked as read.')
+      }
+    } catch {
+      setActionError('Rex could not mark these notifications as read.')
+    }
     void fetchUnreadCount()
   }
 
@@ -343,7 +349,7 @@ export function NotificationsPage(): React.ReactElement {
         </h2>
         <button
           onClick={() => void handleMarkAllRead()}
-          disabled={unreadCount === 0}
+          disabled={unreadCount === 0 || loadFailed}
           className="px-3 py-1.5 rounded text-sm font-medium bg-surface-raised text-text-primary hover:bg-border transition-colors disabled:opacity-40"
         >
           Mark all read
@@ -368,8 +374,25 @@ export function NotificationsPage(): React.ReactElement {
         </button>
       </div>
 
+      {actionError && (
+        <div role="alert" className="px-4 py-2 text-xs text-red-500 border-b border-border">
+          {actionError}
+        </div>
+      )}
+
       <div className="flex-1 overflow-y-auto">
-        {notifications.length === 0 ? (
+        {loadFailed ? (
+          <div role="alert" className="flex flex-col items-center justify-center h-full gap-2 text-sm text-text-secondary">
+            <p>Notifications are unavailable right now.</p>
+            <button
+              onClick={() => void loadNotifications(true)}
+              disabled={refreshing}
+              className="px-3 py-1.5 rounded text-sm font-medium bg-surface-raised text-text-primary hover:bg-border transition-colors disabled:opacity-60"
+            >
+              Try again
+            </button>
+          </div>
+        ) : notifications.length === 0 ? (
           <div className="flex items-center justify-center h-full text-text-secondary text-sm">
             No notifications
           </div>
@@ -402,7 +425,6 @@ export function NotificationsPage(): React.ReactElement {
         onClose={() => setSelected(null)}
         onMarkRead={(id) => void handleMarkRead(id)}
         onDismiss={(id) => void handleDismiss(id)}
-        onNavigate={(url) => navigate(url)}
       />
     </div>
   )

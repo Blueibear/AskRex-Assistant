@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -11,7 +11,6 @@ import pytest
 import rex.memory
 from rex.memory import (
     LongTermMemory,
-    MemoryEntry,
     schedule_memory_cleanup,
     set_long_term_memory,
 )
@@ -38,15 +37,13 @@ class TestExpiredMemoryRemoval:
         storage = tmp_path / "ltm.json"
         ltm = LongTermMemory(storage_path=storage)
 
-        past = datetime.now(UTC) - timedelta(days=1)
         for i in range(3):
-            entry = MemoryEntry(
+            ltm.add_entry(
                 entry_id=f"expired_{i}",
                 category="temp",
                 content={"i": i},
-                expires_at=past,
+                expires_in=timedelta(days=-1),
             )
-            ltm._entries[entry.entry_id] = entry
 
         active = ltm.add_entry(category="active", content={"keep": True})
 
@@ -132,13 +129,11 @@ class TestScheduledCleanup:
         ltm = LongTermMemory(storage_path=storage)
 
         # Add an expired entry
-        past = datetime.now(UTC) - timedelta(days=1)
-        entry = MemoryEntry(
+        ltm.add_entry(
             category="old",
             content={"data": "stale"},
-            expires_at=past,
+            expires_in=timedelta(days=-1),
         )
-        ltm._entries[entry.entry_id] = entry
         set_long_term_memory(ltm, user_id="alice")
 
         # Capture the callback that gets registered
@@ -174,15 +169,13 @@ class TestMemoryStoreCompaction:
         storage = tmp_path / "ltm.json"
         ltm = LongTermMemory(storage_path=storage)
 
-        past = datetime.now(UTC) - timedelta(hours=1)
         for i in range(4):
-            e = MemoryEntry(
+            ltm.add_entry(
                 entry_id=f"stale_{i}",
                 category="stale",
                 content={"i": i},
-                expires_at=past,
+                expires_in=timedelta(days=-1),
             )
-            ltm._entries[e.entry_id] = e
 
         active = ltm.add_entry(category="keep", content={"value": "active"})
 
@@ -197,15 +190,12 @@ class TestMemoryStoreCompaction:
         storage = tmp_path / "ltm.json"
         ltm = LongTermMemory(storage_path=storage)
 
-        past = datetime.now(UTC) - timedelta(hours=1)
-        e = MemoryEntry(
+        ltm.add_entry(
             entry_id="stale_one",
             category="stale",
             content={"x": 1},
-            expires_at=past,
+            expires_in=timedelta(days=-1),
         )
-        ltm._entries[e.entry_id] = e
-        ltm._save()  # persist with expired entry
 
         # compact should remove stale_one and rewrite
         ltm.compact()
@@ -227,15 +217,13 @@ class TestMemoryStoreCompaction:
         storage = tmp_path / "ltm.json"
         ltm = LongTermMemory(storage_path=storage)
 
-        past = datetime.now(UTC) - timedelta(seconds=1)
         for i in range(7):
-            e = MemoryEntry(
+            ltm.add_entry(
                 entry_id=f"exp_{i}",
                 category="exp",
                 content={},
-                expires_at=past,
+                expires_in=timedelta(days=-1),
             )
-            ltm._entries[e.entry_id] = e
 
         removed = ltm.compact()
         assert removed == 7

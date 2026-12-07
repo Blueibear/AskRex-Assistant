@@ -27,6 +27,7 @@ from typing import Any, cast
 
 from rex.assistant_errors import IntegrationNotConfiguredError
 from rex.integrations.telegram.client import TelegramClient
+from rex.runtime.foreground import track_runtime_foreground
 from rex.runtime.invocation import turn_invocation
 from rex.runtime.turn import TurnSource
 
@@ -137,25 +138,20 @@ class TelegramReceiver:
 
         # Only process messages from the authorised chat.
         if incoming_chat_id != self._chat_id:
-            logger.debug(
-                "TelegramReceiver: ignoring message from unauthorised chat %s",
-                incoming_chat_id,
-            )
+            logger.debug("TelegramReceiver: ignoring message from unauthorised chat")
             return
 
-        logger.info("TelegramReceiver: received message: %r", text)
-
         try:
-            with turn_invocation(TurnSource.TELEGRAM):
-                reply = asyncio.run(self._assistant.generate_reply(text))
+            with track_runtime_foreground():
+                try:
+                    with turn_invocation(TurnSource.TELEGRAM):
+                        reply = asyncio.run(self._assistant.generate_reply(text))
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("TelegramReceiver: assistant error: %s", type(exc).__name__)
+                    reply = "Sorry, I encountered an error processing your request."
+                self._client.send_message(reply)
         except Exception as exc:  # noqa: BLE001
-            logger.error("TelegramReceiver: assistant error: %s", exc)
-            reply = "Sorry, I encountered an error processing your request."
-
-        try:
-            self._client.send_message(reply)
-        except Exception as exc:  # noqa: BLE001
-            logger.error("TelegramReceiver: failed to send reply: %s", exc)
+            logger.error("TelegramReceiver: failed to send reply: %s", type(exc).__name__)
 
     # ------------------------------------------------------------------
     # Polling loop

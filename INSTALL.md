@@ -131,13 +131,7 @@ CPU ML/audio stack:
 pip install -r requirements-cpu.txt
 ```
 
-Validated Windows CUDA 12.4 stack:
-
-```bash
-pip install -r requirements-gpu-cu124.txt
-```
-
-Alternative CUDA 11.8 stack:
+CUDA 13.2 stack for a compatible NVIDIA driver:
 
 ```bash
 pip install -r requirements-gpu.txt

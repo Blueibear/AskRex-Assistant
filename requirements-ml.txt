@@ -2,5 +2,5 @@
 # Prefer extras and split requirements:
 #   pip install -e ".[ml]"
 #   pip install -r requirements-cpu.txt
-#   pip install -r requirements-gpu-cu124.txt
+#   pip install -r requirements-gpu.txt
 # These ML/TTS install paths are currently validated on Python 3.11.

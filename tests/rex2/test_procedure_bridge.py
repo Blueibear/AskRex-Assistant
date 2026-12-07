@@ -15,6 +15,7 @@ from rex.procedural_memory import (
     ProcedureStatus,
 )
 from rex.tools.execution import ToolOperation, ToolRisk
+from tests.procedure_fixtures import seed_verified_procedure
 
 
 def _bridge():
@@ -68,19 +69,22 @@ def test_bridge_lists_only_requester_private_procedures_plus_explicit_household(
 ) -> None:
     bridge = _bridge()
     memory = ProceduralMemory()
-    james = memory.learn_from_verified_outcome(
+    james = seed_verified_procedure(
+        memory,
         lifecycle_from_legacy_status("verified", action_id="james-private"),
         _definition(),
         owner_id="james",
         scope=ProcedureScope.USER,
     )
-    cole = memory.learn_from_verified_outcome(
+    cole = seed_verified_procedure(
+        memory,
         lifecycle_from_legacy_status("verified", action_id="cole-private"),
         _definition(),
         owner_id="cole",
         scope=ProcedureScope.USER,
     )
-    shared = memory.learn_from_verified_outcome(
+    shared = seed_verified_procedure(
+        memory,
         lifecycle_from_legacy_status("verified", action_id="household-shared"),
         _definition(),
         owner_id="james",
@@ -99,7 +103,8 @@ def test_bridge_lists_only_requester_private_procedures_plus_explicit_household(
 def test_direct_bridge_approval_requires_trusted_confirmation_signal(isolated_runtime) -> None:
     bridge = _bridge()
     memory = ProceduralMemory()
-    learned = memory.learn_from_verified_outcome(
+    learned = seed_verified_procedure(
+        memory,
         lifecycle_from_legacy_status("verified", action_id="mutation"),
         _definition(mutation=True),
         owner_id="james",
@@ -112,17 +117,36 @@ def test_direct_bridge_approval_requires_trusted_confirmation_signal(isolated_ru
             "james", learned.procedure_id, "procedures-approve", confirmed=False
         )
 
-    approved = bridge._handle_procedure_action(
-        "james", learned.procedure_id, "procedures-approve", confirmed=True
-    )["procedure"]
+    payload = {"id": learned.procedure_id, "confirmed": True}
+    with pytest.raises(PermissionError, match="current procedure review"):
+        bridge._dispatch_user_command("procedures-approve", "james", payload)
+    with pytest.raises(PermissionError, match="not accessible"):
+        bridge._dispatch_user_command("procedures-review", "cole", payload)
+
+    review = bridge._dispatch_user_command("procedures-review", "james", payload)
+    assert review["steps"] == ["home_assistant.call_service"]
+    assert review["procedure"]["status"] == "pending_approval"
+
+    # Change the saved record while the native confirmation would be open.
+    memory._replace(learned, learned.model_copy(update={"success_count": 2}))
+    payload["expected_revision"] = review["revision"]
+    with pytest.raises(PermissionError, match="current procedure review"):
+        bridge._dispatch_user_command("procedures-approve", "james", payload)
+    review = bridge._dispatch_user_command("procedures-review", "james", payload)
+    assert review["procedure"]["status"] == "pending_approval"
+    payload["expected_revision"] = review["revision"]
+    approved = bridge._dispatch_user_command("procedures-approve", "james", payload)["procedure"]
     assert approved["status"] == "active"
     assert approved["approvedBy"] == "james"
+    with pytest.raises(PermissionError):
+        bridge._dispatch_user_command("procedures-approve", "james", payload)
 
 
 def test_bridge_manage_commands_preserve_owner_boundary(isolated_runtime) -> None:
     bridge = _bridge()
     memory = ProceduralMemory()
-    learned = memory.learn_from_verified_outcome(
+    learned = seed_verified_procedure(
+        memory,
         lifecycle_from_legacy_status("verified", action_id="manage"),
         _definition(),
         owner_id="james",

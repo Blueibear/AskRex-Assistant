@@ -27,6 +27,8 @@ class EmailEnvelope:
     received_at: datetime
     to_addrs: list[str] = field(default_factory=list)
     labels: list[str] = field(default_factory=list)
+    flagged: bool = False
+    notice_key: str | None = None
 
 
 @dataclass(frozen=True)

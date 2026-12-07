@@ -4,6 +4,8 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from rex.mobile_api.action_context import mobile_action_context
 from rex.tools.protocol import ToolResult
 from tests.test_us016_action_dispatcher import (
@@ -187,3 +189,102 @@ def test_desktop_turn_with_real_tool_dispatcher_persists_verified_timer(
     finally:
         shutdown_timekeeping_runtime()
         set_timekeeping_service(None)
+
+
+class _ClarifyingTimekeeping(ExactTimekeepingDispatcher):
+    def __init__(self, output: object, *, success: bool = False) -> None:
+        super().__init__()
+        self._output = output
+        self._success = success
+
+    def dispatch(self, name, args, context):
+        self.dispatch_calls.append((name, args, context))
+        return ToolResult(success=self._success, output=self._output, status="failed")
+
+
+def test_timekeeping_ambiguity_is_answered_with_its_question_without_the_model(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        "rex.timekeeping.tools.resolve_user_timezone", lambda user_id: "America/Chicago"
+    )
+    question = "Which timer do you mean: pasta or tea?"
+    tools = _ClarifyingTimekeeping(
+        {"status": "failed", "clarification": {"record_type": "timer", "question": question}}
+    )
+    llm = MagicMock()
+    dispatcher = _make_dispatcher(tool_dispatcher=tools, llm=llm)
+
+    result = asyncio.run(
+        dispatcher.dispatch(
+            _unhandled_intent(), _make_context(), "cancel the timer", user_id="james"
+        )
+    )
+
+    assert result.response == question
+    assert result.actions_taken == ["timekeeping_clarification"]
+    assert result.requires_evidence is False
+    assert [call[0] for call in tools.dispatch_calls] == ["timekeeping_manage"]
+    llm.generate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        None,
+        "Which timer do you mean?",
+        {"clarification": "Which timer do you mean?"},
+        {"clarification": {"question": ""}},
+        {"clarification": {"question": "Cancel everything now."}},
+        {"clarification": {"question": "Which timer? " + "x" * 300 + "?"}},
+    ],
+)
+def test_malformed_timekeeping_clarifications_are_not_spoken(output) -> None:
+    from rex.actions.dispatcher import _timekeeping_clarification
+
+    assert _timekeeping_clarification("timekeeping_manage", ToolResult(False, output)) is None
+
+
+def test_only_timekeeping_tools_may_supply_a_clarification() -> None:
+    from rex.actions.dispatcher import _timekeeping_clarification
+
+    output = {"clarification": {"question": "Which speaker do you mean?"}}
+    assert _timekeeping_clarification("media_manage", ToolResult(False, output)) is None
+    assert _timekeeping_clarification("timekeeping_read", ToolResult(True, output)) == (
+        "Which speaker do you mean?"
+    )
+
+
+@pytest.mark.parametrize("status", ["canceled", "fired", "dismissed"])
+def test_finished_timekeeping_reference_does_not_capture_a_new_command(status) -> None:
+    from rex.actions.dispatcher import _timekeeping_active_followup
+    from rex.context.active import ActiveContextRef
+
+    ref = ActiveContextRef(
+        domain="timekeeping",
+        key="tmr_finished",
+        owner_user_id="james",
+        payload={"record_type": "timer", "name": "tea", "status": status},
+        source_ids=(),
+        revision="timekeeping:1",
+        expires_at=10_000.0,
+    )
+    assert _timekeeping_active_followup(ref, "cancel the timer") is None
+
+
+def test_running_timekeeping_reference_still_resolves_a_follow_up() -> None:
+    from rex.actions.dispatcher import _timekeeping_active_followup
+    from rex.context.active import ActiveContextRef
+
+    ref = ActiveContextRef(
+        domain="timekeeping",
+        key="tmr_running",
+        owner_user_id="james",
+        payload={"record_type": "timer", "name": "tea", "status": "active"},
+        source_ids=(),
+        revision="timekeeping:1",
+        expires_at=10_000.0,
+    )
+    followup = _timekeeping_active_followup(ref, "pause it")
+    assert followup is not None
+    assert followup.args == {"action": "pause_timer", "reference": "tmr_running"}

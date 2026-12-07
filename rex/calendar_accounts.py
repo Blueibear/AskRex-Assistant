@@ -329,7 +329,7 @@ class CalendarAccountResolver:
         try:
             raw = load_config()
         except Exception as exc:
-            logger.warning("Failed to load config for calendar account resolution: %s", exc)
+            logger.warning("Calendar account configuration is unavailable (%s)", type(exc).__name__)
             raw = {}
         return cls.from_raw_config(raw)
 
@@ -379,10 +379,7 @@ class CalendarAccountResolver:
         for account_id in self._user_accounts.get(validated, []):
             if account_id in legacy_ids:
                 logger.warning(
-                    "Ignoring assignment of legacy calendar account to user %r: "
-                    "legacy global calendar configuration is restricted to the "
-                    "'default' profile",
-                    validated,
+                    "Ignoring a legacy calendar account assignment outside the default profile"
                 )
                 continue
             if account_id in explicit_ids and account_id not in owned:
@@ -454,10 +451,7 @@ class CalendarAccountResolver:
         if configured:
             if configured in owned:
                 return configured
-            logger.warning(
-                "Ignoring default calendar account for user %r: not owned by that user",
-                validated,
-            )
+            logger.warning("Ignoring default calendar account unavailable to the current profile")
         if validated == DEFAULT_PROFILE:
             legacy = self._legacy_default_account_id
             if legacy and legacy in owned:

@@ -8,9 +8,11 @@ import asyncio
 import json
 import logging
 import sys
+import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -19,18 +21,34 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+# This script may be run by path from outside the repository.  Keep these
+# imports after the path bootstrap so the checked-out package is used.
+# isort: split
 import rex.assistant as assistant_module  # noqa: E402
 from rex.actions.graph import ActionGraph, ActionNode  # noqa: E402
 from rex.actions.graph_executor import ActionGraphExecutor  # noqa: E402
 from rex.actions.lifecycle import lifecycle_from_legacy_status  # noqa: E402
+from rex.audit import AuditLogger  # noqa: E402
 from rex.capabilities.registry import Capability, CapabilityRegistry  # noqa: E402
 from rex.capabilities.retrieval import CapabilityRetriever  # noqa: E402
+from rex.context.budget import resolve_model_budget  # noqa: E402
+from rex.context.builder import ContextBuilder  # noqa: E402
+from rex.context.revisions import ContextCacheRequest  # noqa: E402
+from rex.context.source_policy import (  # noqa: E402
+    STRUCTURED_MEMORY_SOURCE_ID,
+    ContextSourcePolicyStore,
+    ContextSourceType,
+)
+from rex.memory import LongTermMemory, MemoryEntry  # noqa: E402
 from rex.model_router import ModelRouter, ProviderRouteCandidate  # noqa: E402
 from rex.provider_reliability import ProviderFailureKind, ProviderReliability  # noqa: E402
 from rex.rexbench import BenchmarkSample, build_report  # noqa: E402
+from rex.runtime.turn import AuthorizationSnapshotRef, TurnScope  # noqa: E402
 from rex.runtime.warm import WarmComponentSpec, WarmRuntimeManager  # noqa: E402
+from rex.tools.dispatcher import ToolDispatcher  # noqa: E402
 from rex.tools.execution import ToolOperation  # noqa: E402
 from rex.tools.protocol import ToolResult  # noqa: E402
+from rex.tools.registry import Tool, ToolRegistry  # noqa: E402
 from rex.voice_loop import VoiceLoop  # noqa: E402
 
 REQUEST_CLASSES = (
@@ -129,6 +147,17 @@ def _make_assistant(request_class: str):
     with (
         patch.object(assistant_module, "LanguageModel", _Factory),
         patch.object(ModelRouter, "_fetch_ollama_models", lambda self: None),
+        # Media discovery builds a per-user playback registry and is not part
+        # of the request classes measured by this deterministic harness.  In
+        # particular, it can enumerate local permission records thousands of
+        # times on a developer profile, making this isolated benchmark depend
+        # on unrelated machine state.  Keep the real Assistant turn path, but
+        # explicitly exclude that independent startup subsystem.
+        patch.object(
+            assistant_module.Assistant,
+            "_configure_media_service",
+            lambda *_args, **_kwargs: None,
+        ),
     ):
         assistant = assistant_module.Assistant(
             settings_obj=_Settings(), transcripts_dir="transcripts", user_id="benchmark"
@@ -536,6 +565,78 @@ def run_parallel_actions(iterations: int) -> dict:
     return build_report(samples, profile="parallel-actions")
 
 
+def run_speculative_prefetch(iterations: int) -> dict:
+    """Measure a discardable speculative read through the production lifecycle.
+
+    The benchmark intentionally exercises the real dispatcher and lifecycle,
+    including audit recording.  Its correctness check protects the privacy
+    boundary while reporting only timing data.
+    """
+    if iterations < 1:
+        raise ValueError("iterations must be at least 1")
+
+    private_payload = "rexbench-private-speculative-payload"
+    private_exception = "rexbench-private-speculative-exception"
+
+    def failing_read(query: str) -> None:
+        raise ConnectionError(f"{private_exception}: {query}")
+
+    registry = ToolRegistry()
+    registry.register(
+        Tool(
+            name="rexbench_speculative_read",
+            description="Deterministic speculative benchmark read",
+            capability_tags=["benchmark"],
+            requires_config=[],
+            handler=failing_read,
+            operation="read",
+            risk="safe",
+            requires_identity=True,
+            required_args=("query",),
+            health="healthy",
+        )
+    )
+    dispatcher = ToolDispatcher(registry)
+    samples: list[BenchmarkSample] = []
+    with tempfile.TemporaryDirectory(prefix="rexbench-speculative-") as temp_dir:
+        audit_logger = AuditLogger(log_path=Path(temp_dir) / "audit.log")
+        with patch("rex.tools.execution.get_audit_logger", return_value=audit_logger):
+            for iteration in range(iterations):
+                request_id = f"rexbench-speculative-{iteration}"
+                started = time.perf_counter_ns()
+                result = dispatcher.dispatch(
+                    "rexbench_speculative_read",
+                    {"query": private_payload},
+                    {
+                        "user_id": "benchmark",
+                        "request_id": request_id,
+                        "speculative": True,
+                    },
+                )
+                elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000
+                entry = audit_logger.read_by_action_id(request_id)
+                persisted = audit_logger.log_path.read_text(encoding="utf-8")
+                if (
+                    result.status != "failed"
+                    or result.error != "Speculative read failed"
+                    or entry is None
+                    or entry.error != "Speculative read failed"
+                    or entry.tool_result is None
+                    or entry.tool_result.get("error_type") != "ConnectionError"
+                    or any(marker in persisted for marker in (private_payload, private_exception))
+                ):
+                    raise RuntimeError("speculative-prefetch privacy correctness check failed")
+                samples.append(
+                    BenchmarkSample(
+                        request_class="speculative_read_failure",
+                        warm_state="warm",
+                        evidence_class="deterministic_local",
+                        stages_ms={"dispatch": elapsed_ms, "total": elapsed_ms},
+                    )
+                )
+    return build_report(samples, profile="speculative-prefetch")
+
+
 def run_warm_runtime(iterations: int) -> dict:
     if iterations < 1:
         raise ValueError("iterations must be at least 1")
@@ -819,6 +920,151 @@ def _live_provider_eval() -> dict[str, object]:
     }
 
 
+def run_memory_retrieval(iterations: int) -> dict:
+    """Measure persisted synthetic memory through the normal private context path."""
+    if iterations < 1:
+        raise ValueError("iterations must be at least 1")
+    owners = ("bench-memory-a", "bench-memory-b")
+    query = "When is the project kestrel launch review?"
+    samples: list[BenchmarkSample] = []
+    observations: dict[str, dict[str, int | bool]] = {}
+    with (
+        tempfile.TemporaryDirectory(prefix="rexbench-memory-") as directory,
+        patch("rex.memory._DATA_DIR", Path(directory) / "memory"),
+        patch("rex.user_facts.recall_all", return_value={}),
+        patch.object(ContextBuilder, "_load_user_profile_context", return_value=None),
+        ThreadPoolExecutor(max_workers=2) as executor,
+    ):
+        settings = _Settings()
+        policy = ContextSourcePolicyStore(Path(directory) / "policy")
+        stores = {owner: LongTermMemory(user_id=owner) for owner in owners}
+        for owner in owners:
+            policy.register_source(
+                STRUCTURED_MEMORY_SOURCE_ID,
+                ContextSourceType.MEMORY,
+                owner_user_id=owner,
+                context_enabled=True,
+            )
+        builder = ContextBuilder(settings, [], None, source_policy_store=policy)
+
+        for size in (100, 1_000, 10_000):
+            for owner, store in stores.items():
+                entries = [
+                    MemoryEntry(
+                        entry_id=f"noise-{i}",
+                        category="facts",
+                        content={"errand": f"routine household note {i}"},
+                    )
+                    for i in range(size - 1)
+                ]
+                entries.append(
+                    MemoryEntry(
+                        entry_id="review",
+                        category="facts",
+                        content={"text": f"project kestrel launch review original-{owner}"},
+                    )
+                )
+                store.storage_path.parent.mkdir(parents=True, exist_ok=True)
+                store._save({entry.entry_id: entry for entry in entries})
+            snapshot_bytes = sum(store.storage_path.stat().st_size for store in stores.values())
+
+            for window in (1_024, 8_192):
+                budget = resolve_model_budget(
+                    settings, provider="transformers", model="bench-model"
+                )
+                # Use a real context budget with an explicit window for each case.
+                budget = replace(budget, context_window=window)
+                scenario = f"{size}_records_{window}_window"
+
+                def build(
+                    owner: str,
+                    *,
+                    enabled: bool,
+                    corrected: bool = False,
+                    budget=budget,
+                    scenario=scenario,
+                ) -> int:
+                    request = ContextCacheRequest(
+                        owner,
+                        TurnScope.USER,
+                        AuthorizationSnapshotRef("benchmark", "fixture"),
+                        "transformers",
+                        "bench-model",
+                    )
+                    start = time.perf_counter_ns()
+                    package = builder.build(
+                        query,
+                        active_user_id=owner,
+                        model_budget=budget,
+                        cache_request=request if enabled else None,
+                    )
+                    elapsed = (time.perf_counter_ns() - start) / 1_000_000
+                    expected = f"{'corrected' if corrected else 'original'}-{owner}"
+                    markers = [
+                        f"{kind}-{candidate}"
+                        for candidate in owners
+                        for kind in ("original", "corrected")
+                    ]
+                    for text in (package.prompt, "\n".join(m["content"] for m in package.messages)):
+                        if {marker for marker in markers if marker in text} != (
+                            {expected} if enabled else set()
+                        ):
+                            raise RuntimeError("Memory benchmark failed recall or owner isolation")
+                    if package.prompt_tokens > budget.input_limit:
+                        raise RuntimeError("Memory benchmark exceeded the model context window")
+                    if not corrected:
+                        mode = "with_memory" if enabled else "without_memory"
+                        samples.append(
+                            BenchmarkSample(
+                                f"{scenario}_{mode}",
+                                "warm",
+                                "deterministic_local",
+                                {"context_build": elapsed, "total": elapsed},
+                            )
+                        )
+                    return package.prompt_tokens
+
+                max_added_tokens = 0
+                for _ in range(iterations):
+                    baseline = list(executor.map(lambda owner: build(owner, enabled=False), owners))
+                    actual = list(executor.map(lambda owner: build(owner, enabled=True), owners))
+                    max_added_tokens = max(
+                        max_added_tokens,
+                        *(current - empty for current, empty in zip(actual, baseline, strict=True)),
+                    )
+                for owner, store in stores.items():
+                    if (
+                        store.update_entry_text(
+                            "review", text=f"project kestrel launch review corrected-{owner}"
+                        )
+                        is None
+                    ):
+                        raise RuntimeError("Memory benchmark could not save a correction")
+                corrected_tokens = list(
+                    executor.map(lambda owner: build(owner, enabled=True, corrected=True), owners)
+                )
+                observations[scenario] = {
+                    "owners": len(owners),
+                    "records_per_owner": size,
+                    "combined_snapshot_bytes": snapshot_bytes,
+                    "max_prompt_token_delta": max_added_tokens,
+                    "max_corrected_prompt_tokens": max(corrected_tokens),
+                    "recalled_current_correction": True,
+                }
+                for owner, store in stores.items():
+                    if (
+                        store.update_entry_text(
+                            "review", text=f"project kestrel launch review original-{owner}"
+                        )
+                        is None
+                    ):
+                        raise RuntimeError("Memory benchmark could not reset its fixture")
+
+    report = build_report(samples, profile="memory-retrieval")
+    report["observations"] = observations
+    return report
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -827,8 +1073,10 @@ def main() -> int:
             "baseline",
             "capability-retrieval",
             "parallel-actions",
+            "speculative-prefetch",
             "warm-runtime",
             "model-routing",
+            "memory-retrieval",
             "routing-eval",
         ),
         default="baseline",
@@ -846,10 +1094,14 @@ def main() -> int:
         report = run_capability_retrieval(args.iterations)
     elif args.profile == "parallel-actions":
         report = run_parallel_actions(args.iterations)
+    elif args.profile == "speculative-prefetch":
+        report = run_speculative_prefetch(args.iterations)
     elif args.profile == "warm-runtime":
         report = run_warm_runtime(args.iterations)
     elif args.profile == "model-routing":
         report = run_model_routing(args.iterations)
+    elif args.profile == "memory-retrieval":
+        report = run_memory_retrieval(args.iterations)
     elif args.profile == "routing-eval":
         report = run_routing_eval(args.iterations, live_provider_eval=args.live_provider_eval)
     else:

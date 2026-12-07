@@ -11,6 +11,8 @@ from .models import DueEvent, ensure_utc, utc_now
 from .service import TimekeepingService
 
 logger = logging.getLogger(__name__)
+_CLAIM_RETRY_SECONDS = 1.0
+_STORE_CHECK_SECONDS = 1.0
 
 
 def _notification_request(event: DueEvent, *, target_id: str | None = None):
@@ -73,10 +75,8 @@ def deliver_due_event_notification(event: DueEvent) -> None:
         return
 
     logger.warning(
-        "timekeeping due event was not target-delivered kind=%s record_id=%s user_id=%s reason=%s",
+        "timekeeping due event was not target-delivered kind=%s reason=%s",
         event.kind,
-        event.record_id,
-        event.user_id,
         result.reason,
     )
     # Keep a non-audio dashboard record when target delivery is unavailable.
@@ -121,14 +121,22 @@ class TimekeepingRuntime:
         for event in events:
             try:
                 self._event_handler(event)
-            except Exception:
-                logger.exception(
-                    "timekeeping event delivery failed kind=%s record_id=%s user_id=%s",
+            except Exception as exc:
+                logger.error(
+                    "timekeeping event delivery failed kind=%s error=%s",
                     event.kind,
-                    event.record_id,
-                    event.user_id,
+                    type(exc).__name__,
                 )
         return len(events)
+
+    def _try_process_due_once(self, *, report_failure: bool) -> bool:
+        try:
+            self.process_due_once()
+        except (OSError, ValueError) as exc:
+            if report_failure:
+                logger.error("timekeeping due event save failed error=%s", type(exc).__name__)
+            return False
+        return True
 
     def start(self) -> None:
         with self._condition:
@@ -136,8 +144,10 @@ class TimekeepingRuntime:
                 return
             self._running = True
         self._service.set_change_callback(self.wake)
-        self.process_due_once()
-        thread = threading.Thread(target=self._run, name="askrex-timekeeping", daemon=True)
+        previous_claim_ok = self._try_process_due_once(report_failure=True)
+        thread = threading.Thread(
+            target=self._run, args=(previous_claim_ok,), name="askrex-timekeeping", daemon=True
+        )
         self._thread = thread
         thread.start()
 
@@ -155,30 +165,47 @@ class TimekeepingRuntime:
             thread.join(timeout=max(0.0, timeout))
         self._thread = None
 
-    def _run(self) -> None:
+    def _run(self, previous_claim_ok: bool) -> None:
         while True:
             with self._condition:
+                if not previous_claim_ok:
+                    self._condition.wait_for(lambda: not self._running, _CLAIM_RETRY_SECONDS)
                 if not self._running:
                     return
                 observed_generation = self._generation
-            self.process_due_once()
-            deadline = self._service.next_deadline()
-            if deadline is None:
-                with self._condition:
-                    if not self._running:
-                        return
-                    if observed_generation == self._generation:
-                        self._condition.wait()
+            claim_ok = self._try_process_due_once(report_failure=previous_claim_ok)
+            if not claim_ok:
+                previous_claim_ok = False
                 continue
-            delay = max(0.0, (deadline - self._now_utc()).total_seconds())
-            if delay <= 0:
-                continue
-            with self._condition:
-                if not self._running:
+            try:
+                self._wait_for_schedule_change(observed_generation)
+            except (OSError, ValueError) as exc:
+                if previous_claim_ok:
+                    logger.error("timekeeping schedule read failed error=%s", type(exc).__name__)
+                previous_claim_ok = False
+            else:
+                previous_claim_ok = True
+
+    def _wait_for_schedule_change(self, observed_generation: int) -> None:
+        # A separate process cannot signal this condition. Check the file's
+        # metadata between deadline waits without reloading an unchanged store.
+        revision = self._service.storage_revision()
+        deadline = self._service.next_deadline()
+        while True:
+            timeout = _STORE_CHECK_SECONDS
+            if deadline is not None:
+                delay = (deadline - self._now_utc()).total_seconds()
+                if delay <= 0:
                     return
-                if observed_generation != self._generation:
-                    continue
-                self._condition.wait(timeout=delay)
+                timeout = min(delay, timeout)
+            with self._condition:
+                if not self._running or observed_generation != self._generation:
+                    return
+                self._condition.wait(timeout=timeout)
+                if not self._running or observed_generation != self._generation:
+                    return
+            if self._service.storage_revision() != revision:
+                return
 
 
 _global_lock = threading.RLock()

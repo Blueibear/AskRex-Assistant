@@ -1,5 +1,19 @@
 # REX ACTIVE CHECKLIST
 
+## December 4 security and cryptographic readiness
+
+- [ ] SEC-REPO / IR-07. Triage exact-revision dependency findings, verify software inventories, and complete the assembled runtime audit.
+- [ ] IR-02 / IR-03 / NATIVE-SEC-IMPL. Inventory protected stores and test owner-bound rotation, interrupted migration and restore. Check the gateway key's Windows ACL from creation.
+- [ ] NATIVE-SEC-IMPL / R4 / CONTRACT / PACKAGING. Verify hybrid transport compatibility with synthetic keys and separate it from peer and release signing readiness.
+- [ ] AUTH-FAMILY-RACE / AGENT-RT / MCP-01 / FORGE-01. Preserve live identity, exact approval and isolation checks across the existing authority boundaries.
+- [ ] SEC-REPO / PACKAGING / PHYSICAL-ACCEPTANCE. Verify artifact provenance, network boundaries and recovery procedures on the designated candidates.
+
+The copied-workspace ledger tracks exact source and release evidence under the existing IDs. See [the unified security requirements](REX_Unified_Build_Spec_UPDATED.md#december-4-security-and-cryptographic-readiness).
+
+## November 27 intelligence and performance milestones
+
+See [section 23 of the unified build spec](REX_Unified_Build_Spec_UPDATED.md#november-27-intelligence-and-performance-milestones) for the ten milestones, acceptance measurements and rollout order. Track progress under the mapped existing requirement IDs. Keep C1-C10 and the personal pilot's release gates.
+
 ## OpenClaw Dynamic Skill and Plugin Integration
 
 ### Core OpenClaw Bridge
@@ -333,3 +347,14 @@ OpenClaw acts as a modular external tool and capability provider.
 
 Rex 2.0 capability principle:
 New capabilities such as AI Provenance & Watermark must plug into the canonical Rex runtime/action lifecycle. A skill may provide discovery and natural-language intent metadata, but mutations must not bypass Rex authorization, verification, audit, cancellation, or user-scoped policy.
+
+## Agent Runtime / MCP Architecture Amendment (2026-09-14)
+
+- [x] Canonical architecture defined in `docs/architecture/ADR-AGENT-RUNTIME-MCP-001.md`.
+- [x] Detailed design defined in `docs/superpowers/specs/2026-09-14-agent-runtime-mcp-skills-design.md`.
+- [x] Source-of-truth acceptance checklist defined in `docs/planning/source-of-truth/REX_AGENT_RUNTIME_MCP_CHECKLIST.md`.
+- [x] Dependency-ordered S36-S58 backlog defined in `docs/planning/AGENT_RUNTIME_MCP_INTEGRATED_BACKLOG.md`.
+- [x] TDD implementation plan and initial Agent/MCP vertical-slice milestones defined in `docs/superpowers/plans/2026-09-14-agent-runtime-mcp-implementation.md`.
+- [ ] Continue the S36-S58 dependency order through owner-authorized Craft continuation in the copied workspace. Require independent review and exact-revision evidence. Installed acceptance stays with the designated tester.
+
+Foundational invariant: an agent configuration may reduce authority but must never create authority. Effective authority is the intersection of live user/service-principal authority, workspace/data authority, agent policy, capability policy, and current Rex security/risk/approval policy.

@@ -1,6 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useToast } from '../../components/ui/Toast'
 import type { ContextPrivacyResponse } from '../../types/ipc'
+import { AgentWorkspaceAccess } from './AgentWorkspaceAccess'
+import { DeferredSuggestionReview } from './DeferredSuggestionReview'
 
 type PrivacyCommand =
   | 'set_source_context'
@@ -8,6 +10,10 @@ type PrivacyCommand =
   | 'set_location_assist'
   | 'set_location_share'
   | 'set_proactive_assistance'
+  | 'set_contextual_daily_limit'
+  | 'set_dreaming_consent'
+  | 'set_commute_destination_consent'
+  | 'reset_dreaming_checkpoint'
 
 function sourceLabel(sourceId: string): string {
   const raw = sourceId.split(':').at(-1) ?? sourceId
@@ -23,6 +29,13 @@ export function ContextPrivacySettingsSection(): React.ReactElement {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [shareRecipient, setShareRecipient] = useState('')
+  const visitOpen = useRef(false)
+  const mutationPending = useRef(false)
+
+  useLayoutEffect(() => {
+    visitOpen.current = true
+    return () => { visitOpen.current = false }
+  }, [])
 
   const load = useCallback(async (): Promise<void> => {
     setLoading(true)
@@ -50,14 +63,28 @@ export function ContextPrivacySettingsSection(): React.ReactElement {
   )
 
   async function mutate(command: PrivacyCommand, payload: Record<string, unknown>): Promise<void> {
+    if (!visitOpen.current || mutationPending.current) return
+    mutationPending.current = true
     setBusy(true)
     try {
       const result = await window.rex.updateContextPrivacy(command, payload)
       if (!result.ok) throw new Error(result.error ?? 'Privacy setting could not be changed')
+      if (command === 'set_commute_destination_consent') {
+        const enabled = result.commute_destination_consent
+        if (typeof enabled !== 'boolean') throw new Error('Could not confirm commute destination sharing')
+        setState(current => current && ({
+          ...current,
+          commute_destination_consents: current.commute_destination_consents?.map(choice =>
+            choice.source_id === payload.source_id ? { ...choice, enabled } : choice
+          )
+        }))
+      }
+      if (command === 'reset_dreaming_checkpoint') addToast('Saved memory rehearsal progress cleared.', 'success')
       await load()
     } catch (error) {
       addToast(`Privacy setting: ${String(error)}`, 'error')
     } finally {
+      mutationPending.current = false
       setBusy(false)
     }
   }
@@ -96,7 +123,67 @@ export function ContextPrivacySettingsSection(): React.ReactElement {
             }
           />
         </div>
+        <label className="mt-3 flex items-center justify-between gap-4 text-sm text-text-primary">
+          Daily suggestion limit
+          <select
+            value={state.contextual_daily_limit ?? 2}
+            disabled={!state.proactive_assistance || busy || loading}
+            className="rounded-lg border border-border bg-bg px-2 py-2"
+            onChange={(event) =>
+              void mutate('set_contextual_daily_limit', { limit: Number(event.target.value) })
+            }
+          >
+            <option value={1}>One per day</option>
+            <option value={2}>Two per day</option>
+          </select>
+        </label>
+        {(state.commute_destination_consents ?? []).map(choice => (
+          <label key={choice.source_id} className="mt-3 flex items-center justify-between gap-4 text-sm text-text-primary">
+            <span>
+              Share the next calendar destination with {choice.provider_id} for {choice.kind} advice
+            </span>
+            <input
+              type="checkbox"
+              checked={choice.enabled}
+              disabled={busy || loading}
+              onChange={event => void mutate('set_commute_destination_consent', {
+                source_id: choice.source_id,
+                enabled: event.target.checked
+              })}
+            />
+          </label>
+        ))}
+        {state.proactive_assistance && !busy && !loading && <DeferredSuggestionReview />}
       </div>
+      {typeof state.dreaming_consent === 'boolean' && (
+        <div className="space-y-3 rounded-xl border border-border bg-surface-raised p-4">
+          <label className="flex items-start justify-between gap-4">
+            <span>
+              <span className="block text-sm font-semibold text-text-primary">Private memory rehearsal</span>
+              <span className="mt-1 block text-xs text-text-secondary">
+                Allow a local check for duplicate memories. It preserves your original memories and automatic runs are disabled.
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              checked={state.dreaming_consent}
+              disabled={busy}
+              onChange={(event) => void mutate('set_dreaming_consent', { enabled: event.target.checked })}
+            />
+          </label>
+          {!state.dreaming_consent && (
+            <button
+              type="button"
+              className="rounded-md border border-border px-3 py-1.5 text-sm text-text-primary disabled:opacity-50"
+              disabled={busy || loading}
+              onClick={() => void mutate('reset_dreaming_checkpoint', {})}
+            >
+              Clear saved rehearsal progress
+            </button>
+          )}
+        </div>
+      )}
+      <AgentWorkspaceAccess />
       <div className="rounded-xl border border-border bg-surface-raised p-4">
         <h3 className="text-sm font-semibold text-text-primary">Connected context</h3>
         <p className="mt-1 text-xs text-text-secondary">
@@ -110,7 +197,11 @@ export function ContextPrivacySettingsSection(): React.ReactElement {
             <label key={source.source_id} className="flex items-center justify-between gap-4">
               <span>
                 <span className="block text-sm text-text-primary">{sourceLabel(source.source_id)}</span>
-                <span className="block text-xs text-text-secondary">Connected {source.source_type}</span>
+                <span className="block text-xs text-text-secondary">
+                  {source.source_id === 'memory:procedural_memory'
+                    ? 'Names of verified read-only procedures for private local conversations'
+                    : `Connected ${source.source_type}`}
+                </span>
               </span>
               <span className="flex items-center gap-2 text-xs text-text-secondary">
                 Use this in future conversations

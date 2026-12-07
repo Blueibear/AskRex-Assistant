@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -357,8 +358,22 @@ class TestSynthesizeSamplePyttsx3:
                 sys.modules["pyttsx3"] = saved
 
 
+def test_xtts_preview_stops_when_restricted_loading_cannot_be_configured():
+    engine = MagicMock(name="CoquiEngine")
+    with (
+        patch("rex.tts_voices.find_spec", return_value=MagicMock()),
+        patch("rex.tts_utils.find_spec", return_value=MagicMock()),
+        patch("rex.tts_utils.apply_xtts_safe_globals", return_value=False),
+        patch("rex.compat.ensure_transformers_compatibility"),
+        patch.dict(sys.modules, {"TTS.api": MagicMock(TTS=engine)}),
+    ):
+        with pytest.raises(RuntimeError, match="XTTS checkpoint loading is unavailable"):
+            asyncio.run(synthesize_sample("xtts", "synthetic-speaker.wav"))
+    engine.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
-# synthesize_sample — unknown provider
+# Unknown synthesis provider
 # ---------------------------------------------------------------------------
 
 

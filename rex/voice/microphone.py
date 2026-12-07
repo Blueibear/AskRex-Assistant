@@ -10,6 +10,7 @@ from rex.assistant_errors import (
     AudioDeviceError,
 )
 from rex.audio_config import resolve_input_capture_rate
+from rex.runtime.foreground import foreground_to_thread
 from rex.voice._types import (
     AudioArray,
     RecorderCallable,
@@ -32,27 +33,6 @@ from rex.voice.transcripts import (
 )
 
 
-def _resample_mono(audio: AudioArray, *, target_frames: int) -> AudioArray:
-    """Resample mono float audio to an exact frame count using linear interpolation."""
-    np = _require_numpy()
-    source = np.asarray(audio, dtype=np.float32).reshape(-1)
-    if target_frames <= 0:
-        raise AudioDeviceError("Target resample frame count must be positive")
-    if source.size == 0:
-        raise AudioDeviceError("Audio capture returned no samples")
-    if source.size == target_frames:
-        return cast(AudioArray, source)
-    if source.size == 1:
-        return cast(AudioArray, np.full(target_frames, source[0], dtype=np.float32))
-
-    source_positions = np.linspace(0.0, 1.0, num=source.size, endpoint=True)
-    target_positions = np.linspace(0.0, 1.0, num=target_frames, endpoint=True)
-    return cast(
-        AudioArray,
-        np.interp(target_positions, source_positions, source).astype(np.float32, copy=False),
-    )
-
-
 def _vl():
     """Return the ``rex.voice_loop`` facade module at call time.
 
@@ -66,6 +46,28 @@ def _vl():
     return importlib.import_module("rex.voice_loop")
 
 
+def _resample_mono(audio: AudioArray, source_rate: int, target_rate: int) -> AudioArray:
+    """Resample a mono capture while retaining the requested duration.
+
+    Wake-word and STT consumers use ``sample_rate``.  A selected Windows
+    endpoint may only accept its native rate, so capture happens at that
+    negotiated rate and is converted at this boundary instead of asking
+    PortAudio to open an unsupported 16 kHz stream.
+    """
+    np = _require_numpy()
+    samples = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if source_rate <= 0 or target_rate <= 0:
+        raise AudioDeviceError("Audio sample rates must be positive")
+    if source_rate == target_rate or samples.size == 0:
+        return cast(AudioArray, samples)
+
+    target_samples = max(round(samples.size * target_rate / source_rate), 1)
+    source_positions = np.arange(samples.size, dtype=np.float64)
+    target_positions = np.arange(target_samples, dtype=np.float64) * source_rate / target_rate
+    resampled = np.interp(target_positions, source_positions, samples).astype(np.float32)
+    return cast(AudioArray, resampled)
+
+
 class AsyncMicrophone:
     """Async microphone recording."""
 
@@ -77,6 +79,7 @@ class AsyncMicrophone:
         capture_seconds: float,
         detection_hop_seconds: float | None = None,
         device_index: int | None = None,
+        capture_sample_rate: int | None = None,
         recorder: RecorderCallable | None = None,
     ) -> None:
         self.sample_rate = sample_rate
@@ -84,6 +87,7 @@ class AsyncMicrophone:
         self._capture_seconds = capture_seconds
         self._detection_hop_seconds = detection_hop_seconds or detection_seconds
         self._device_index = device_index
+        self._capture_sample_rate = capture_sample_rate
         self._recorder = recorder
         self._detection_buffer: AudioArray | None = None
         self._detection_buffer_filled_samples = 0
@@ -116,10 +120,7 @@ class AsyncMicrophone:
         chunk_rms, chunk_peak = _audio_level(chunk)
         frame_rms, frame_peak = _audio_level(cast(AudioArray, frame))
         _vl().logger.debug(
-            (
-                "MIC DEBUG: overlapping detection frame window=%.2fs hop=%.2fs "
-                "samples=%d fill=%.2f"
-            ),
+            ("MIC DEBUG: overlapping detection frame window=%.2fs hop=%.2fs samples=%d fill=%.2f"),
             self._detection_seconds,
             self._detection_hop_seconds,
             len(frame),
@@ -348,18 +349,19 @@ class AsyncMicrophone:
 
         sd = _require_sounddevice()
 
-        frames = max(int(self.sample_rate * duration), 1)
-
         def _capture() -> np.ndarray:  # type: ignore[name-defined]
             start = time.perf_counter()
-            capture_rate = resolve_input_capture_rate(sd, self._device_index, self.sample_rate)
-            capture_frames = max(int(round(capture_rate * duration)), 1)
+            capture_rate = self._capture_sample_rate
+            if capture_rate is None:
+                capture_rate = resolve_input_capture_rate(
+                    self._device_index, self.sample_rate, sounddevice=sd
+                )
+            capture_frames = max(round(capture_rate * duration), 1)
             _vl().logger.debug(
-                "MIC DEBUG: _record start duration=%.2f target_rate=%d capture_rate=%.0f frames=%d",
+                "MIC DEBUG: _record start duration=%.2f frames=%d capture_rate=%d",
                 duration,
-                self.sample_rate,
-                capture_rate,
                 capture_frames,
+                capture_rate,
             )
 
             recording = sd.rec(
@@ -371,25 +373,17 @@ class AsyncMicrophone:
                 blocking=True,
             ).reshape(-1)
 
-            if capture_rate != float(self.sample_rate):
-                _vl().logger.info(
-                    "[Audio] Resampling microphone input to Rex processing rate",
-                    extra=_voice_log_extra(
-                        event="audio_capture_rate_fallback",
-                        device_index=self._device_index,
-                        capture_rate_hz=capture_rate,
-                        processing_rate_hz=self.sample_rate,
-                    ),
-                )
-                recording = _resample_mono(recording, target_frames=frames)
-
             end = time.perf_counter()
             _vl().logger.debug("MIC DEBUG: blocking sd.rec returned after %.3fs total", end - start)
 
-            return recording
+            return _resample_mono(
+                cast(AudioArray, recording.reshape(-1)),
+                capture_rate,
+                self.sample_rate,
+            )
 
         try:
-            data = await asyncio.to_thread(_capture)
+            data = await foreground_to_thread(_capture)
         except Exception as exc:
             raise AudioDeviceError(str(exc)) from exc
         return cast(AudioArray, np.asarray(data, dtype=np.float32))

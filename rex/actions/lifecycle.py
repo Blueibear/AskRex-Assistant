@@ -123,6 +123,15 @@ class ActionLifecycleSnapshot:
         }
 
 
+def has_matching_action_evidence(
+    lifecycle: ActionLifecycleSnapshot | None, status: str, *, action_id: str, plan_id: str
+) -> bool:
+    """Only correlated lifecycle evidence can establish verification."""
+    if lifecycle is None:
+        return str(status or "").strip().lower() != "verified"
+    return lifecycle.correlation == ActionCorrelation.create(action_id, plan_id=plan_id)
+
+
 class ActionLifecycle:
     """Small thread-safe state machine that fails closed on invalid transitions."""
 

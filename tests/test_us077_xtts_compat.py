@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from rex.config import SpeechConfig
+
 # ── doctor: check_xtts_transformers_compat ──────────────────────────────────
 
 
@@ -33,6 +35,34 @@ def test_check_xtts_no_transformers():
         result = check_xtts_transformers_compat()
     assert result.status == Status.WARNING
     assert "transformers" in result.message.lower()
+    assert "transformers>=5.22.2,<6.0" in result.details
+
+
+def test_check_xtts_transformers_five_checks_real_import_path():
+    from rex.doctor import Status, check_xtts_transformers_compat
+
+    mock_tf = SimpleNamespace(__version__="5.22.2")
+    with patch("rex.doctor.find_spec", return_value=MagicMock()):
+        with patch.dict(sys.modules, {"transformers": mock_tf}):  # type: ignore[dict-item]
+            with patch("rex.doctor.import_module") as load:
+                result = check_xtts_transformers_compat()
+
+    assert result.status == Status.OK
+    assert load.call_count == 3
+    assert "XTTS imports passed" in result.message
+
+
+def test_check_xtts_transformers_five_rejects_failed_import():
+    from rex.doctor import Status, check_xtts_transformers_compat
+
+    mock_tf = SimpleNamespace(__version__="5.22.2")
+    with patch("rex.doctor.find_spec", return_value=MagicMock()):
+        with patch.dict(sys.modules, {"transformers": mock_tf}):  # type: ignore[dict-item]
+            with patch("rex.doctor.import_module", side_effect=ImportError("XTTS incompatible")):
+                result = check_xtts_transformers_compat()
+
+    assert result.status == Status.WARNING
+    assert "XTTS incompatible" in result.message
 
 
 def test_check_xtts_beamsearch_native():
@@ -86,7 +116,7 @@ def test_check_xtts_beamsearch_missing_after_shim():
 
 
 def test_speak_xtts_falls_back_to_edge_tts_on_init_failure():
-    """_speak_xtts falls back to edge-tts when XTTS init returns False."""
+    """Legacy XTTS may fall back to Edge when cloud speech was enabled."""
     pytest.importorskip("numpy")
     from rex.voice_loop import TextToSpeech
 
@@ -103,9 +133,12 @@ def test_speak_xtts_falls_back_to_edge_tts_on_init_failure():
     async def _fake_edge(text: str) -> None:
         edge_calls.append(text)
 
-    with patch.object(tts, "_initialize_xtts", return_value=False):
-        with patch.object(tts, "_speak_edge", side_effect=_fake_edge):
-            asyncio.run(tts._speak_xtts("hello world", None))
+    with (
+        patch("rex.voice_loop.settings", SimpleNamespace(speech=SpeechConfig(allow_cloud=True))),
+        patch.object(tts, "_initialize_xtts", return_value=False),
+        patch.object(tts, "_speak_edge", side_effect=_fake_edge),
+    ):
+        asyncio.run(tts._speak_xtts("hello world", None))
 
     assert edge_calls == ["hello world"], "edge-tts fallback was not called"
 
@@ -125,9 +158,12 @@ def test_speak_xtts_fallback_logs_warning(caplog: pytest.LogCaptureFixture):
     tts._tts_speed = 1.0
     tts._tts_output_device = None
 
-    with caplog.at_level(logging.WARNING):
-        with patch.object(tts, "_initialize_xtts", return_value=False):
-            with patch.object(tts, "_speak_edge", new_callable=AsyncMock):
-                asyncio.run(tts._speak_xtts("test", None))
+    with (
+        caplog.at_level(logging.WARNING),
+        patch("rex.voice_loop.settings", SimpleNamespace(speech=SpeechConfig(allow_cloud=True))),
+        patch.object(tts, "_initialize_xtts", return_value=False),
+        patch.object(tts, "_speak_edge", new_callable=AsyncMock),
+    ):
+        asyncio.run(tts._speak_xtts("test", None))
 
     assert any("falling back to edge-tts" in r.message for r in caplog.records)

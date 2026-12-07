@@ -4,26 +4,25 @@ from __future__ import annotations
 
 import shutil
 from collections.abc import Awaitable, Callable
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from rex.assistant_errors import (
     AudioDeviceError,
 )
+from rex.identity import validate_user_id
 from rex.memory import (
     extract_voice_reference,
     load_all_profiles,
     load_users_map,
     resolve_user_key,
 )
-from rex.voice._types import (
-    AudioArray,
-    IdentifySpeakerCallable,
-    RecorderCallable,
-)
+from rex.voice._types import AudioArray, RecorderCallable
 from rex.voice.optional_imports import _lazy_import_numpy
 
 if TYPE_CHECKING:
+    from rex.runtime.foreground import ForegroundActivity
     from rex.voice.loop import VoiceLoop
 
 
@@ -40,7 +39,11 @@ def _vl():
     return importlib.import_module("rex.voice_loop")
 
 
-def _build_voice_id_callback() -> IdentifySpeakerCallable | None:
+class _AudioSpeakerIdentifier(Protocol):
+    def __call__(self, audio: AudioArray, *, update_session: bool = True) -> str | None: ...
+
+
+def _build_voice_id_callback() -> _AudioSpeakerIdentifier | None:
     """Build an identify_speaker callback if voice identity is enabled.
 
     Reads the voice_identity config section, loads enrolled embeddings, and
@@ -67,7 +70,10 @@ def _build_voice_id_callback() -> IdentifySpeakerCallable | None:
             model_id=str(vi_dict.get("model_id", "synthetic")),
         )
     except Exception as exc:
-        _vl().logger.debug("Could not load voice_identity config: %s", exc)
+        _vl().logger.debug(
+            "Could not load voice_identity config",
+            extra={"event": "voice_identity_config_failed", "error_code": type(exc).__name__},
+        )
         return None
 
     if not vi_cfg.enabled:
@@ -101,16 +107,18 @@ def _build_voice_id_callback() -> IdentifySpeakerCallable | None:
         )
     except ImportError as exc:
         _vl().logger.warning(
-            "Voice identity backend unavailable: %s. "
-            "Install optional extras: pip install '.[voice-id]'",
-            exc,
+            "Voice identity backend unavailable. Install optional extras: pip install '.[voice-id]'",
+            extra={"event": "voice_identity_backend_unavailable", "error_code": type(exc).__name__},
         )
         return None
     except Exception as exc:
-        _vl().logger.warning("Failed to initialise voice identity: %s", exc)
+        _vl().logger.warning(
+            "Failed to initialise voice identity",
+            extra={"event": "voice_identity_init_failed", "error_code": type(exc).__name__},
+        )
         return None
 
-    def _identify(audio: AudioArray) -> str | None:
+    def _identify(audio: AudioArray, *, update_session: bool = True) -> str | None:
         try:
             # Convert numpy float32 array to raw bytes for the embedding backend
             np_mod = _lazy_import_numpy()
@@ -122,6 +130,10 @@ def _build_voice_id_callback() -> IdentifySpeakerCallable | None:
 
             vector = backend.embed(pcm_bytes)
             result = recognizer.recognize(vector, enrolled)
+            if not update_session:
+                if result.decision.value != "recognized" or result.best_user_id is None:
+                    return None
+                return validate_user_id(result.best_user_id)
 
             from rex.voice_identity.fallback_flow import resolve_speaker_identity
 
@@ -129,21 +141,21 @@ def _build_voice_id_callback() -> IdentifySpeakerCallable | None:
 
             if result.decision.value == "recognized":
                 _vl().logger.info(
-                    "Voice recognized: user=%s score=%.3f",
-                    result.best_user_id,
-                    result.score,
+                    "Voice recognized",
+                    extra={"event": "voice_identity_recognized", "score": round(result.score, 3)},
                 )
             elif result.decision.value == "review":
                 _vl().logger.info(
-                    "Voice uncertain (review): best_match=%s score=%.3f. "
-                    "Run 'rex identify' to set user manually.",
-                    result.best_user_id,
-                    result.score,
+                    "Voice uncertain; run 'rex identify' to set user manually",
+                    extra={"event": "voice_identity_review", "score": round(result.score, 3)},
                 )
 
             return resolved
         except Exception as exc:
-            _vl().logger.warning("Voice identity check failed: %s", exc)
+            _vl().logger.warning(
+                "Voice identity check failed",
+                extra={"event": "voice_identity_check_failed", "error_code": type(exc).__name__},
+            )
             return None
 
     return _identify
@@ -153,6 +165,8 @@ def build_voice_loop(
     assistant,
     *,
     activation_mode: str = "wake-word",
+    diagnostic_callback: Callable[[dict[str, object]], None] | None = None,
+    foreground: ForegroundActivity | None = None,
     sample_rate: int = 16000,
     detection_seconds: float = 1.0,
     capture_seconds: float | None = None,
@@ -183,9 +197,12 @@ def build_voice_loop(
         input_device_index = _vl()._validate_input_device_index(_vl().settings.audio_input_device)
     except AudioDeviceError as exc:
         _vl().logger.error(
-            "[Pipeline] Audio device stage failed: %s",
-            exc,
-            extra={"event": "pipeline_stage_failed", "stage": "audio_device", "error": str(exc)},
+            "[Pipeline] Audio device stage failed",
+            extra={
+                "event": "pipeline_stage_failed",
+                "stage": "audio_device",
+                "error_code": type(exc).__name__,
+            },
         )
         raise
     _vl().logger.info(
@@ -220,7 +237,8 @@ def build_voice_loop(
                 if smart_mic.connect():
                     smart_mic_recorder = cast(RecorderCallable, smart_mic.read_frame)
                     _vl().logger.info(
-                        "[voice] Wake word input routed to %r (%s).", target.name, target.ip
+                        "[voice] Wake word input routed to configured smart speaker",
+                        extra={"event": "smart_speaker_mic_selected", "provider": target.provider},
                     )
                 else:
                     _vl().logger.warning(
@@ -234,7 +252,8 @@ def build_voice_loop(
                 )
         except Exception as exc:
             _vl().logger.warning(
-                "[voice] Smart speaker mic setup failed: %s — using local mic.", exc
+                "[voice] Smart speaker mic setup failed; using local mic",
+                extra={"event": "smart_speaker_mic_setup_failed", "error_code": type(exc).__name__},
             )
 
     mic = _vl().AsyncMicrophone(
@@ -281,12 +300,11 @@ def build_voice_loop(
             )
         except Exception as exc:
             _vl().logger.error(
-                "[Pipeline] Wake-word stage failed: %s",
-                exc,
+                "[Pipeline] Wake-word stage failed",
                 extra={
                     "event": "pipeline_stage_failed",
                     "stage": "wake_word",
-                    "error": str(exc),
+                    "error_code": type(exc).__name__,
                 },
             )
             raise
@@ -306,12 +324,29 @@ def build_voice_loop(
             "device": device,
         },
     )
-    stt = _vl().SpeechToText(
+    native_stt = _vl().SpeechToText(
         model_name=whisper_model,
         device=device,
         language=language,
         async_load=True,
+        foreground=foreground,
     )
+    speech_cfg = getattr(_vl().settings, "speech", None)
+    if getattr(speech_cfg, "enabled", None) is True:
+        # S35: route desktop STT through the same policy-enforcing
+        # SpeechRouter the authenticated mobile gateway uses, so
+        # ``policy_mode`` (including Local Only), ``allow_cloud``, and
+        # ``voicestudio_enabled`` are never bypassed by inspecting
+        # ``speech.stt_provider`` directly. ``speech.enabled=false`` (the
+        # default) remains the explicit rollback to the unchanged native
+        # Whisper path.
+        from rex.speech.desktop_adapter import RoutedDesktopSTT
+        from rex.speech.registry import build_default_router
+
+        router = build_default_router(_vl().settings)
+        stt = RoutedDesktopSTT(router, native_stt=native_stt)
+    else:
+        stt = native_stt
     _vl().logger.info(
         "[Pipeline] STT initialised (background model load in progress)",
         extra={"event": "pipeline_stage_ok", "stage": "stt"},
@@ -344,6 +379,9 @@ def build_voice_loop(
 
     async def _speak_for_callback(text: str) -> None:
         await tts.speak(text, speaker_wav=speaker_wav)
+
+    async def _speak_timer_review(text: str) -> None:
+        await tts.speak(text, speaker_wav=speaker_wav, require_exact_audio=True)
 
     async def _speak_default_for_callback(text: str) -> None:
         await tts.speak(text)
@@ -400,6 +438,7 @@ def build_voice_loop(
             record_phrase=mic.record_phrase,
             transcribe=lambda audio: stt.transcribe(audio, sample_rate),
             speak=_speak_for_callback,
+            speak_timer_review=_speak_timer_review,
             speak_streaming=lambda sentences: tts.speak_streaming(
                 sentences, speaker_wav=speaker_wav
             ),
@@ -407,6 +446,13 @@ def build_voice_loop(
             acknowledge=ack.play,
             post_stt_acknowledge=post_stt_ack,
             identify_speaker=identify_speaker,
+            recognize_speaker=(
+                partial(identify_speaker, update_session=False)
+                if identify_speaker is not None
+                else None
+            ),
+            diagnostic_callback=diagnostic_callback,
+            foreground=foreground,
             sample_rate=sample_rate,
         ),
     )
@@ -436,5 +482,8 @@ def _resolve_voice_reference() -> str | None:
 
         return None
     except Exception as exc:
-        _vl().logger.warning("Failed to resolve voice reference: %s", exc)
+        _vl().logger.warning(
+            "Failed to resolve voice reference",
+            extra={"event": "voice_reference_resolution_failed", "error_code": type(exc).__name__},
+        )
         return None

@@ -1,3 +1,5 @@
+import type { AgentDraftAutomationField, StoredAgentAutomation } from './agentDraftAutomation'
+
 export interface StatusResponse {
   ok: boolean
   status?: string
@@ -61,6 +63,15 @@ export interface ContextPrivacyResponse {
   uploads?: ContextUploadSetting[]
   location?: ContextLocationSetting
   proactive_assistance?: boolean
+  contextual_daily_limit?: 1 | 2
+  dreaming_consent?: boolean
+  commute_destination_consents?: {
+    source_id: string
+    kind: 'traffic' | 'weather'
+    provider_id: string
+    enabled: boolean
+  }[]
+  commute_destination_consent?: boolean
   source?: ContextSourceSetting
   upload?: ContextUploadSetting
   error?: string
@@ -122,13 +133,35 @@ export interface TaskRun {
 
 export interface Task {
   id: string
+  agentMonitor?: boolean
+  monitorBlocked?: boolean
+  reviewedLight?: boolean
   name: string
   prompt: string
   schedule: string
   nextRun: string
   status: 'active' | 'paused' | 'error'
   lastRun?: { timestamp: string; result: 'success' | 'failed' }
+  lastInterruptedAt?: string | null
 }
+
+export interface WorkflowStepPreview {
+  workflowId: string
+  stepId: string
+  digest: string
+  title: string
+  description: string
+}
+
+export interface WorkflowReviewPage {
+  reviews: Array<{ approvalId: string; digest: string; title: string; description: string }>
+  next: string | null
+}
+
+export type WorkflowReviewDecision = 'approved' | 'denied' | 'cancelled'
+export type WorkflowLightRun = 'verified' | 'attempted_unverified' | 'not_run' | 'unknown' | 'cancelled' | 'schedule_conflict' |
+  'learning_pending' | 'learning_unknown'
+export type WorkflowLightSchedule = 'scheduled' | 'schedule_unknown' | 'cancelled'
 
 export interface TaskInput {
   id?: string
@@ -181,7 +214,9 @@ export interface ReminderInput {
 export interface Memory {
   id: string
   text: string
+  preview?: string
   category: string
+  creationSource?: 'cli' | 'desktop' | null
   createdAt: string // ISO date string
   updatedAt: string // ISO date string
 }
@@ -253,6 +288,9 @@ export interface VoiceStartOptions {
 }
 
 export interface VoiceSettings {
+  backgroundVoiceEnabled: boolean
+  microphoneDeviceIndex: number | null
+  speakerDeviceIndex: number | null
   microphoneDeviceId: string
   speakerDeviceId: string
   ttsEngine: 'system' | 'openai' | 'elevenlabs' | 'xtts' | 'edge-tts' | 'pyttsx3'
@@ -576,8 +614,10 @@ export interface SMSMessage {
 // ---------------------------------------------------------------------------
 
 export type NotificationPriority = 'low' | 'medium' | 'high' | 'critical'
-export type NotificationChannel = 'desktop' | 'digest' | 'sms' | 'email'
+export type NotificationChannel = 'desktop' | 'digest' | 'sms' | 'email' | 'inbox'
 
+// One record from the authenticated owner's canonical notification inbox.
+// There is no notification action protocol, so records carry no action URLs.
 export interface GuiNotification {
   id: string
   title: string
@@ -591,8 +631,6 @@ export interface GuiNotification {
   delivered_at?: string
   read_at?: string
   escalation_due_at?: string
-  action_url?: string
-  action_label?: string
 }
 
 export interface SMSThread {
@@ -668,11 +706,15 @@ export interface SetupAudioDevice {
   name: string
   max_input_channels: number
   max_output_channels: number
+  host_api?: string
+  alias_count?: number
 }
 
 export interface SetupAudioDevicesResponse {
   ok: boolean
   devices: SetupAudioDevice[]
+  microphones?: SetupAudioDevice[]
+  speakers?: SetupAudioDevice[]
   error?: string
 }
 
@@ -686,6 +728,8 @@ export interface SetupCompletePayload {
   password: string
   llm_provider: string
   llm_api_key?: string
+  openai_base_url?: string
+  openai_model?: string
   tts_provider: string
   tts_voice_id: string
   microphone_device_index: number | null
@@ -749,12 +793,22 @@ export interface PairedDevice {
   grant_revoked_at: string | null
 }
 
+export interface PendingPresenceEnrollment {
+  enrollment_id: string
+  presence_key_id: string
+  device_id: string
+  device_name: string
+  platform: string
+  requested_at: string
+}
+
 export interface PairingResponse<T = undefined> {
   ok: boolean
   error?: string
   challenge?: PairingChallenge
   requests?: PendingPairingRequest[]
   devices?: PairedDevice[]
+  enrollments?: PendingPresenceEnrollment[]
   desktop_id?: string
   grant?: T
   revoked?: boolean
@@ -841,19 +895,322 @@ export interface ChatRecoveryPlan {
   blocked: boolean
 }
 
+export interface ConversationSummary {
+  id: string
+  title: string
+  created_at: string
+  updated_at: string
+  archived_at: string | null
+}
+
+export interface ConversationMessage {
+  id: number
+  role: 'user' | 'assistant'
+  content: string
+  timestamp: string
+}
+
+export const CHATGPT_PLAN_REVIEW_LIMIT = 480
+export type ChatGptPlanAction = 'connect' | 'add' | 'status' | 'select' | 'sign_out' | 'catalog' |
+  'choose_model' | 'review_text' | 'submit_text'
+export type ChatGptPlanStatus = 'connected' | 'permission_required' | 'cancelled' | 'busy' | 'failed' |
+  'signed_out' | 'expired' | 'revocation_unconfirmed' | 'declined' | 'timed_out' | 'catalog_ready' |
+  'model_saved' | 'model_unavailable' | 'reviewed_locally' | 'review_incomplete' | 'submission_unavailable' | 'completed'
+export interface ChatGptPlanResult {
+  status: ChatGptPlanStatus
+  selected?: string | null
+  accounts?: { id: string; label: string }[]
+  models?: { slug: string; name: string }[]
+  savedModel?: string | null
+  reply?: string
+}
+
+export interface WorkspaceAgent {
+  agentId: string
+  name: string
+  scope: string
+}
+
+export interface WorkspaceAgentRevision extends WorkspaceAgent {
+  revision: string
+  lifecycle: 'draft' | 'validated' | 'approved' | 'active' | 'paused' | 'revoked'
+}
+
+export type FileAgentConsentResult =
+  | { status: 'ready'; expiresAt: string | null }
+  | { status: 'saved'; expiresAt: string }
+  | { status: 'cleared' | 'cancelled' | 'unavailable' }
+
+export type AgentRestriction = 'pause' | 'revoke' | 'private_memory'
+
+export type AgentDraftEditResult =
+  | { status: 'ready'; draft: WorkspaceAgent & { revision: string } }
+  | { status: 'archived' | 'unavailable' | 'cancelled' | 'conflict' | 'model_unavailable' | 'procedure_unavailable' }
+export type AgentDraftTextField = 'purpose' | 'instructions'
+export const unsupportedAgentDraftPolicyLabels = {
+  verification: 'verification policy',
+  escalation: 'escalation policy',
+  audit: 'audit policy',
+  resourceLimits: 'unsupported resource limits',
+  readRetries: 'unsupported retry settings',
+  privateMemory: 'unsupported private memory settings',
+  delegation: 'unsupported delegation settings'
+} as const
+
+export type AgentDraftUnsupportedPolicy = keyof typeof unsupportedAgentDraftPolicyLabels
+export type AgentDraftTextResult =
+  | { status: 'ready'; purpose: string | null; instructions: string | null; wallSeconds: number | null;
+      toolCalls: number | null; inputTokens: number | null; outputTokens: number | null;
+      readRetries: number | null; privateMemory?: boolean | null; clockAllowed?: boolean | null; motionAllowed?: boolean | null;
+      manualTrigger?: boolean | null; inboxNotice?: boolean | null }
+  | { status: 'unavailable' | 'conflict' }
+export type AgentDraftReferenceReview =
+  | {
+    status: 'ready'
+    capabilities: 'none' | 'deny_only' | 'resolved' | 'invalid_binding' | 'unknown_capability'
+    skills: 'none' | 'resolved' | 'invalid_reference' | 'unavailable'
+    model: 'none' | 'local_policy' | 'invalid_policy' | 'unsupported_provider'
+    configuredModel: 'not_applicable' | 'route_unavailable' | 'outside_allowlist' | 'matches_configuration'
+    residentModel: 'not_applicable' | 'unavailable' | 'route_unavailable' | 'cold' | 'busy' | 'ready'
+    runtimePolicy: 'supported' | 'blocked'
+    approvalPolicyBlocked?: true
+    delegationPolicyBlocked?: true
+    unsupportedPolicies?: readonly AgentDraftUnsupportedPolicy[]
+    storedAutomation?: StoredAgentAutomation
+    removableCapabilities?: readonly string[]
+    unknownAllowanceCount?: number
+    obsoleteProcedureCount?: number
+  }
+  | { status: 'unavailable' | 'conflict' }
+
+export type AgentDraftLifecycleResult = {
+  status: 'validated' | 'approved' | 'activated' | 'paused' | 'resumed' | 'revoked' |
+    'private_memory_withdrawn' | 'blocked' | 'unavailable' | 'cancelled' | 'conflict'
+  storedAutomation?: StoredAgentAutomation
+}
+
+export interface AgentMonitorCandidate extends WorkspaceAgent {
+  paused: boolean
+  scheduleLabel?: string
+}
+
+export type DailyMonitorTime = { time: string; timeZone: string }
+
+export type DesktopAgentResult = { status: 'unavailable' } | { status: 'ready'; reply: string }
+export type AgentActionOutcome = 'completed' | 'verified' | 'unverified' | 'failed' | 'cancelled'
+export interface AgentRunSummary {
+  calendarStarted: boolean
+  inboxStarted: boolean
+  homeLightStarted?: true
+  repositoryStarted?: true
+  timerStarted?: true
+  fileStarted?: true
+  runId: string
+  status: 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
+  durationMs: number | null
+  agentVersion: number
+  linkedActionCount: number | null
+  actionOutcomes: (AgentActionOutcome | null)[] | null
+}
+export type AgentRunHistoryResult = { status: 'unavailable' } | { status: 'ready'; runs: AgentRunSummary[] }
+export type DesktopSuggestionReview = { status: 'unavailable' } | { status: 'ready'; items: string[] }
+
+/** One content-free event from Rex Core's opt-in turn flight recorder. */
+export interface TurnDiagnosticEvent {
+  origin: 'turn' | 'voice' | 'verification' | 'resource'
+  name: string
+  offsetMs: number
+  durationMs: number | null
+  details: Record<string, string>
+}
+/** The owner's latest finished turn trace with Core's observed-fact explanation. */
+export interface TurnDiagnosticTrace {
+  source: string | null
+  outcome: string
+  turns: number
+  truncated: boolean
+  droppedDetails: number
+  events: TurnDiagnosticEvent[]
+  failingStage: string | null
+  facts: string[]
+  nextEvidence: string[]
+  completeTimeline: boolean
+}
+export type TurnDiagnosticPreview =
+  | { status: 'unavailable' }
+  | { status: 'ready'; enabled: boolean; trace: TurnDiagnosticTrace | null }
+/** Saving happens only after a native review; `saved` means the written file read back exactly. */
+export type TurnDiagnosticExport =
+  | { status: 'unavailable' | 'expired' | 'cancelled' | 'unverified' }
+  | { status: 'saved'; fileName: string; sha256: string }
+
+export type AgentWorkspacesResult =
+  | {
+      status: 'ready'
+      workspaces: { scope: string; allowed: boolean }[]
+      definitionsAvailable: boolean
+      monitorCandidates: AgentMonitorCandidate[]
+      monitorInbox?: (WorkspaceAgent & { jobId: string; expiresAt: string | null })[]
+      memoryAgents: WorkspaceAgent[]
+      localAgents?: WorkspaceAgent[]
+      agentRevisions?: WorkspaceAgentRevision[]
+    }
+  | { status: 'unavailable' | 'cancelled' }
+
+export type AgentMonitorRegistrationResult = 'scheduled' | 'resumed' | 'unavailable' | 'cancelled'
+export type AgentWorkspaceCreateResult = { status: 'created' | 'cancelled' | 'conflict' | 'unavailable' }
+export type McpDraftsResult =
+  | { status: 'ready'; visit: number; drafts: { serverId: string; transport: 'http' | 'stdio' }[] }
+  | { status: 'unavailable' }
+export type McpDraftEditResult = { status: 'saved' | 'cancelled' | 'conflict' | 'invalid' | 'limit' | 'unavailable' }
+export type McpCatalogReviewResult =
+  | { status: 'ready'; tools: string[]; rejected: number }
+  | { status: 'unavailable' }
+export type AgentNoteResult =
+  | { status: 'ready'; note: string; revision: string | null }
+  | { status: 'unavailable' | 'cancelled' }
+export type ScheduledMonitoringResult =
+  | { status: 'ready'; expiresAt: string | null; paused: boolean }
+  | { status: 'unavailable' | 'cancelled' }
+export type CalendarConsentKind = 'monitor' | 'notify'
+export type AgentConsentResult =
+  | { status: 'saved'; expiresAt: string }
+  | { status: 'cleared' | 'cancelled' | 'unavailable' }
+export type CalendarAgentConsentResult = AgentConsentResult
+export type CalendarConsentResult =
+  | { status: 'ready'; configured: boolean; paused: boolean; monitorExpiresAt: string | null; notifyExpiresAt: string | null }
+  | { status: 'unavailable' | 'cancelled' }
+export type AgentConsentStatus =
+  | { status: 'ready'; approval: { name: string; scope: string; expiresAt: string; entityId?: string; repository?: string } | null }
+  | { status: 'unavailable' }
+export type TimerAgentCandidate = { timerId: string; name: string | null; deadlineAt: string }
+export type TimerAgentCandidates =
+  | { status: 'ready'; timers: TimerAgentCandidate[] }
+  | { status: 'unavailable' }
+export type RepositoryArchiveSelection = {
+  agentId: string
+  scope: string
+  repository: string
+  repositoryId: string
+  appId: string
+  installationId: string
+}
+export type CalendarAgentConsentStatus = AgentConsentStatus
+
 export interface RexAPI {
   sendChat: (message: string) => Promise<string>
+  conversation: (action: 'create' | 'list' | 'open' | 'rename' | 'archive', payload?: Record<string, unknown>) => Promise<unknown>
   sendChatStream: (
     message: string,
     onToken: (token: string) => void,
     cancel?: ChatStreamCancelHandle,
     onStatus?: (status: ChatStreamStatus) => void,
-    onRecovery?: (recovery: ChatRecoveryPlan) => void
+    onRecovery?: (recovery: ChatRecoveryPlan) => void,
+    conversationId?: string
   ) => Promise<void>
   getStatus: () => Promise<StatusResponse>
   onStatusChange: (cb: (status: string) => void) => (() => void)
   onTurnStatus: (cb: (update: TurnStatusUpdate) => void) => (() => void)
   getSettings: (section: string) => Promise<Settings>
+  listAgentWorkspaces: (requestId: string) => Promise<AgentWorkspacesResult>
+  cancelAgentWorkspaceList: (requestId: string) => Promise<void>
+  listAgentRuns: (requestId: string, agent: string, scope: string) => Promise<AgentRunHistoryResult>
+  cancelAgentRunHistory: (requestId: string) => Promise<void>
+  createFirstAgentWorkspace: (requestId: string) => Promise<AgentWorkspaceCreateResult>
+  createAgentDraft: (scope: string, requestId: string, name: string, purpose: string,
+    instructions: string) => Promise<AgentDraftEditResult>
+  cloneAgentDraft: (agentId: string, scope: string, revision: string, requestId: string,
+    name: string) => Promise<AgentDraftEditResult>
+  setAgentDraftModel: (agentId: string, scope: string, revision: string, requestId: string) => Promise<AgentDraftEditResult>
+  renameAgentDraft: (agentId: string, scope: string, revision: string, requestId: string,
+    name: string) => Promise<AgentDraftEditResult>
+  getAgentDraftText: (agentId: string, scope: string, revision: string, requestId: string) => Promise<AgentDraftTextResult>
+  setAgentDraftText: (agentId: string, scope: string, revision: string, requestId: string,
+    field: AgentDraftTextField, text: string) => Promise<AgentDraftEditResult>
+  setAgentDraftWallLimit: (agentId: string, scope: string, revision: string, requestId: string,
+    seconds: number) => Promise<AgentDraftEditResult>
+  setAgentDraftToolLimit: (agentId: string, scope: string, revision: string, requestId: string,
+    toolCalls: number) => Promise<AgentDraftEditResult>
+  setAgentDraftInputTokenLimit: (agentId: string, scope: string, revision: string, requestId: string,
+    tokens: number) => Promise<AgentDraftEditResult>
+  setAgentDraftOutputTokenLimit: (agentId: string, scope: string, revision: string, requestId: string,
+    tokens: number) => Promise<AgentDraftEditResult>
+  setAgentDraftReadRetryLimit: (agentId: string, scope: string, revision: string, requestId: string,
+    retries: number) => Promise<AgentDraftEditResult>
+  setAgentDraftPrivateMemory: (agentId: string, scope: string, revision: string, requestId: string,
+    allowed: boolean) => Promise<AgentDraftEditResult>
+  setAgentDraftClock: (agentId: string, scope: string, revision: string, requestId: string,
+    allowed: boolean) => Promise<AgentDraftEditResult>
+  setAgentDraftMotion: (agentId: string, scope: string, revision: string, requestId: string,
+    allowed: boolean) => Promise<AgentDraftEditResult>
+  archiveAgentDraft: (agentId: string, scope: string, revision: string, requestId: string) => Promise<AgentDraftEditResult>
+  inspectAgentDraftReferences: (agentId: string, scope: string, revision: string, requestId: string) => Promise<AgentDraftReferenceReview>
+  addAgentDraftProcedure: (agentId: string, scope: string, revision: string, requestId: string,
+                           name: string) => Promise<AgentDraftEditResult>
+  removeAgentDraftProcedure: (agentId: string, scope: string, revision: string, requestId: string,
+    name: string) => Promise<AgentDraftEditResult>
+  removeAgentDraftCapability: (agentId: string, scope: string, revision: string, requestId: string,
+    capabilityId: string | null) => Promise<AgentDraftEditResult>
+  removeObsoleteAgentDraftProcedures: (agentId: string, scope: string, revision: string,
+    requestId: string) => Promise<AgentDraftEditResult>
+  clearAgentDraftAutomation: (agentId: string, scope: string, revision: string,
+    requestId: string) => Promise<AgentDraftEditResult>
+  clearAgentDraftPolicy: (agentId: string, scope: string, revision: string,
+    requestId: string, policy: AgentDraftUnsupportedPolicy) => Promise<AgentDraftEditResult>
+  setAgentDraftAutomation: (agentId: string, scope: string, revision: string, requestId: string,
+    field: AgentDraftAutomationField, selected: boolean) => Promise<AgentDraftEditResult>
+  validateAgentDraft: (agentId: string, scope: string, revision: string, requestId: string) => Promise<AgentDraftLifecycleResult>
+  approveAgentDraft: (agentId: string, scope: string, revision: string, requestId: string) => Promise<AgentDraftLifecycleResult>
+  activateAgentDraft: (agentId: string, scope: string, revision: string, requestId: string) => Promise<AgentDraftLifecycleResult>
+  resumeAgent: (agentId: string, scope: string, revision: string, requestId: string) => Promise<AgentDraftLifecycleResult>
+  reapproveAgent: (agentId: string, scope: string, revision: string, requestId: string) => Promise<AgentDraftLifecycleResult>
+  restrictAgent: (agentId: string, scope: string, revision: string, requestId: string,
+    restriction: AgentRestriction) => Promise<AgentDraftLifecycleResult>
+  cancelAgentDraftConfirmation: (requestId: string) => Promise<void>
+  runDesktopAgent: (id: string, agent: string, workspace: string, text: string) => Promise<DesktopAgentResult>
+  runDesktopTypedPlan: (id: string, objective: string) => Promise<DesktopAgentResult>
+  cancelDesktopTypedPlan: (id: string) => Promise<void>
+  requestDesktopAgentMotion: (id: string, agent: string, workspace: string) => Promise<DesktopAgentResult>
+  reviewDesktopSuggestions: (id: string) => Promise<DesktopSuggestionReview>
+  cancelDesktopSuggestionReview: (id: string) => Promise<void>
+  previewTurnDiagnostics: (id: string) => Promise<TurnDiagnosticPreview>
+  exportTurnDiagnostics: (id: string) => Promise<TurnDiagnosticExport>
+  cancelTurnDiagnostics: (id: string) => Promise<void>
+  cancelDesktopAgent: (id: string) => Promise<void>
+  listMcpDrafts: (scope: string) => Promise<McpDraftsResult>
+  reviewMcpCatalog: (scope: string, serverId: string, visit: number, requestId: number) => Promise<McpCatalogReviewResult>
+  replaceMcpEndpoint: (scope: string, serverId: string, visit: number, requestId: number,
+    endpoint: string) => Promise<McpDraftEditResult>
+  createMcpDraft: (scope: string, serverId: string, visit: number, requestId: number,
+    endpoint: string) => Promise<McpDraftEditResult>
+  cancelMcpDraftOperation: (requestId: number) => Promise<void>
+  setAgentWorkspaceAccess: (scope: string, allowed: boolean, requestId: string) =>
+    Promise<{ status: 'saved' | 'cancelled' | 'unavailable' }>
+  registerAgentMonitor: (agentId: string, resume: boolean, requestId: string, daily?: DailyMonitorTime) => Promise<AgentMonitorRegistrationResult>
+  setMonitorInboxConsent: (jobId: string, allowed: boolean, requestId: string) =>
+    Promise<'inbox_allowed' | 'inbox_revoked' | 'cancelled' | 'unavailable'>
+  getAgentNote: (agentId: string, scope: string, requestId: string) => Promise<AgentNoteResult>
+  setAgentNote: (agentId: string, scope: string, note: string, revision: string | null, requestId: string) => Promise<AgentNoteResult>
+  getScheduledMonitoring: (requestId: string) => Promise<ScheduledMonitoringResult>
+  setScheduledMonitoring: (allowed: boolean, requestId: string) => Promise<ScheduledMonitoringResult>
+  getCalendarConsent: (requestId: string) => Promise<CalendarConsentResult>
+  getCalendarAgentConsent: (requestId: string) => Promise<CalendarAgentConsentStatus>
+  getInboxAgentConsent: (requestId: string) => Promise<AgentConsentStatus>
+  getHomeLightAgentConsent: (requestId: string) => Promise<AgentConsentStatus>
+  listTimerAgentCandidates: (requestId: string) => Promise<TimerAgentCandidates>
+  saveFileAgentConsent: (agentId: string, scope: string, revision: string, requestId: string) => Promise<FileAgentConsentResult>
+  getFileAgentConsent: (requestId: string) => Promise<FileAgentConsentResult>
+  clearFileAgentConsent: (requestId: string) => Promise<FileAgentConsentResult>
+  getTimerAgentConsent: (requestId: string) => Promise<AgentConsentStatus>
+  getRepositoryAgentConsent: (requestId: string) => Promise<AgentConsentStatus>
+  setCalendarConsent: (kind: CalendarConsentKind, allowed: boolean, requestId: string) => Promise<CalendarConsentResult>
+  setCalendarAgentConsent: (agentId: string | null, scope: string | null, requestId: string) => Promise<CalendarAgentConsentResult>
+  setInboxAgentConsent: (agentId: string | null, scope: string | null, requestId: string) => Promise<AgentConsentResult>
+  setHomeLightAgentConsent: (agentId: string | null, scope: string | null, entityId: string | null, requestId: string) => Promise<AgentConsentResult>
+  setTimerAgentConsent: (agentId: string | null, scope: string | null, timerId: string | null, requestId: string) => Promise<AgentConsentResult>
+  setRepositoryAgentConsent: (selection: RepositoryArchiveSelection | null, requestId: string) => Promise<AgentConsentResult>
+  chatGptPlan: (action: ChatGptPlanAction, requestId: string, accountId?: string, modelSlug?: string, text?: string) => Promise<ChatGptPlanResult>
+  cancelChatGptPlan: (requestId: string) => Promise<void>
   getContextPrivacy: () => Promise<ContextPrivacyResponse>
   updateContextPrivacy: (
     command: string,
@@ -878,6 +1235,15 @@ export interface RexAPI {
   stopVoice: () => Promise<void>
   getTasks: () => Promise<Task[]>
   saveTask: (task: TaskInput) => Promise<Task>
+  saveWorkflowDraft: (title: string, plannedStep: string) => Promise<void>
+  saveLightPowerDraft: (title: string, entityId: string, power: 'on' | 'off') => Promise<WorkflowStepPreview>
+  requestWorkflowReview: (workflowId: string, stepId: string, digest: string) => Promise<void>
+  listWorkflowReviews: (after: string, approved?: boolean) => Promise<WorkflowReviewPage>
+  confirmWorkflowReview: (approvalId: string, digest: string) => Promise<WorkflowReviewDecision>
+  isLearnedLightPilotEnabled: () => Promise<boolean>
+  runLearnedLight: (query: string) => Promise<WorkflowLightRun>
+  runApprovedWorkflow: (approvalId: string, digest: string) => Promise<WorkflowLightRun>
+  scheduleApprovedWorkflow: (approvalId: string, digest: string) => Promise<WorkflowLightSchedule>
   deleteTask: (taskId: string) => Promise<void>
   setTaskEnabled: (taskId: string, enabled: boolean) => Promise<Task>
   getTaskHistory: (taskId: string) => Promise<TaskRun[]>
@@ -928,13 +1294,14 @@ export interface RexAPI {
   getSMSThread: (threadId: string) => Promise<SMSThread>
   sendSMS: (to: string, body: string) => Promise<SMSMessage>
   getNotifications: () => Promise<GuiNotification[]>
-  markNotificationRead: (id: string) => Promise<void>
-  dismissNotification: (id: string) => Promise<void>
+  markNotificationRead: (id: string) => Promise<GuiNotification>
+  dismissNotification: (id: string) => Promise<GuiNotification>
+  markNotificationsRead: (ids: string[]) => Promise<GuiNotification[]>
   getUnreadNotificationCount: () => Promise<number>
   onNewNotification: (cb: (notification: GuiNotification) => void) => void
   listWakeWords: () => Promise<{ ok: boolean; wake_words: WakeWordInfo[]; error?: string; warning?: string }>
   getSetupWakeWordStatus: (wakeWordId: string) => Promise<WakeWordStatus>
-  getWakeWordStatus: (settings?: VoiceSettings) => Promise<WakeWordStatus>
+  getWakeWordStatus: (settings?: Partial<VoiceSettings>) => Promise<WakeWordStatus>
   previewWakeWordSample: (
     wakeWordId: string
   ) => Promise<{ ok: boolean; audio_base64?: string; has_sample?: boolean; error?: string }>
@@ -973,6 +1340,8 @@ export interface RexAPI {
     samples: number[][]
   ) => Promise<{ ok: boolean; enrollment?: VoiceEnrollment; error?: string }>
   deleteVoiceEnrollment: (userId: string) => Promise<{ ok: boolean; deleted?: boolean; error?: string }>
+  beginMicrophoneCapture: () => Promise<{ ok: boolean; id?: string }>
+  endMicrophoneCapture: (id: string) => Promise<void>
   sendChatAudio: (
     audioBase64: string
   ) => Promise<{ ok: boolean; transcript?: string; error?: string }>
@@ -1007,6 +1376,10 @@ export interface RexAPI {
   getSetupStatus: () => Promise<SetupStatusResponse>
   getSetupAudioDevices: () => Promise<SetupAudioDevicesResponse>
   testSetupAudioDevice: (kind: 'microphone' | 'speaker', deviceIndex: number) => Promise<SetupAudioTestResponse>
+  discoverSetupAiModels: (
+    provider: ModelDiscoveryProvider,
+    endpoint: string
+  ) => Promise<ModelDiscoveryResponse>
   completeSetup: (payload: SetupCompletePayload) => Promise<SetupCompleteResponse>
   createPairingChallenge: (scopes: string[]) => Promise<PairingResponse>
   listPendingPairings: () => Promise<PairingResponse>
@@ -1014,6 +1387,8 @@ export interface RexAPI {
   denyPairing: (requestId: string) => Promise<PairingResponse>
   listPairedDevices: () => Promise<PairingResponse>
   revokePairedDevice: (deviceId: string) => Promise<PairingResponse>
+  approvePresenceEnrollment: (enrollmentId: string) => Promise<PairingResponse>
+  denyPresenceEnrollment: (enrollmentId: string) => Promise<PairingResponse>
   getProfile: () => Promise<ProfileOperationResponse>
   updateProfilePreferences: (preferences: Record<string, unknown>) => Promise<ProfileOperationResponse>
   setProfileAvatar: (mimeType: string, avatarBase64: string) => Promise<ProfileOperationResponse>

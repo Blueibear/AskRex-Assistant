@@ -47,7 +47,7 @@ class _LLM:
 
     def generate(self, prompt=None, *, messages=None, config=None):
         time.sleep(0.001)
-        return "benchmark reply"
+        return "Sure, how can I help?"
 
     def stream(self, prompt=None, *, messages=None, config=None):
         time.sleep(0.001)
@@ -83,7 +83,7 @@ def test_generate_reply_emits_privacy_safe_chat_stage_timings(monkeypatch, caplo
     with caplog.at_level(logging.INFO, logger="rex.assistant"):
         result = asyncio.run(assistant.generate_reply("Explain a benchmark fixture"))
 
-    assert result == "benchmark reply"
+    assert result == "Sure, how can I help?"
     records = [
         record for record in caplog.records if getattr(record, "event", None) == "chat_latency"
     ]
@@ -132,7 +132,7 @@ def test_stream_reply_emits_privacy_safe_first_token_timings(monkeypatch, caplog
     with caplog.at_level(logging.INFO, logger="rex.assistant"):
         chunks = asyncio.run(_collect())
 
-    assert "".join(chunks).strip() == "benchmark reply"
+    assert "".join(chunks).strip() == "Sure, how can I help?"
     records = [
         record
         for record in caplog.records

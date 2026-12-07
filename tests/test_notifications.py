@@ -25,7 +25,9 @@ from rex.notifications.router import NotificationRouter
 def _store() -> NotificationStore:
     tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
     tmp.close()
-    return NotificationStore(db_path=Path(tmp.name))
+    return NotificationStore(
+        db_path=Path(tmp.name), owner_user_id="00000000-0000-4000-8000-000000000001"
+    )
 
 
 def _notification(

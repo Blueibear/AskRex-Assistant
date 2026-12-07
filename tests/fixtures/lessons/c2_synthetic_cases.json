@@ -1,0 +1,47 @@
+[
+  {
+    "schema": "askrex.lesson_case.v1",
+    "case_id": "c2-ir04-whitespace-budget",
+    "category": "context_budget",
+    "capability": "context.prompt_budget",
+    "input": {"segments": [{"text": "x"}, {"repeat": " ", "count": 50000}, {"text": "y"}]},
+    "expected": {"min_tokens": 50000},
+    "evidence_class": "synthetic"
+  },
+  {
+    "schema": "askrex.lesson_case.v1",
+    "case_id": "c2-identity-reject-not-sanitize",
+    "category": "user_id_validation",
+    "capability": "identity.validate_user_id",
+    "input": {"user_id": "../james"},
+    "expected": {"accepted": false},
+    "evidence_class": "synthetic"
+  },
+  {
+    "schema": "askrex.lesson_case.v1",
+    "case_id": "c2-unverified-stays-unverified",
+    "category": "action_transition",
+    "capability": "actions.lifecycle",
+    "input": {"path": ["authorized", "attempted", "unverified"], "target": "verified"},
+    "expected": {"allowed": false},
+    "evidence_class": "synthetic"
+  },
+  {
+    "schema": "askrex.lesson_case.v1",
+    "case_id": "c2-generic-success-not-verified",
+    "category": "legacy_status",
+    "capability": "actions.legacy_status",
+    "input": {"status": "success"},
+    "expected": {"state": "failed"},
+    "evidence_class": "synthetic"
+  },
+  {
+    "schema": "askrex.lesson_case.v1",
+    "case_id": "c2-live-news-not-ungrounded",
+    "category": "intent_route",
+    "capability": "intent.current_info",
+    "input": {"text": "what's the latest news today"},
+    "expected": {"intent_types": ["current_info", "current_info_unavailable"]},
+    "evidence_class": "synthetic"
+  }
+]

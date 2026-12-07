@@ -2,10 +2,162 @@
 
 from __future__ import annotations
 
+import os
 import ssl
 from pathlib import Path
 
 import pytest
+
+
+def test_key_permissions_are_restricted_at_first_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rex.mobile_api.tls import KEY_FILENAME, TLS_SUBDIR, ensure_server_tls_material
+
+    directory = tmp_path / TLS_SUBDIR
+    first_writes = 0
+
+    def check_permissions() -> None:
+        nonlocal first_writes
+        first_writes += 1
+        (key_path,) = directory.glob(f"{KEY_FILENAME}.tmp-*")
+        assert key_path.stat().st_size == 0
+        if os.name == "nt":
+            assert_windows_key_acl(key_path)
+        else:
+            assert key_path.stat().st_mode & 0o777 == 0o600
+
+    os_write = os.write
+
+    def observe_posix_write(fd: int, data: bytes) -> int:
+        check_permissions()
+        return os_write(fd, data)
+
+    monkeypatch.setattr(os, "write", observe_posix_write)
+    if os.name == "nt":
+        import win32file
+
+        win32_write = win32file.WriteFile
+
+        def observe_windows_write(handle, data):
+            check_permissions()
+            return win32_write(handle, data)
+
+        monkeypatch.setattr(win32file, "WriteFile", observe_windows_write)
+
+    material = ensure_server_tls_material(tmp_path)
+    assert first_writes == 1
+    assert not list(directory.glob("*.tmp-*"))
+    if os.name == "nt":
+        assert_windows_key_acl(material.key_path)
+    assert ensure_server_tls_material(tmp_path).binding(
+        advertised_host="askrex-desktop", advertised_port=8765
+    ) == material.binding(advertised_host="askrex-desktop", advertised_port=8765)
+
+
+def assert_windows_key_acl(path: Path) -> None:
+    import ntsecuritycon
+    import win32api
+    import win32con
+    import win32security
+
+    descriptor = win32security.GetFileSecurity(str(path), win32security.DACL_SECURITY_INFORMATION)
+    control, _revision = descriptor.GetSecurityDescriptorControl()
+    assert control & win32security.SE_DACL_PROTECTED
+    dacl = descriptor.GetSecurityDescriptorDacl()
+    assert dacl.GetAceCount() == 1
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+    try:
+        sid, _attributes = win32security.GetTokenInformation(token, win32security.TokenUser)
+    finally:
+        token.Close()
+    matches_expected_ace = dacl.GetAce(0) == (
+        (win32security.ACCESS_ALLOWED_ACE_TYPE, 0),
+        ntsecuritycon.FILE_ALL_ACCESS,
+        sid,
+    )
+    assert matches_expected_ace
+
+
+def test_key_write_failure_cleans_up_and_allows_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rex.mobile_api.tls import (
+        CERT_FILENAME,
+        KEY_FILENAME,
+        TLS_SUBDIR,
+        MobileTlsConfigurationError,
+        ensure_server_tls_material,
+    )
+
+    def fail_write(*_args):
+        raise OSError("simulated private-key write failure")
+
+    with monkeypatch.context() as patch:
+        if os.name == "nt":
+            import win32file
+
+            patch.setattr(win32file, "WriteFile", fail_write)
+        else:
+            patch.setattr(os, "write", fail_write)
+        with pytest.raises(MobileTlsConfigurationError, match="could not be written securely"):
+            ensure_server_tls_material(tmp_path)
+
+    directory = tmp_path / TLS_SUBDIR
+    assert not (directory / KEY_FILENAME).exists()
+    assert not (directory / CERT_FILENAME).exists()
+    assert not list(directory.glob("*.tmp-*"))
+    ensure_server_tls_material(tmp_path).build_ssl_context()
+
+
+def test_unverified_key_permissions_prevent_any_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rex.mobile_api.tls import (
+        TLS_SUBDIR,
+        MobileTlsConfigurationError,
+        ensure_server_tls_material,
+    )
+
+    def unexpected_write(*_args):
+        pytest.fail("private-key write attempted before successful permission verification")
+
+    if os.name == "nt":
+        import win32file
+        import win32security
+
+        monkeypatch.setattr(
+            win32security, "GetSecurityInfo", lambda *_args: win32security.SECURITY_DESCRIPTOR()
+        )
+        monkeypatch.setattr(win32file, "WriteFile", unexpected_write)
+    else:
+
+        def deny_mode(*_args):
+            raise PermissionError("simulated private-key permission failure")
+
+        monkeypatch.setattr(os, "fchmod", deny_mode)
+        monkeypatch.setattr(os, "write", unexpected_write)
+
+    with pytest.raises(MobileTlsConfigurationError, match="could not be written securely"):
+        ensure_server_tls_material(tmp_path)
+    assert not list((tmp_path / TLS_SUBDIR).glob("*.pem*"))
+
+
+def test_legacy_key_is_hardened_without_rotating_the_binding(tmp_path: Path) -> None:
+    from rex.mobile_api.tls import ensure_server_tls_material
+
+    first = ensure_server_tls_material(tmp_path)
+    private_key = first.key_path.read_bytes()
+    first.key_path.unlink()
+    first.key_path.write_bytes(private_key)
+
+    second = ensure_server_tls_material(tmp_path)
+    assert second == first
+    second.build_ssl_context()
+    if os.name == "nt":
+        assert_windows_key_acl(second.key_path)
+    else:
+        assert second.key_path.stat().st_mode & 0o777 == 0o600
 
 
 class TestHostIsLoopback:

@@ -48,14 +48,27 @@ def message_done_event(
     conversation_id: str,
     full_content: str,
     status: str = "completed",
+    attachments: list[dict[str, object]] | None = None,
+    evidence: dict[str, object] | None = None,
 ) -> dict[str, Any]:
-    return {
+    event: dict[str, Any] = {
         "type": EVENT_MESSAGE_DONE,
         "message_id": message_id,
         "conversation_id": conversation_id,
         "full_content": full_content,
         "status": status,
     }
+    # Terminal frames mirror the HTTP terminal payload.  These are safe
+    # provenance records only: attachment bytes and storage paths never cross
+    # a chat transport boundary.
+    if attachments is not None:
+        event["attachments"] = attachments
+    # Optional FCT-01 v1 terminal evidence is emitted only after the backend
+    # validation boundary has constructed it. Transport code never invents or
+    # repairs claim/citation metadata.
+    if evidence is not None:
+        event["evidence"] = evidence
+    return event
 
 
 def error_event(

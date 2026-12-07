@@ -89,6 +89,34 @@ rex memory stats --user james
 
 Long-term memory stores structured entries organized by category with support for expiration, search, and sensitive data protection.
 
+### Consolidation rehearsal
+
+The internal DREAM-01 batch worker requires an explicit, private owner policy and
+an independently confirmed idle runtime. A foreground turn in the same process
+invalidates the captured idle window, even if the turn ends during the batch.
+The worker uses no model or tools. It records a bounded cursor and exact duplicate
+row links in a separate private checkpoint tied to the source snapshot. The
+original snapshot stays intact. After an append, the worker verifies a digest of
+the processed prefix and resumes from its cursor. Edits that change that prefix
+require a fresh scan. Future-dated entries are reconsidered at their creation
+time even if the source stays unchanged. A backward clock change also triggers
+a fresh scan. Entries with an expiration stay out of the derived links. Older
+checkpoints lacking a prefix digest or scan time are rebuilt once. The snapshot
+read and prefix verification remain bounded full-file work.
+The worker stages the checkpoint before trying the existing source write lock
+without waiting. If a writer holds it, the batch defers. The worker verifies the
+source bytes and replaces the checkpoint under that lock. The resident rehearsal
+also holds the scheduler record through replacement. A busy scheduler store or
+a retired occurrence defers the batch and preserves existing progress.
+An explicitly selected rehearsal owner gets a daily schedule bound to that
+owner. Another owner cannot inherit its pending runs. An older unbound
+schedule starts a fresh daily interval when the rehearsal owner is selected.
+
+The checkpoint is for internal review. Owners can withdraw consent and clear
+derived progress through Desktop Context & Privacy. Production scheduling,
+contradiction review, and installed idle measurements remain pending. Routine
+memory reads and writes do not invoke the batch worker.
+
 ### Features
 
 - Categorized entries (preferences, facts, etc.)
@@ -136,7 +164,7 @@ entry = ltm.add_entry(
 # Add sensitive data
 entry = ltm.add_entry(
     category="secrets",
-    content={"api_key": "secret123"},
+    content={"api_key": "secret123"},  # pragma: allowlist secret -- documentation example
     sensitive=True,
 )
 
@@ -175,7 +203,7 @@ rex memory add "preferences" '{"theme": "dark"}' --user james
 rex memory add "temp" '{"key": "value"}' --ttl=7d --user james
 
 # Add sensitive entry
-rex memory add "secrets" '{"api_key": "xxx"}' --sensitive --user james
+rex memory add "secrets" '{"api_key": "xxx"}' --sensitive --user james  # pragma: allowlist secret -- documentation example
 
 # Search entries (this user's entries only)
 rex memory search "theme" --user james

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import re
+import wave
+from collections.abc import Callable
 from importlib.util import find_spec
-from typing import cast
+from io import BytesIO
+from typing import Any, cast
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
@@ -131,30 +136,119 @@ def chunk_text_for_xtts(text: str, *, max_tokens: int = 300) -> list[str]:
     return chunks
 
 
-def apply_xtts_safe_globals() -> bool:
-    """Register XTTS checkpoint classes with torch.serialization.add_safe_globals().
+def verify_xtts_audio_decoder() -> None:
+    """Decode synthetic reference audio without loading a model or opening a device."""
+    try:
+        import torchaudio
 
-    PyTorch 2.6 changed torch.load() to default weights_only=True, which
-    blocks loading XTTS checkpoints that contain custom classes. This function
-    registers the required XTTS classes so torch.load() can deserialize them
-    without disabling the weights_only safety guard entirely.
+        audio = BytesIO()
+        with wave.open(audio, "wb") as wav:
+            wav.setparams((1, 2, 16_000, 0, "NONE", "not compressed"))
+            wav.writeframes(bytes(32_000))
+        audio.seek(0)
+        samples, rate = torchaudio.load(audio)
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        raise RuntimeError(
+            "XTTS audio decode failed. Install TorchCodec and compatible FFmpeg shared libraries."
+        ) from exc
+    if rate != 16_000 or tuple(samples.shape) != (1, 16_000):
+        raise RuntimeError("XTTS synthetic audio decode returned unexpected samples")
+
+
+# Reviewed classes the maintained coqui-tts 0.28 ``xtts_v2`` checkpoint and its
+# configuration may name, as qualified module paths. They are plain configuration
+# dataclasses. The 2026-12-01 compatibility run recorded the checkpoint's extra
+# globals as XttsArgs, XttsAudioConfig (models module) and BaseDatasetConfig.
+# Anything else in a checkpoint still fails PyTorch's weights_only check.
+REVIEWED_XTTS_GLOBALS: tuple[tuple[str, str], ...] = (
+    ("TTS.tts.configs.xtts_config", "XttsConfig"),
+    ("TTS.tts.configs.xtts_config", "XttsArgs"),
+    ("TTS.tts.configs.xtts_config", "XttsAudioConfig"),
+    ("TTS.tts.models.xtts", "XttsArgs"),
+    ("TTS.tts.models.xtts", "XttsAudioConfig"),
+    ("TTS.config.shared_configs", "BaseDatasetConfig"),
+)
+
+
+def apply_xtts_safe_globals() -> bool:
+    """Register the reviewed XTTS checkpoint classes with ``torch.serialization``.
+
+    PyTorch 2.6 made ``torch.load(weights_only=True)`` the default, which refuses
+    custom classes. This registers exactly :data:`REVIEWED_XTTS_GLOBALS` so the
+    maintained XTTS checkpoint loads without disabling that guard. Registration
+    is all or nothing: if any reviewed class cannot be imported, nothing is
+    registered and loading must not be attempted.
 
     Must be called BEFORE torch.load() is invoked for XTTS checkpoints.
 
     Returns:
-        True if safe globals were registered successfully.
-        False if TTS or torch is not installed (silently skipped).
+        True if every reviewed class was registered.
+        False if TTS or torch is missing, or any reviewed class is unavailable.
     """
     try:
         if find_spec("TTS") is None or find_spec("torch") is None:
             return False
-        import torch
-        from TTS.tts.configs.xtts_config import XttsAudioConfig, XttsConfig
+        import importlib
 
-        torch.serialization.add_safe_globals([XttsConfig, XttsAudioConfig])
+        import torch
+
+        classes: list[Callable[..., Any] | tuple[Callable[..., Any], str]] = []
+        for module_name, attribute in REVIEWED_XTTS_GLOBALS:
+            value = getattr(importlib.import_module(module_name), attribute)
+            if not isinstance(value, type):
+                return False
+            # Coqui re-exports the same class from the old module. Bind both
+            # names explicitly so torch accepts either serialized identity.
+            classes.append((value, f"{module_name}.{attribute}"))
+        torch.serialization.add_safe_globals(classes)
         return True
     except Exception:
         return False
+
+
+_CACHE_KEYWORD_ADAPTER = "_rex_xtts_cache_keyword_adapter"
+
+
+def apply_xtts_generation_compat() -> bool:
+    """Let coqui-tts 0.28 XTTS generation receive the Transformers 5.24 cache keyword.
+
+    Transformers 5.24 passes the generation key-value cache to ``forward`` as
+    ``cache=`` instead of ``past_key_values=``. Coqui-tts 0.28's
+    ``GPT2InferenceModel.forward`` still names it ``past_key_values`` and
+    accepts unknown keywords, so the cache arrives as ``None`` and synthesis
+    fails on the second generated token. This adapter only renames that one
+    keyword. Weights, restricted checkpoint loading and outputs are unchanged.
+    Older Transformers pass ``past_key_values`` and are unaffected, and a
+    future Coqui ``forward`` that accepts ``cache`` is left alone.
+
+    Returns:
+        True when the adapter is installed or not needed.
+        False when the XTTS inference module is unavailable.
+    """
+    try:
+        if find_spec("TTS") is None:
+            return False
+        from TTS.tts.layers.xtts.gpt_inference import GPT2InferenceModel
+    except Exception:
+        return False
+    forward = GPT2InferenceModel.forward
+    if getattr(forward, _CACHE_KEYWORD_ADAPTER, False):
+        return True
+    if "cache" in inspect.signature(forward).parameters:
+        return True
+
+    @functools.wraps(forward)
+    def adapted_forward(self: Any, *args: Any, cache: Any = None, **kwargs: Any) -> Any:
+        if cache is not None:
+            # ``past_key_values`` is the second positional parameter after self.
+            if len(args) > 1 or kwargs.get("past_key_values") is not None:
+                raise ValueError("XTTS generation received two key-value caches.")
+            kwargs["past_key_values"] = cache
+        return forward(self, *args, **kwargs)
+
+    setattr(adapted_forward, _CACHE_KEYWORD_ADAPTER, True)
+    GPT2InferenceModel.forward = adapted_forward
+    return True
 
 
 def get_tts_engine(engine: str) -> type:
@@ -168,16 +262,26 @@ def get_tts_engine(engine: str) -> type:
 
     Raises:
         ImportError: If the requested engine's Python dependencies are missing.
+        RuntimeError: If restricted XTTS checkpoint loading cannot be configured.
         ValueError: If *engine* is not a recognised engine name.
     """
     if engine == "xtts":
         if find_spec("TTS") is None:
-            raise ImportError("Coqui TTS is not installed. " "Install it with: pip install TTS")
-        apply_xtts_safe_globals()
+            raise ImportError(
+                "Coqui XTTS is not installed. Install it with: pip install coqui-tts==0.28.0"
+            )
+        if not apply_xtts_safe_globals():
+            raise RuntimeError("XTTS checkpoint loading is unavailable with this speech package.")
+        apply_xtts_generation_compat()
         from TTS.api import TTS
 
         return cast(type, TTS)
     raise ValueError(f"Unknown TTS engine: {engine!r}")
 
 
-__all__ = ["apply_xtts_safe_globals", "chunk_text_for_xtts", "get_tts_engine"]
+__all__ = [
+    "apply_xtts_generation_compat",
+    "apply_xtts_safe_globals",
+    "chunk_text_for_xtts",
+    "get_tts_engine",
+]

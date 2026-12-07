@@ -9,6 +9,7 @@ from flask import Blueprint, g, jsonify
 from rex.mobile_api import errors as merr
 from rex.mobile_api.auth import require_mobile_auth
 from rex.mobile_api.errors import MobileApiError
+from rex.mobile_api.presence import PresenceError
 from rex.mobile_api.services import MobileApiServices
 from rex.mobile_api.strong_auth import StrongAuthError, public_challenge_payload
 from rex.mobile_api.validation import parse_json_body, require_string_field
@@ -29,10 +30,14 @@ _REQUIRED_REASONS = {
     "approval_replayed",
     "challenge_expired",
     "challenge_replayed",
+    "presence_key_changed",
 }
+_PRESENCE_BAD_REQUEST = {"invalid_key", "invalid_challenge", "role_confusion", "key_reused"}
 
 
 def _raise_api_error(exc: StrongAuthError) -> NoReturn:
+    if exc.reason == "presence_enrollment_required":
+        raise MobileApiError(merr.PRESENCE_ENROLLMENT_REQUIRED, str(exc), 403) from exc
     if exc.reason in _BAD_REQUEST_REASONS:
         raise MobileApiError(merr.BAD_REQUEST, str(exc), 400) from exc
     if exc.reason in _PERMISSION_REASONS:
@@ -108,7 +113,67 @@ def build_strong_auth_blueprint(services: MobileApiServices) -> Blueprint:
             }
         )
 
+    @bp.post("/mobile/auth/presence/enroll-challenge")
+    @require_mobile_auth
+    def presence_enroll_challenge():
+        # The challenge is derived entirely from the authenticated session;
+        # an optional body must be an empty object.
+        payload = parse_json_body() if _has_body() else {}
+        _require_exact_fields(payload, required=set())
+        try:
+            challenge = services.presence_authority.create_challenge(g.mobile_principal)
+        except PresenceError as exc:
+            _raise_presence_error(exc)
+        return jsonify(challenge.public_payload())
+
+    @bp.post("/mobile/auth/presence/enroll")
+    @require_mobile_auth
+    def presence_enroll():
+        payload = parse_json_body()
+        _require_exact_fields(
+            payload,
+            required={
+                "challenge_id",
+                "presence_public_key",
+                "pairing_signature",
+                "presence_signature",
+            },
+        )
+        try:
+            result = services.presence_authority.submit(
+                g.mobile_principal,
+                challenge_id=require_string_field(payload, "challenge_id", max_length=128).strip(),
+                presence_public_key_b64=require_string_field(
+                    payload, "presence_public_key", max_length=512
+                ).strip(),
+                pairing_signature_b64=require_string_field(
+                    payload, "pairing_signature", max_length=256
+                ).strip(),
+                presence_signature_b64=require_string_field(
+                    payload, "presence_signature", max_length=256
+                ).strip(),
+            )
+        except PresenceError as exc:
+            _raise_presence_error(exc)
+        return jsonify(result), 202
+
     return bp
+
+
+def _has_body() -> bool:
+    from flask import request  # noqa: PLC0415
+
+    return bool(request.get_data(cache=True))
+
+
+def _raise_presence_error(exc: PresenceError) -> NoReturn:
+    if exc.reason == "key_retired":
+        raise MobileApiError(merr.PRESENCE_KEY_RETIRED, str(exc), 409) from exc
+    if exc.reason in _PRESENCE_BAD_REQUEST:
+        raise MobileApiError(merr.BAD_REQUEST, str(exc), 400) from exc
+    if exc.reason == "paired_session_required":
+        raise MobileApiError(merr.PERMISSION_DENIED, str(exc), 403) from exc
+    raise MobileApiError(merr.STRONG_AUTH_INVALID, str(exc), 403) from exc
 
 
 __all__ = ["build_strong_auth_blueprint"]

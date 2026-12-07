@@ -76,7 +76,8 @@ Currently authorized mobile capability scopes are deliberately narrow:
 - `chat.send`: HTTP, SSE, and WebSocket chat through canonical Assistant/TurnEngine.
 - `voice.use`: authenticated audio upload/STT/canonical Assistant response and protected TTS.
 - `home.control`: structured Home Assistant mutations only, requiring live user permission and S8 action-bound strong authentication.
-- Reserved future scopes include `home.read`, `tasks.read`, `tasks.write`, and `approvals.respond`; a route is not enabled merely because a scope name exists.
+- `home.read`: paired, current Home Assistant inventory with live HA permission. Provider responses are fetched from the configured endpoint without redirects, and private inventory responses are not cached.
+- Reserved future scopes include `tasks.read`, `tasks.write`, and `approvals.respond`; a route is not enabled merely because a scope name exists.
 
 Email, calendar, SMS, shell, filesystem, diagnostics, arbitrary computer control, credential/secret management, dynamic OpenClaw tools, and future unknown tools are not mobile-authorized by default.
 

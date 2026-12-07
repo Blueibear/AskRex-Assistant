@@ -16,8 +16,11 @@ be invoked uniformly by ``ToolDispatcher``.
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 import sys
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -62,6 +65,70 @@ def _run_ps(script: str, timeout: float = 10.0) -> str:
 # Volume
 # ---------------------------------------------------------------------------
 
+_VOLUME_READBACK_TIMEOUT = 10
+
+
+@dataclass(frozen=True)
+class VolumeSuccessContract:
+    """The observable verification condition for a default-output volume change."""
+
+    expected_percent: int
+    target: str = "windows_default_audio_output"
+    evidence: str = "independent_windows_readback"
+    readback_timeout_seconds: int = _VOLUME_READBACK_TIMEOUT
+
+    def preview(self) -> Mapping[str, str | int]:
+        return asdict(self)
+
+    def matches(self, observation: Any) -> bool:
+        volume = observation.get("volume") if isinstance(observation, dict) else None
+        return type(volume) is int and volume == self.expected_percent
+
+
+def _parse_volume_level(output: str) -> int | None:
+    if re.fullmatch(r"[0-9]{1,3}", output):
+        value = int(output)
+        if value <= 100:
+            return value
+    return None
+
+
+# COM method order follows the Windows SDK's endpointvolume.h.
+_AUDIO_ENDPOINT_PS = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+[ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IMMDeviceEnumerator {
+    [PreserveSig] int EnumAudioEndpoints(int dataFlow, uint stateMask, out IntPtr devices);
+    [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
+}
+[ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IMMDevice {
+    [PreserveSig] int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+}
+[ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IAudioEndpointVolume {
+    [PreserveSig] int RegisterControlChangeNotify(IntPtr callback);
+    [PreserveSig] int UnregisterControlChangeNotify(IntPtr callback);
+    [PreserveSig] int GetChannelCount(out uint count);
+    [PreserveSig] int SetMasterVolumeLevel(float decibels, ref Guid eventContext);
+    [PreserveSig] int SetMasterVolumeLevelScalar(float level, ref Guid eventContext);
+    [PreserveSig] int GetMasterVolumeLevel(out float decibels);
+    [PreserveSig] int GetMasterVolumeLevelScalar(out float pfLevel);
+}
+"@
+$enumerator = [Activator]::CreateInstance([Type]::GetTypeFromCLSID([Guid]"BCDE0395-E52F-467C-8E3D-C4579291692E"))
+$iEnum = [IMMDeviceEnumerator]$enumerator
+$device = $null
+if ($iEnum.GetDefaultAudioEndpoint(0, 1, [ref]$device) -ne 0) { throw 'Audio endpoint unavailable' }
+$iid = [Guid]"5CDF2C82-841E-4546-9722-0CF74078229A"
+$iVolObj = $null
+if ($device.Activate([ref]$iid, 23, [IntPtr]::Zero, [ref]$iVolObj) -ne 0) { throw 'Audio endpoint activation failed' }
+$iVol = [IAudioEndpointVolume]$iVolObj
+"""
+
 
 def get_volume(**kwargs: Any) -> dict[str, Any]:
     """Return the current system master volume level (0–100).
@@ -71,66 +138,14 @@ def get_volume(**kwargs: Any) -> dict[str, Any]:
     """
     _require_windows("get_volume")
     try:
-        script = (
-            "Add-Type -TypeDefinition '"
-            "using System.Runtime.InteropServices;"
-            '[Guid("5CDF2C82-841E-4546-9722-0CF74078229A")]'
-            "[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]"
-            "interface IAudioEndpointVolume {"
-            "    int _VtblGap1_6();"
-            "    int SetMasterVolumeLevelScalar(float fLevel, System.Guid pguidEventContext);"
-            "    int _VtblGap2_1();"
-            "    int GetMasterVolumeLevelScalar(out float pfLevel);"
-            "}' -PassThru | Out-Null;"
-            # Simpler approach: use the audio API via COM
-            "$wshShell = New-Object -ComObject WScript.Shell;"
-            "$volume = [math]::Round((Get-WmiObject -Query 'SELECT * FROM Win32_SoundDevice').Count);"
-            # Use nircmd or fallback to WScript approach; safest portable method:
-            "Add-Type -AssemblyName System.Windows.Forms;"
-            "$vol = [System.Windows.Forms.SendKeys]::SendWait('') ; "
-            # Use the simpler VBScript/WMI approach
-            "(New-Object -ComObject WScript.Shell).SendKeys([char]174) | Out-Null;"
-            # Actually the simplest reliable approach:
-        )
-        # Use a reliable PowerShell approach via Windows Core Audio API
-        script = r"""
-$vol = (Get-CimInstance -ClassName Win32_SoundDevice).Count
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-[ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-class MMDeviceEnumerator {}
-[ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IMMDeviceEnumerator {
-    int NotImpl1();
-    [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
-}
-[ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IMMDevice {
-    [PreserveSig] int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
-}
-[ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IAudioEndpointVolume {
-    int NotImpl1(); int NotImpl2(); int NotImpl3(); int NotImpl4(); int NotImpl5(); int NotImpl6();
-    [PreserveSig] int SetMasterVolumeLevelScalar(float fLevel, Guid pguidEventContext);
-    int NotImpl7();
-    [PreserveSig] int GetMasterVolumeLevelScalar(out float pfLevel);
-}
-"@
-$enumerator = [Activator]::CreateInstance([Type]::GetTypeFromCLSID([Guid]"BCDE0395-E52F-467C-8E3D-C4579291692E"))
-$iEnum = [IMMDeviceEnumerator]$enumerator
-$device = $null
-$iEnum.GetDefaultAudioEndpoint(0, 1, [ref]$device) | Out-Null
-$iid = [Guid]"5CDF2C82-841E-4546-9722-0CF74078229A"
-$iVolObj = $null
-$device.Activate([ref]$iid, 23, [IntPtr]::Zero, [ref]$iVolObj) | Out-Null
-$iVol = [IAudioEndpointVolume]$iVolObj
-$level = 0.0
-$iVol.GetMasterVolumeLevelScalar([ref]$level) | Out-Null
+        script = _AUDIO_ENDPOINT_PS + r"""
+$level = [single]::NaN
+if ($iVol.GetMasterVolumeLevelScalar([ref]$level) -ne 0) { throw 'Volume readback failed' }
 [math]::Round($level * 100)
 """
-        output = _run_ps(script)
-        volume = int(output.split()[-1]) if output else 0
+        volume = _parse_volume_level(_run_ps(script, timeout=_VOLUME_READBACK_TIMEOUT))
+        if volume is None:
+            return {"error": "Volume readback was unavailable"}
         logger.info("windows_settings: get_volume ok (%d)", volume)
         return {"volume": volume}
     except Exception as exc:
@@ -167,49 +182,32 @@ def set_volume(level: int = 50, confirmed: bool = False, **kwargs: Any) -> dict[
         }
 
     try:
-        script = rf"""
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-[ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-class MMDeviceEnumerator {{}}
-[ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IMMDeviceEnumerator {{
-    int NotImpl1();
-    [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
+        script = _AUDIO_ENDPOINT_PS + rf"""
+$eventContext = [Guid]::Empty
+if ($iVol.SetMasterVolumeLevelScalar({level / 100:.4f}, [ref]$eventContext) -lt 0) {{ throw 'Volume update failed' }}
+try {{
+    $readback = [single]::NaN
+    if ($iVol.GetMasterVolumeLevelScalar([ref]$readback) -eq 0) {{ [math]::Round($readback * 100) }}
+}} catch {{
+    # The write ran. Leave stdout empty so the caller retains uncertainty.
 }}
-[ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IMMDevice {{
-    [PreserveSig] int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
-}}
-[ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-interface IAudioEndpointVolume {{
-    int NotImpl1(); int NotImpl2(); int NotImpl3(); int NotImpl4(); int NotImpl5(); int NotImpl6();
-    [PreserveSig] int SetMasterVolumeLevelScalar(float fLevel, Guid pguidEventContext);
-    int NotImpl7();
-    [PreserveSig] int GetMasterVolumeLevelScalar(out float pfLevel);
-}}
-"@
-$enumerator = [Activator]::CreateInstance([Type]::GetTypeFromCLSID([Guid]"BCDE0395-E52F-467C-8E3D-C4579291692E"))
-$iEnum = [IMMDeviceEnumerator]$enumerator
-$device = $null
-$iEnum.GetDefaultAudioEndpoint(0, 1, [ref]$device) | Out-Null
-$iid = [Guid]"5CDF2C82-841E-4546-9722-0CF74078229A"
-$iVolObj = $null
-$device.Activate([ref]$iid, 23, [IntPtr]::Zero, [ref]$iVolObj) | Out-Null
-$iVol = [IAudioEndpointVolume]$iVolObj
-$iVol.SetMasterVolumeLevelScalar({level / 100:.4f}, [Guid]::Empty) | Out-Null
-$readback = 0.0
-$iVol.GetMasterVolumeLevelScalar([ref]$readback) | Out-Null
-[math]::Round($readback * 100)
 """
-        output = _run_ps(script)
-        actual = int(output.split()[-1]) if output else level
+        actual = _parse_volume_level(_run_ps(script))
+        if actual is None:
+            return {"status": "attempted_unverified", "detail": "Volume readback was unavailable"}
         logger.info("windows_settings: set_volume ok (requested=%d, actual=%d)", level, actual)
         return {"volume": actual}
+    except subprocess.TimeoutExpired:
+        return {"status": "attempted_unverified", "detail": "The volume update timed out"}
     except Exception as exc:
         logger.warning("windows_settings: set_volume error: %s", exc)
         return {"error": str(exc)}
+
+
+def verify_volume_mutation(args: dict[str, Any], output: Any) -> bool:
+    """Read the default audio endpoint again after a matching setter observation."""
+    contract = VolumeSuccessContract(int(args["level"]))
+    return contract.matches(output) and contract.matches(get_volume())
 
 
 # ---------------------------------------------------------------------------

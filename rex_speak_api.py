@@ -11,6 +11,7 @@ import time
 from collections import defaultdict, deque
 from importlib import import_module
 from importlib.util import find_spec
+from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -32,7 +33,7 @@ from rex.http_errors import (
 )
 from rex.request_logging import install_request_logging
 from rex.startup_validation import check_startup_env
-from rex.tts_utils import chunk_text_for_xtts
+from rex.tts_utils import chunk_text_for_xtts, get_tts_engine
 
 try:
     from flask_limiter import Limiter
@@ -308,11 +309,14 @@ def _get_tts_engine() -> TTS:
             from rex.compat import ensure_transformers_compatibility
 
             ensure_transformers_compatibility()
-            tts_class = import_module("TTS.api").TTS
+            # Coqui's named-model API uses this marker for the XTTS family.
+            # Apply the same restriction to the default ID and operator overrides.
+            if "xtts" in DEFAULT_TTS_MODEL:
+                tts_class = get_tts_engine("xtts")
+            else:
+                tts_class = import_module("TTS.api").TTS
         except Exception as exc:
-            raise TextToSpeechError(
-                'Failed to import Coqui TTS. Install with `pip install -e ".[ml]"`.'
-            ) from exc
+            raise TextToSpeechError("Could not initialize the configured speech engine.") from exc
         _TTS_ENGINE = tts_class(model_name=DEFAULT_TTS_MODEL, progress_bar=False)
     return _TTS_ENGINE
 
@@ -402,9 +406,6 @@ def generate_speech(text: str, language: str, user_key: str) -> bytes:
     speaker_wav = _resolve_speaker_wav(user_key)
     np, sf = _load_audio_dependencies()
 
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-        output_path = tmp.name
-
     # _tts_lock is acquired before initialization check and held until synthesis completes
     with _tts_lock:
         engine = _get_tts_engine()
@@ -442,7 +443,9 @@ def generate_speech(text: str, language: str, user_key: str) -> bytes:
                 raise TextToSpeechError("XTTS produced no audio output.")
 
             combined_audio = np.concatenate(audio_segments, axis=0)
-            sf.write(output_path, combined_audio, sample_rate)
+            with BytesIO() as output:
+                sf.write(output, combined_audio, sample_rate, format="WAV")
+                return output.getvalue()
         except TextToSpeechError:
             raise
         except Exception as exc:
@@ -450,20 +453,6 @@ def generate_speech(text: str, language: str, user_key: str) -> bytes:
                 "Speech synthesis failed during voice generation: %s", type(exc).__name__
             )
             raise TextToSpeechError("Speech synthesis failed.") from exc
-
-    try:
-        with open(output_path, "rb") as audio_file:
-            audio_bytes = audio_file.read()
-    except Exception as exc:
-        logger.warning("Failed to read synthesized audio output: %s", type(exc).__name__)
-        raise TextToSpeechError("Failed to read synthesized audio output.") from exc
-    finally:
-        try:
-            Path(output_path).unlink(missing_ok=True)
-        except PermissionError:
-            logger.debug("Skipping cleanup for locked synthesized-audio file")
-
-    return audio_bytes
 
 
 # ------------------------------------------------------------------------------
@@ -490,8 +479,19 @@ def speak() -> Response:
     language = payload.get("language") or "en"
     user_key = payload.get("user") or DEFAULT_USER
 
-    audio_bytes = generate_speech(text, language, user_key)
-    return Response(audio_bytes, mimetype="audio/wav")
+    from rex.runtime.foreground import track_runtime_foreground
+
+    try:
+        with track_runtime_foreground():
+            audio_bytes = generate_speech(text, language, user_key)
+            return Response(audio_bytes, mimetype="audio/wav")
+    except OSError as exc:
+        logger.warning("Speech service is unavailable: %s", type(exc).__name__)
+        resp, status = _typed_error_response(
+            "SERVICE_UNAVAILABLE", "Speech service is unavailable", 503
+        )
+        resp.status_code = status
+        return resp
 
 
 # ------------------------------------------------------------------------------

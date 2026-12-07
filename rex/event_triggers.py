@@ -63,7 +63,7 @@ class EventTriggerRegistry:
         """
         with self._lock:
             self._triggers[event_type].append(trigger)
-        logger.debug("Registered trigger for event type '%s': %s", event_type, trigger)
+        logger.debug("Registered event trigger")
 
     def unregister(self, event_type: str, trigger: TriggerFn) -> bool:
         """Remove a previously registered trigger.
@@ -74,7 +74,7 @@ class EventTriggerRegistry:
         with self._lock:
             try:
                 self._triggers[event_type].remove(trigger)
-                logger.debug("Unregistered trigger for event type '%s': %s", event_type, trigger)
+                logger.debug("Unregistered event trigger")
                 return True
             except ValueError:
                 return False
@@ -127,16 +127,12 @@ class EventTriggerRegistry:
         if not fns:
             return
 
-        logger.debug("Event '%s' matched %d trigger(s)", event.event_type, len(fns))
+        logger.debug("Event matched %d trigger(s)", len(fns))
         for fn in fns:
             try:
                 fn(event)
-            except Exception:
-                logger.exception(
-                    "Trigger '%s' raised an error for event '%s'",
-                    getattr(fn, "__name__", repr(fn)),
-                    event.event_type,
-                )
+            except Exception as exc:
+                logger.error("Event trigger failed (%s)", type(exc).__name__)
 
 
 # ---------------------------------------------------------------------------

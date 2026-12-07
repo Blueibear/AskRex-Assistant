@@ -10,7 +10,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from rex.runtime.cancellation import await_with_cancellation
@@ -69,6 +71,55 @@ _CHOCOLATE_CAKE_RECIPE = (
     "1 cup hot water. Bake in two greased 9-inch pans at 350 F for "
     "30 to 35 minutes, cool, and frost."
 )
+
+
+# Rex-authored replacement texts.  When post-processing substitutes one of
+# these for the model's completion, the delivered text is a canonical control
+# message, not a model factual claim (R1).
+UNVERIFIED_ACTION_CLAIM_REPLACEMENT = (
+    "I did not change anything. Please tell me exactly what you want me to add, "
+    "send, save, or update."
+)
+MEDIA_HA_BYPASS_REPLACEMENT = "I did not execute that Home Assistant command."
+TOOL_SYNTAX_SUPPRESSED_REPLACEMENT = "I could not complete that tool request."
+TOOL_REQUEST_FAILED_REPLACEMENT = "Sorry, I could not complete that tool request."
+CANONICAL_CONTROL_MESSAGES = frozenset(
+    {
+        UNVERIFIED_ACTION_CLAIM_REPLACEMENT,
+        MEDIA_HA_BYPASS_REPLACEMENT,
+        TOOL_SYNTAX_SUPPRESSED_REPLACEMENT,
+        TOOL_REQUEST_FAILED_REPLACEMENT,
+    }
+)
+
+# Per-turn record of control messages Rex itself substituted.  Matching the
+# delivered string against CANONICAL_CONTROL_MESSAGES is not enough: a model
+# can emit the same words (F2).  Only a substitution recorded here, by first
+# party code during this turn, marks the delivered text as Rex-authored.
+_CONTROL_REPLACEMENTS: ContextVar[list[str] | None] = ContextVar(
+    "askrex_control_replacements", default=None
+)
+
+
+@contextmanager
+def record_control_replacements() -> Iterator[list[str]]:
+    """Collect canonical control messages substituted inside this context."""
+    replacements: list[str] = []
+    token = _CONTROL_REPLACEMENTS.set(replacements)
+    try:
+        yield replacements
+    finally:
+        _CONTROL_REPLACEMENTS.reset(token)
+
+
+def control_replacement(message: str) -> str:
+    """Record that first-party code substituted *message*, and return it."""
+    if message not in CANONICAL_CONTROL_MESSAGES:
+        raise ValueError("not a canonical control message")
+    replacements = _CONTROL_REPLACEMENTS.get()
+    if replacements is not None:
+        replacements.append(message)
+    return message
 
 
 class ToolResultHandler:
@@ -147,7 +198,7 @@ class ToolResultHandler:
                 "Suppressed inline Home Assistant syntax for canonical media turn",
                 extra={"event": "assistant_media_ha_bypass_suppressed"},
             )
-            completion = "I did not execute that Home Assistant command."
+            completion = control_replacement(MEDIA_HA_BYPASS_REPLACEMENT)
         elif (
             self._ha_bridge is not None
             and self._ha_bridge.enabled
@@ -207,7 +258,7 @@ class ToolResultHandler:
             "Suppressed raw internal tool syntax before user output",
             extra={"event": "assistant_internal_tool_syntax_suppressed"},
         )
-        return "I could not complete that tool request."
+        return control_replacement(TOOL_SYNTAX_SUPPRESSED_REPLACEMENT)
 
     def _guard_unverified_action_claim(self, transcript: str, completion: str) -> str:
         """Return *completion* unless it makes an unverified action claim."""
@@ -228,10 +279,7 @@ class ToolResultHandler:
             "Suppressed unverified action claim",
             extra={"event": "assistant_unverified_action_claim_suppressed"},
         )
-        return (
-            "I did not change anything. Please tell me exactly what you want me to add, "
-            "send, save, or update."
-        )
+        return control_replacement(UNVERIFIED_ACTION_CLAIM_REPLACEMENT)
 
     def _looks_like_unverified_action_claim(self, completion: str) -> bool:
         return any(pattern.search(completion) for pattern in _UNVERIFIED_ACTION_CLAIM_PATTERNS)

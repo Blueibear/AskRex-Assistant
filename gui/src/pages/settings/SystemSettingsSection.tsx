@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import type { Settings, SystemSettings } from '../../types/ipc'
 import { useToast } from '../../components/ui/Toast'
+import { TurnDiagnosticsPreview } from './TurnDiagnosticsPreview'
 
 export function SystemSettingsSection(): React.ReactElement {
   const addToast = useToast()
@@ -269,6 +270,8 @@ export function SystemSettingsSection(): React.ReactElement {
           Restart Rex
         </button>
       </div>
+
+      <TurnDiagnosticsPreview />
 
       {/* Reset to Defaults */}
       <div className="border-t border-border pt-6 mt-6">

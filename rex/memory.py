@@ -63,13 +63,23 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import uuid
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from rex.file_transactions import (
+    atomic_write_text,
+    file_transaction,
+    is_redirected_path,
+    lock_path_for,
+)
 from rex.identity import validate_user_id
 from rex.runtime_paths import data_dir, user_data_dir, users_data_dir
 
@@ -109,6 +119,9 @@ LEGACY_BACKUP_SUFFIX = ".pre-user-isolation.bak"
 
 _WORKING_MEMORY_FILENAME = "working_memory.json"
 _LONG_TERM_MEMORY_FILENAME = "long_term_memory.json"
+_MAX_CONTEXT_MEMORY_BYTES = 8 * 1024 * 1024
+_MAX_AGENT_MEMORY_BYTES = 64 * 1024
+_MAX_AGENT_MEMORY_RECORDS = 64
 
 
 def _utc_now() -> datetime:
@@ -144,67 +157,102 @@ def _reject_case_conflicts(user_id: str) -> None:
             )
 
 
-def _user_memory_dir(user_id: str) -> Path:
-    """Return private memory storage and copy a legacy user store on first access."""
+def _private_memory_path(user_id: str) -> Path:
+    """Resolve the existing per-owner location without migrating or creating it."""
     user_id = validate_user_id(user_id)
     _reject_case_conflicts(user_id)
-    target = (
+    return (
         _DATA_DIR / user_id if _DATA_DIR != _INITIAL_DATA_DIR else user_data_dir(user_id) / "memory"
     )
-    legacy = _legacy_memory_dir() / user_id
-    if legacy.is_dir() and not target.exists():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(legacy, target)
-        logger.info("Copied legacy memory profile '%s' into canonical private storage", user_id)
-    return target
 
 
-def _migrate_legacy_default_store(filename: str) -> None:
-    """Migrate a pre-isolation shared store file to the ``default`` profile.
+def _expected_snapshot_path(path: Path, *, canonical: bool) -> Path:
+    root = _DATA_DIR if _DATA_DIR != _INITIAL_DATA_DIR else users_data_dir()
+    if not canonical:
+        root = path.parent
+    return root.resolve() / path.relative_to(root)
 
-    Called only when a caller explicitly requests ``user_id="default"``.
-    Idempotent and crash-safe:
 
-    1. If ``data/memory/<filename>`` does not exist, do nothing.
-    2. If the default-profile copy does not exist yet, copy the legacy file
-       via a temp file and atomic replace. A failure here propagates (the
-       caller fails closed), leaves the original untouched, and is retried
-       on the next explicit ``default`` access.
-    3. Only once the default-profile copy exists is the original moved aside
-       as ``<filename>.pre-user-isolation.bak`` — preserved, never deleted.
-       If the move fails, the original stays in place and the move is
-       retried later; migration itself is already complete.
-    """
+def _check_snapshot_path(path: Path, expected: Path) -> None:
+    if (
+        path.resolve() != expected
+        or is_redirected_path(path)
+        or is_redirected_path(lock_path_for(path))
+    ):
+        raise ValueError("invalid private memory path")
+
+
+def _copy_legacy_snapshot(
+    source: Path, source_expected: Path, target: Path, expected: Path
+) -> None:
+    if not source.is_file():
+        raise ValueError("invalid legacy memory snapshot")
+    with tempfile.NamedTemporaryFile(
+        dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False
+    ) as handle:
+        temporary = Path(handle.name)
+    temporary_expected = expected.with_name(temporary.name)
+    try:
+        _check_snapshot_path(temporary, temporary_expected)
+        shutil.copyfile(source, temporary)
+        _check_snapshot_path(source, source_expected)
+        _check_snapshot_path(target, expected)
+        _check_snapshot_path(temporary, temporary_expected)
+        with temporary.open("r+b") as copied:
+            os.fsync(copied.fileno())
+        _check_snapshot_path(source, source_expected)
+        _check_snapshot_path(target, expected)
+        _check_snapshot_path(temporary, temporary_expected)
+        os.replace(temporary, target)
+    finally:
+        if temporary.parent.resolve() == temporary_expected.parent:
+            temporary.unlink(missing_ok=True)
+    logger.info("Migrated a legacy memory snapshot into private storage")
+
+
+def _prepare_snapshot_path(user_id: str, filename: str) -> Path:
+    """Migrate only the requested snapshot under its canonical writer lock."""
+    target = _private_memory_path(user_id) / filename
     legacy_root = _legacy_memory_dir()
-    legacy = legacy_root / filename
-    if not legacy.is_file():
-        return
+    named = legacy_root / user_id / filename
+    shared = legacy_root / filename
+    migrate_named = (
+        named != target and not target.exists() and (named.exists() or is_redirected_path(named))
+    )
+    migrate_shared = user_id == DEFAULT_PROFILE and (shared.exists() or is_redirected_path(shared))
+    if not (migrate_named or migrate_shared):
+        return target
 
-    target = _user_memory_dir(DEFAULT_PROFILE) / filename
-    if not target.exists():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # PID-unique temp file: concurrent first-time migrations (e.g. two
-        # GUI bridge processes) each copy privately, and os.replace is
-        # atomic, so interleaved writes can never publish a corrupt store.
-        tmp_copy = target.with_name(f"{target.name}.migrating.{os.getpid()}")
-        try:
-            shutil.copyfile(legacy, tmp_copy)
-            os.replace(tmp_copy, target)
-        finally:
-            tmp_copy.unlink(missing_ok=True)
-        logger.info("Migrated legacy shared %s into the 'default' profile store", filename)
-
-    backup = legacy_root / (filename + LEGACY_BACKUP_SUFFIX)
-    if not backup.exists():
-        try:
-            legacy.rename(backup)
-            logger.info("Preserved legacy %s as %s", filename, backup.name)
-        except OSError as exc:
-            logger.warning(
-                "Could not move legacy %s aside: %s (original left in place)",
-                filename,
-                exc,
-            )
+    expected = _expected_snapshot_path(target, canonical=True)
+    legacy_expected = legacy_root.resolve()
+    _check_snapshot_path(target, expected)
+    with file_transaction(target):
+        _check_snapshot_path(target, expected)
+        if migrate_named and not target.exists():
+            named_expected = legacy_expected / user_id / filename
+            _check_snapshot_path(named, named_expected)
+            _copy_legacy_snapshot(named, named_expected, target, expected)
+        if migrate_shared:
+            shared_expected = legacy_expected / filename
+            _check_snapshot_path(shared, shared_expected)
+            if shared.exists():
+                if not target.exists():
+                    _copy_legacy_snapshot(shared, shared_expected, target, expected)
+                backup = shared.with_name(filename + LEGACY_BACKUP_SUFFIX)
+                if (
+                    shared.is_file()
+                    and target.is_file()
+                    and not (backup.exists() or is_redirected_path(backup))
+                ):
+                    try:
+                        shared.rename(backup)
+                        logger.info("Archived a legacy memory file")
+                    except OSError as exc:
+                        logger.warning(
+                            "Could not archive a legacy memory file (error=%s)",
+                            type(exc).__name__,
+                        )
+    return target
 
 
 # =============================================================================
@@ -259,55 +307,50 @@ class WorkingMemory:
         if user_id is not None:
             user_id = validate_user_id(user_id)
 
+        canonical = storage_path is None
         if storage_path is None:
             if user_id is None:
                 raise ValueError("WorkingMemory requires a user_id (or an explicit storage_path)")
-            if user_id == DEFAULT_PROFILE:
-                _migrate_legacy_default_store(_WORKING_MEMORY_FILENAME)
-            storage_path = _user_memory_dir(user_id) / _WORKING_MEMORY_FILENAME
+            storage_path = _prepare_snapshot_path(user_id, _WORKING_MEMORY_FILENAME)
 
         self.user_id = user_id
         self.storage_path = Path(storage_path)
         self.max_entries = max_entries
-        self._entries: list[dict[str, Any]] = []
-        self._load()
+        self._expected_path = _expected_snapshot_path(self.storage_path, canonical=canonical)
 
-    def _owner_label(self) -> str:
-        """Owner identifier for logging (never memory content)."""
-        return self.user_id if self.user_id is not None else "<custom-path>"
+    def _check_path(self) -> None:
+        _check_snapshot_path(self.storage_path, self._expected_path)
 
-    def _load(self) -> None:
-        """Load entries from disk."""
-        if self.storage_path.exists():
-            try:
-                with open(self.storage_path, encoding="utf-8") as f:
-                    data = json.load(f)
-                    self._entries = data.get("entries", [])
-                    logger.debug(
-                        "Loaded %d working memory entries for owner '%s'",
-                        len(self._entries),
-                        self._owner_label(),
-                    )
-            except (json.JSONDecodeError, OSError) as e:
-                logger.warning(
-                    "Failed to load working memory for owner '%s': %s",
-                    self._owner_label(),
-                    e,
-                )
-                self._entries = []
-
-    def _save(self) -> None:
-        """Save entries to disk."""
-        self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+    def _read(self) -> list[dict[str, Any]]:
         try:
-            with open(self.storage_path, "w", encoding="utf-8") as f:
-                json.dump({"entries": self._entries}, f, indent=2, default=str)
-        except OSError as e:
-            logger.error(
-                "Failed to save working memory for owner '%s': %s",
-                self._owner_label(),
-                e,
-            )
+            with open(self.storage_path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            return []
+        rows = data.get("entries") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("content"), str) for row in rows
+        ):
+            raise ValueError("invalid working memory snapshot")
+        return rows
+
+    def _load(self) -> list[dict[str, Any]]:
+        try:
+            self._check_path()
+            if not self.storage_path.exists():
+                return []
+            with file_transaction(self.storage_path):
+                self._check_path()
+                entries = self._read()
+                self._check_path()
+                return entries
+        except (OSError, ValueError, RuntimeError) as error:
+            logger.warning("Failed to load working memory (error=%s)", type(error).__name__)
+            return []
+
+    def _save(self, entries: list[dict[str, Any]]) -> None:
+        self._check_path()
+        atomic_write_text(self.storage_path, json.dumps({"entries": entries}, indent=2))
 
     def add_entry(self, content: str) -> None:
         """Add a new entry to working memory.
@@ -319,13 +362,15 @@ class WorkingMemory:
             "content": content,
             "timestamp": _utc_now().isoformat(),
         }
-        self._entries.append(entry)
-
-        # Trim to max entries
-        if len(self._entries) > self.max_entries:
-            self._entries = self._entries[-self.max_entries :]
-
-        self._save()
+        try:
+            self._check_path()
+            with file_transaction(self.storage_path):
+                self._check_path()
+                entries = self._read()
+                entries.append(entry)
+                self._save(entries[-self.max_entries :])
+        except (OSError, ValueError, RuntimeError) as error:
+            logger.error("Failed to save working memory (error=%s)", type(error).__name__)
 
     def get_recent(self, n: int = 10) -> list[str]:
         """Get the most recent entries.
@@ -336,8 +381,7 @@ class WorkingMemory:
         Returns:
             List of content strings, most recent last.
         """
-        recent = self._entries[-n:] if n < len(self._entries) else self._entries
-        return [entry["content"] for entry in recent]
+        return [entry["content"] for entry in self.get_recent_with_timestamps(n)]
 
     def get_recent_with_timestamps(self, n: int = 10) -> list[dict[str, Any]]:
         """Get recent entries with their timestamps.
@@ -348,22 +392,27 @@ class WorkingMemory:
         Returns:
             List of entry dicts with 'content' and 'timestamp' keys.
         """
-        return self._entries[-n:] if n < len(self._entries) else self._entries.copy()
+        return self._load()[-n:]
 
     def clear(self) -> None:
         """Clear all working memory entries for this owner."""
-        self._entries = []
-        self._save()
-        logger.debug("Cleared working memory for owner '%s'", self._owner_label())
+        try:
+            self._check_path()
+            with file_transaction(self.storage_path):
+                self._save([])
+        except (OSError, ValueError, RuntimeError) as error:
+            logger.error("Failed to clear working memory (error=%s)", type(error).__name__)
+        else:
+            logger.debug("Cleared working memory")
 
     def __len__(self) -> int:
         """Return the number of entries."""
-        return len(self._entries)
+        return len(self._load())
 
     def stats(self) -> dict[str, Any]:
         """Return summary statistics for working memory."""
         return {
-            "entries": len(self._entries),
+            "entries": len(self),
             "max_entries": self.max_entries,
         }
 
@@ -371,6 +420,9 @@ class WorkingMemory:
 # =============================================================================
 # Long-Term Memory
 # =============================================================================
+
+
+MemoryCreationSource = Literal["cli", "desktop"]
 
 
 class MemoryEntry(BaseModel):
@@ -383,6 +435,7 @@ class MemoryEntry(BaseModel):
         created_at: When the entry was created.
         expires_at: When the entry should expire (None for no expiration).
         sensitive: Whether this entry contains sensitive data.
+        creation_source: Direct entry surface, if recorded when the entry was created.
     """
 
     entry_id: str = Field(
@@ -393,6 +446,7 @@ class MemoryEntry(BaseModel):
         ...,
         description="Category for organizing entries",
     )
+    creation_source: MemoryCreationSource | None = None
     content: dict[str, Any] = Field(
         default_factory=dict,
         description="The stored data",
@@ -416,6 +470,19 @@ class MemoryEntry(BaseModel):
             return False
         return _utc_now() > self.expires_at
 
+    def is_context_eligible(self, *, now: datetime) -> bool:
+        """Check the category, sensitivity and validity window for context use."""
+        return (
+            not self.sensitive
+            and self.category in {"facts", "user_preferences"}
+            and self.created_at.utcoffset() is not None
+            and self.created_at <= now
+            and (
+                self.expires_at is None
+                or (self.expires_at.utcoffset() is not None and now < self.expires_at)
+            )
+        )
+
     def to_safe_dict(self) -> dict[str, Any]:
         """Return a dictionary with sensitive content redacted."""
         data = self.model_dump()
@@ -437,6 +504,14 @@ class MemoryEntry(BaseModel):
             ]
         }
     }
+
+
+class AgentNoteReadbackDenied(PermissionError):
+    """The note was replaced but its verification read was denied."""
+
+
+class AgentNoteReadbackFailed(OSError):
+    """The note was replaced but its stored revision could not be confirmed."""
 
 
 class LongTermMemory:
@@ -492,55 +567,352 @@ class LongTermMemory:
         if storage_path is None:
             if user_id is None:
                 raise ValueError("LongTermMemory requires a user_id (or an explicit storage_path)")
-            if user_id == DEFAULT_PROFILE:
-                _migrate_legacy_default_store(_LONG_TERM_MEMORY_FILENAME)
-            storage_path = _user_memory_dir(user_id) / _LONG_TERM_MEMORY_FILENAME
+            path = _prepare_snapshot_path(user_id, _LONG_TERM_MEMORY_FILENAME)
+            self._expected_path = _expected_snapshot_path(path, canonical=True)
+        else:
+            path = Path(storage_path)
+            self._expected_path = _expected_snapshot_path(path, canonical=False)
 
         self.user_id = user_id
-        self.storage_path = Path(storage_path)
-        self._entries: dict[str, MemoryEntry] = {}
-        self._load()
-        self.run_retention_policy()
-
-    def _owner_label(self) -> str:
-        """Owner identifier for logging (never memory content)."""
-        return self.user_id if self.user_id is not None else "<custom-path>"
-
-    def _load(self) -> None:
-        """Load entries from disk."""
-        if self.storage_path.exists():
-            try:
-                with open(self.storage_path, encoding="utf-8") as f:
-                    data = json.load(f)
-                    for entry_data in data.get("entries", []):
-                        entry = MemoryEntry.model_validate(entry_data)
-                        self._entries[entry.entry_id] = entry
-                    logger.debug(
-                        "Loaded %d long-term memory entries for owner '%s'",
-                        len(self._entries),
-                        self._owner_label(),
-                    )
-            except (json.JSONDecodeError, OSError) as e:
-                logger.warning(
-                    "Failed to load long-term memory for owner '%s': %s",
-                    self._owner_label(),
-                    e,
-                )
-                self._entries = {}
-
-    def _save(self) -> None:
-        """Save entries to disk."""
-        self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+        self.storage_path = path
         try:
-            entries_data = [entry.model_dump(mode="json") for entry in self._entries.values()]
-            with open(self.storage_path, "w", encoding="utf-8") as f:
-                json.dump({"entries": entries_data}, f, indent=2, default=str)
-        except OSError as e:
-            logger.error(
-                "Failed to save long-term memory for owner '%s': %s",
-                self._owner_label(),
-                e,
+            if self.storage_path.exists():
+                self.run_retention_policy()
+        except OSError:
+            # Keep the store available for diagnostics and explicit recovery.
+            pass
+
+    @staticmethod
+    def _agent_context_path(
+        owner: str, workspace: str, agent_id: str, *, writing: bool = False
+    ) -> tuple[Path, list[str]]:
+        from rex.agents.definition import _require_identifier, validate_workspace_scope
+        from rex.file_transactions import is_redirected_path, lock_path_for
+
+        scope = [
+            validate_user_id(owner),
+            validate_workspace_scope(workspace),
+            _require_identifier(agent_id, "agent_id"),
+        ]
+        # The digest also keeps case variants separate on Windows.
+        key = sha256(json.dumps(scope).encode("ascii")).hexdigest()
+        path = _private_memory_path(owner) / "agents" / f"{key}.json"
+        root = _DATA_DIR if _DATA_DIR != _INITIAL_DATA_DIR else users_data_dir()
+        component = root
+        for name in path.relative_to(root).parts:
+            component /= name
+            if is_redirected_path(component):
+                raise ValueError("invalid agent memory path")
+        if writing and is_redirected_path(lock_path_for(path)):
+            raise ValueError("invalid agent memory path")
+        return path, scope
+
+    @classmethod
+    @contextmanager
+    def _agent_context_transaction(
+        cls, owner: str, workspace: str, agent_id: str
+    ) -> Iterator[tuple[Path, list[str]]]:
+        from rex.file_transactions import file_transaction
+
+        path, scope = cls._agent_context_path(owner, workspace, agent_id, writing=True)
+        with file_transaction(path):
+            if cls._agent_context_path(*scope, writing=True)[0] != path:
+                raise ValueError("invalid agent memory path")
+            yield path, scope
+
+    @classmethod
+    def replace_agent_context_entries(
+        cls,
+        *,
+        owner: str,
+        actor_user_id: str,
+        workspace: str,
+        agent_id: str,
+        entries: Sequence[MemoryEntry],
+    ) -> None:
+        """Replace one scoped snapshot from trusted owner management code."""
+        if validate_user_id(actor_user_id) != validate_user_id(owner):
+            raise PermissionError("agent memory requires its owner")
+        with cls._agent_context_transaction(owner, workspace, agent_id) as (path, scope):
+            cls._write_agent_snapshot(
+                path, scope, [entry.model_dump(mode="json") for entry in entries]
             )
+
+    @classmethod
+    def _write_agent_snapshot(
+        cls,
+        path: Path,
+        scope: list[str],
+        rows: list[Any],
+        *,
+        authorize: Callable[[], bool] | None = None,
+    ) -> bytes:
+        if len(rows) > _MAX_AGENT_MEMORY_RECORDS:
+            raise ValueError("too many agent memory records")
+        raw = json.dumps(
+            {"scope": scope, "entries": rows},
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+        if len(raw) > _MAX_AGENT_MEMORY_BYTES:
+            raise ValueError("agent memory snapshot is too large")
+        if cls._agent_context_path(*scope, writing=True)[0] != path:
+            raise ValueError("invalid agent memory path")
+
+        def before_replace() -> None:
+            if authorize is not None and not authorize():
+                raise PermissionError("private agent memory changed")
+            if cls._agent_context_path(*scope, writing=True)[0] != path:
+                raise ValueError("invalid agent memory path")
+
+        atomic_write_text(path, raw, before_replace=before_replace)
+        return sha256(raw.encode("ascii")).digest()
+
+    @classmethod
+    def _agent_snapshot(
+        cls, path: Path, scope: list[str], *, authorize: Callable[[], bool] | None = None
+    ) -> tuple[list[Any], bytes | None]:
+        if cls._agent_context_path(*scope)[0] != path:
+            raise ValueError("invalid agent memory path")
+        if authorize is not None:
+            if not authorize():
+                raise PermissionError("private agent memory is unavailable")
+            if cls._agent_context_path(*scope)[0] != path:
+                raise ValueError("invalid agent memory path")
+        raw = None
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read(_MAX_AGENT_MEMORY_BYTES + 1)
+        except FileNotFoundError:
+            pass
+        if cls._agent_context_path(*scope)[0] != path:
+            raise ValueError("invalid agent memory path")
+        if raw is None:
+            return [], None
+        if len(raw) > _MAX_AGENT_MEMORY_BYTES:
+            raise ValueError("agent memory snapshot is too large")
+        document = json.loads(raw)
+        if (
+            not isinstance(document, dict)
+            or document.get("scope") != scope
+            or not isinstance(document.get("entries"), list)
+            or len(document["entries"]) > _MAX_AGENT_MEMORY_RECORDS
+        ):
+            raise ValueError("invalid agent memory snapshot")
+        return document["entries"], sha256(raw).digest()
+
+    @staticmethod
+    def _agent_note(rows: list[Any]) -> str:
+        notes = [
+            MemoryEntry.model_validate(row)
+            for row in rows
+            if isinstance(row, dict) and row.get("entry_id") == "mem_desktop_agent_note"
+        ]
+        if not notes:
+            return ""
+        note = notes[0]
+        value = note.content.get("agent_note")
+        if (
+            len(notes) != 1
+            or note.category != "facts"
+            or note.sensitive
+            or note.expires_at is not None
+            or set(note.content) != {"agent_note"}
+            or not isinstance(value, str)
+        ):
+            raise ValueError("invalid private agent note")
+        return value
+
+    @classmethod
+    def agent_note(
+        cls,
+        *,
+        owner: str,
+        actor_user_id: str,
+        workspace: str,
+        agent_id: str,
+        authorize: Callable[[], bool] | None = None,
+    ) -> tuple[str, str | None]:
+        """Read the owner-edited note and the snapshot revision it belongs to."""
+        if validate_user_id(actor_user_id) != validate_user_id(owner):
+            raise PermissionError("agent memory requires its owner")
+        path, scope = cls._agent_context_path(owner, workspace, agent_id)
+        rows, revision = cls._agent_snapshot(path, scope, authorize=authorize)
+        return cls._agent_note(rows), revision.hex() if revision is not None else None
+
+    @classmethod
+    def set_agent_note(
+        cls,
+        *,
+        owner: str,
+        actor_user_id: str,
+        workspace: str,
+        agent_id: str,
+        note: str,
+        expected_revision: str | None,
+        authorize: Callable[[], bool],
+    ) -> str | None:
+        """Change one owner-written note and return the verified snapshot revision."""
+        if validate_user_id(actor_user_id) != validate_user_id(owner):
+            raise PermissionError("agent memory requires its owner")
+        if (
+            not isinstance(note, str)
+            or len(note) > 180
+            or (note and (not note.isprintable() or note != note.strip()))
+            or len(json.dumps({"agent_note": note}, ensure_ascii=True)) > 1200
+        ):
+            raise ValueError("invalid private agent note")
+        with cls._agent_context_transaction(owner, workspace, agent_id) as (path, scope):
+            rows, revision = cls._agent_snapshot(path, scope, authorize=authorize)
+            current = revision.hex() if revision is not None else None
+            old_note = cls._agent_note(rows)
+            if current != expected_revision or not authorize():
+                raise PermissionError("private agent memory changed")
+            if old_note == note:
+                return current
+            entries = []
+            for row in rows:
+                if MemoryEntry.model_validate(row).entry_id != "mem_desktop_agent_note":
+                    entries.append(row)
+            if note:
+                entries.append(
+                    MemoryEntry(
+                        entry_id="mem_desktop_agent_note",
+                        category="facts",
+                        content={"agent_note": note},
+                    ).model_dump(mode="json")
+                )
+            if not authorize():
+                raise PermissionError("private agent memory changed")
+            written_revision = cls._write_agent_snapshot(path, scope, entries, authorize=authorize)
+            try:
+                _, saved_revision = cls._agent_snapshot(path, scope, authorize=authorize)
+            except PermissionError:
+                raise AgentNoteReadbackDenied("private agent memory is unavailable") from None
+            except (OSError, ValueError, RuntimeError):
+                raise AgentNoteReadbackFailed("could not verify the saved agent note") from None
+            if saved_revision != written_revision:
+                raise AgentNoteReadbackFailed("could not verify the saved agent note")
+            return written_revision.hex()
+
+    @classmethod
+    def read_agent_context_entries(
+        cls,
+        *,
+        owner: str,
+        workspace: str,
+        agent_id: str,
+        authorize: Callable[[], bool] | None = None,
+    ) -> tuple[tuple[MemoryEntry, ...], bytes | None]:
+        """Read a bounded, owner-authorized snapshot without creating any state."""
+        try:
+            path, scope = cls._agent_context_path(owner, workspace, agent_id)
+            rows, revision = cls._agent_snapshot(path, scope, authorize=authorize)
+            return cls._eligible_context_entries(rows), revision
+        except (OSError, ValueError, RuntimeError):
+            logger.warning("Private agent memory snapshot unavailable")
+            return (), None
+
+    @staticmethod
+    def _eligible_context_entries(rows: list[Any]) -> tuple[MemoryEntry, ...]:
+        now = _utc_now()
+        candidates = []
+        for row in rows:
+            entry = MemoryEntry.model_validate(row)
+            if entry.is_context_eligible(now=now):
+                candidates.append(entry)
+        return tuple(candidates)
+
+    @classmethod
+    def _read_context_snapshot(
+        cls, *, user_id: str, require_current_access: Callable[[], None] | None = None
+    ) -> bytes | None:
+        """Read bounded canonical bytes without opening a legacy source or writing."""
+        path = _private_memory_path(user_id) / _LONG_TERM_MEMORY_FILENAME
+        expected = _expected_snapshot_path(path, canonical=True)
+        _check_snapshot_path(path, expected)
+        if require_current_access is not None:
+            require_current_access()
+            _check_snapshot_path(path, expected)
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read(_MAX_CONTEXT_MEMORY_BYTES + 1)
+        except FileNotFoundError:
+            raw = None
+        _check_snapshot_path(path, expected)
+        if raw is not None and len(raw) > _MAX_CONTEXT_MEMORY_BYTES:
+            raise ValueError("structured memory snapshot is too large")
+        return raw
+
+    @staticmethod
+    def _context_snapshot_rows(raw: bytes) -> list[Any]:
+        document = json.loads(raw)
+        rows = document.get("entries") if isinstance(document, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError("invalid structured memory snapshot")
+        return rows
+
+    @classmethod
+    def read_context_entries(cls, *, user_id: str) -> tuple[MemoryEntry, ...]:
+        """Read current eligible facts and preferences without writing or migrating.
+
+        The context caller must authorize the owner and source before reading.
+        The snapshot excludes expired, sensitive and non-context categories.
+        """
+        try:
+            raw = cls._read_context_snapshot(user_id=user_id)
+            return (
+                ()
+                if raw is None
+                else cls._eligible_context_entries(cls._context_snapshot_rows(raw))
+            )
+        except (OSError, ValueError, RuntimeError):
+            logger.warning("Structured memory context snapshot unavailable")
+            return ()
+
+    def _read(self) -> dict[str, MemoryEntry]:
+        try:
+            with open(self.storage_path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except FileNotFoundError:
+            data = {"entries": []}
+        _check_snapshot_path(self.storage_path, self._expected_path)
+        rows = data.get("entries") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError("invalid long-term memory snapshot")
+        entries: dict[str, MemoryEntry] = {}
+        for row in rows:
+            entry = MemoryEntry.model_validate(row)
+            if entry.entry_id in entries:
+                raise ValueError("duplicate long-term memory entry")
+            entries[entry.entry_id] = entry
+        return entries
+
+    @contextmanager
+    def _snapshot_transaction(self) -> Iterator[dict[str, MemoryEntry]]:
+        try:
+            _check_snapshot_path(self.storage_path, self._expected_path)
+            with file_transaction(self.storage_path):
+                _check_snapshot_path(self.storage_path, self._expected_path)
+                yield self._read()
+        except (OSError, ValueError, RuntimeError) as error:
+            logger.warning("Long-term memory transaction failed (error=%s)", type(error).__name__)
+            raise OSError("Long-term memory transaction failed.") from None
+
+    def _load(self) -> dict[str, MemoryEntry]:
+        try:
+            if not self.storage_path.exists():
+                return {}
+            with self._snapshot_transaction() as entries:
+                return entries
+        except OSError:
+            logger.warning("Failed to load long-term memory")
+            return {}
+
+    def _save(self, entries: dict[str, MemoryEntry]) -> None:
+        rows = [entry.model_dump(mode="json") for entry in entries.values()]
+        _check_snapshot_path(self.storage_path, self._expected_path)
+        atomic_write_text(self.storage_path, json.dumps({"entries": rows}, indent=2))
 
     def add_entry(
         self,
@@ -549,6 +921,8 @@ class LongTermMemory:
         expires_in: timedelta | None = None,
         sensitive: bool = False,
         entry_id: str | None = None,
+        *,
+        creation_source: MemoryCreationSource | None = None,
     ) -> MemoryEntry:
         """Add a new entry to long-term memory.
 
@@ -558,6 +932,7 @@ class LongTermMemory:
             expires_in: Time until expiration (None for no expiration).
             sensitive: Whether this contains sensitive data.
             entry_id: Optional custom entry ID.
+            creation_source: Direct entry surface when known to the caller.
 
         Returns:
             The created MemoryEntry.
@@ -570,19 +945,16 @@ class LongTermMemory:
             entry_id=entry_id or f"mem_{uuid.uuid4().hex[:12]}",
             category=category,
             content=content,
+            creation_source=creation_source,
             expires_at=expires_at,
             sensitive=sensitive,
         )
 
-        self._entries[entry.entry_id] = entry
-        self._save()
+        with self._snapshot_transaction() as entries:
+            entries[entry.entry_id] = entry
+            self._save(entries)
 
-        logger.debug(
-            "Added memory entry %s in category '%s' for owner '%s'",
-            entry.entry_id,
-            category,
-            self._owner_label(),
-        )
+        logger.debug("Added a long-term memory entry")
         return entry
 
     def get_entry(self, entry_id: str) -> MemoryEntry | None:
@@ -594,10 +966,28 @@ class LongTermMemory:
         Returns:
             The MemoryEntry if found and not expired, else None.
         """
-        entry = self._entries.get(entry_id)
+        entry = self._load().get(entry_id)
         if entry is None or entry.is_expired():
             return None
         return entry
+
+    def update_entry_text(
+        self, entry_id: str, *, text: str, category: str | None = None
+    ) -> MemoryEntry | None:
+        """Update editable fields and return the record read back under the writer lock."""
+        with self._snapshot_transaction() as entries:
+            entry = entries.get(entry_id)
+            if entry is None or entry.is_expired():
+                return None
+            entry.content["text"] = text
+            entry.content["updated_at"] = _utc_now().isoformat()
+            if category:
+                entry.category = category
+            self._save(entries)
+            saved = self._read().get(entry_id)
+            if saved != entry:
+                raise OSError("Could not confirm the saved memory entry.")
+            return saved
 
     def search(
         self,
@@ -620,7 +1010,7 @@ class LongTermMemory:
         results = []
         keyword_lower = keyword.lower() if keyword else None
 
-        for entry in self._entries.values():
+        for entry in self._load().values():
             # Skip expired entries unless requested
             if not include_expired and entry.is_expired():
                 continue
@@ -677,12 +1067,13 @@ class LongTermMemory:
         Returns:
             True if the entry was deleted, False if not found.
         """
-        if entry_id in self._entries:
-            del self._entries[entry_id]
-            self._save()
-            logger.debug("Deleted memory entry %s for owner '%s'", entry_id, self._owner_label())
-            return True
-        return False
+        with self._snapshot_transaction() as entries:
+            if entry_id not in entries:
+                return False
+            del entries[entry_id]
+            self._save(entries)
+        logger.debug("Deleted a long-term memory entry")
+        return True
 
     def run_retention_policy(self) -> int:
         """Delete all expired entries.
@@ -692,20 +1083,7 @@ class LongTermMemory:
         Returns:
             Number of entries deleted.
         """
-        expired_ids = [entry_id for entry_id, entry in self._entries.items() if entry.is_expired()]
-
-        for entry_id in expired_ids:
-            del self._entries[entry_id]
-
-        if expired_ids:
-            self._save()
-            logger.info(
-                "Retention policy deleted %d expired entries for owner '%s'",
-                len(expired_ids),
-                self._owner_label(),
-            )
-
-        return len(expired_ids)
+        return self._remove_expired(rewrite=False)
 
     def compact(self) -> int:
         """Remove expired entries and rewrite storage to reclaim space.
@@ -717,16 +1095,17 @@ class LongTermMemory:
         Returns:
             Number of expired entries removed.
         """
-        removed = self.run_retention_policy()
-        # Always rewrite storage to compact the file
-        self._save()
-        logger.info(
-            "Memory store compacted for owner '%s': %d expired entries removed, "
-            "%d active entries retained",
-            self._owner_label(),
-            removed,
-            len(self),
-        )
+        return self._remove_expired(rewrite=True)
+
+    def _remove_expired(self, *, rewrite: bool) -> int:
+        with self._snapshot_transaction() as entries:
+            active = {key: entry for key, entry in entries.items() if not entry.is_expired()}
+            removed = len(entries) - len(active)
+            if removed or rewrite:
+                self._save(active)
+                logger.info(
+                    "Long-term memory retained %d entries and removed %d", len(active), removed
+                )
         return removed
 
     def list_categories(self) -> list[str]:
@@ -735,11 +1114,7 @@ class LongTermMemory:
         Returns:
             Sorted list of category names.
         """
-        categories = set()
-        for entry in self._entries.values():
-            if not entry.is_expired():
-                categories.add(entry.category)
-        return sorted(categories)
+        return sorted(self.count_by_category())
 
     def count_by_category(self) -> dict[str, int]:
         """Count non-expired entries per category.
@@ -748,21 +1123,19 @@ class LongTermMemory:
             Dictionary of category name to count.
         """
         counts: dict[str, int] = {}
-        for entry in self._entries.values():
+        for entry in self._load().values():
             if not entry.is_expired():
                 counts[entry.category] = counts.get(entry.category, 0) + 1
         return counts
 
     def __len__(self) -> int:
         """Return the number of non-expired entries."""
-        return sum(1 for e in self._entries.values() if not e.is_expired())
+        return sum(self.count_by_category().values())
 
     def stats(self) -> dict[str, Any]:
         """Return summary statistics for long-term memory."""
-        return {
-            "entries": len(self),
-            "categories": self.count_by_category(),
-        }
+        categories = self.count_by_category()
+        return {"entries": sum(categories.values()), "categories": categories}
 
 
 # =============================================================================
@@ -955,7 +1328,7 @@ def list_memory_user_ids() -> list[str]:
         try:
             validate_user_id(entry.name)
         except ValueError:
-            logger.warning("Ignoring invalid memory directory name: %r", entry.name)
+            logger.warning("Ignoring a memory directory with an invalid name")
             continue
         users.append(entry.name)
     return users
@@ -977,10 +1350,8 @@ def run_memory_cleanup() -> dict[str, int]:
     for user_id in user_ids:
         try:
             removed = get_long_term_memory(user_id=user_id).compact()
-        except Exception:
-            logger.exception(
-                "Memory cleanup failed for owner '%s'; other stores unaffected", user_id
-            )
+        except Exception as error:
+            logger.warning("Memory cleanup failed for one store (error=%s)", type(error).__name__)
             continue
         results[user_id] = removed
     return results

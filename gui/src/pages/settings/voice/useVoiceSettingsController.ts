@@ -1,12 +1,71 @@
 import { useEffect, useRef, useState } from 'react'
-import type { Settings, VoiceEnrollment, VoiceInfo, VoiceSettings, WakeWordInfo, WakeWordStatus } from '../../../types/ipc'
+import type { Settings, SetupAudioDevice, VoiceEnrollment, VoiceInfo, VoiceSettings, WakeWordInfo, WakeWordStatus } from '../../../types/ipc'
 import { useToast } from '../../../components/ui/Toast'
+import { useMicrophoneCapture } from '../../../components/voice/useMicrophoneCapture'
 import type { MediaDeviceOption } from './voiceHelpers'
 import { ENROLLMENT_SAMPLE_TARGET, WW_POSITIVE_TARGET, WW_NEGATIVE_TARGET, FALLBACK_BUILTIN_WAKE_WORDS, sleep, captureEnrollmentSample, runEnrollmentCountdown } from './voiceHelpers'
 
+function normalizeTtsEngine(value: unknown): VoiceSettings['ttsEngine'] {
+  if (value === 'xtts' || value === 'edge-tts' || value === 'pyttsx3') return value
+  if (value === 'elevenlabs') return 'xtts'
+  if (value === 'openai') return 'edge-tts'
+  return 'pyttsx3'
+}
+
+function normalizeSttDevice(value: unknown): VoiceSettings['sttDevice'] {
+  return value === 'cpu' || value === 'cuda' ? value : 'auto'
+}
+
+function normalizeWakeWordBackend(value: unknown): VoiceSettings['wakeWordBackend'] {
+  return value === 'custom_onnx' || value === 'custom_embedding' ? value : 'openwakeword'
+}
+
+function normalizeDeviceIndex(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null
+}
+
+function stringSetting(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback
+}
+
+function numberSetting(value: unknown, fallback: number): number {
+  return typeof value === 'number' ? value : fallback
+}
+
+function normalizeWakeWordPhrase(value: unknown): string {
+  return typeof value === 'string' && value.trim() ? value : 'hey rex'
+}
+
+function normalizeVoiceSettings(settings: Settings): VoiceSettings {
+  return {
+    backgroundVoiceEnabled: settings.backgroundVoiceEnabled === true,
+    microphoneDeviceIndex: normalizeDeviceIndex(settings.microphoneDeviceIndex),
+    speakerDeviceIndex: normalizeDeviceIndex(settings.speakerDeviceIndex),
+    microphoneDeviceId: stringSetting(settings.microphoneDeviceId),
+    speakerDeviceId: stringSetting(settings.speakerDeviceId),
+    ttsEngine: normalizeTtsEngine(settings.ttsEngine),
+    ttsVoice: stringSetting(settings.ttsVoice),
+    speechRate: numberSetting(settings.speechRate, 1.0),
+    volume: numberSetting(settings.volume, 1.0),
+    sttModel: stringSetting(settings.sttModel, 'base'),
+    sttLanguage: stringSetting(settings.sttLanguage, 'auto'),
+    sttDevice: normalizeSttDevice(settings.sttDevice),
+    wakeWord: stringSetting(settings.wakeWord),
+    wakeWordBackend: normalizeWakeWordBackend(settings.wakeWordBackend),
+    customWakeWordId: stringSetting(settings.customWakeWordId),
+    wakeWordPhrase: normalizeWakeWordPhrase(settings.wakeWordPhrase),
+    wakeWordModelPath: stringSetting(settings.wakeWordModelPath),
+    wakeWordEmbeddingPath: stringSetting(settings.wakeWordEmbeddingPath)
+  }
+}
+
 export function useVoiceSettingsController() {
   const addToast = useToast()
+  const beginCapture = useMicrophoneCapture()
   const [form, setForm] = useState<VoiceSettings>({
+    backgroundVoiceEnabled: false,
+    microphoneDeviceIndex: null,
+    speakerDeviceIndex: null,
     microphoneDeviceId: '',
     speakerDeviceId: '',
     ttsEngine: 'pyttsx3',
@@ -26,6 +85,7 @@ export function useVoiceSettingsController() {
   const [loading, setLoading] = useState(true)
   const [mics, setMics] = useState<MediaDeviceOption[]>([])
   const [speakers, setSpeakers] = useState<MediaDeviceOption[]>([])
+  const [runtimeAudioDevices, setRuntimeAudioDevices] = useState<SetupAudioDevice[]>([])
   const [savedField, setSavedField] = useState<keyof VoiceSettings | null>(null)
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<'ok' | 'error' | null>(null)
@@ -59,6 +119,7 @@ export function useVoiceSettingsController() {
   const [uploadResult, setUploadResult] = useState<{ ok: boolean; message: string } | null>(null)
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const testResultTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const selectedMicrophone = form.microphoneDeviceId ? { deviceId: { exact: form.microphoneDeviceId } } : true
 
   function engineToProvider(engine: VoiceSettings['ttsEngine']): string {
     if (engine === 'xtts' || engine === 'elevenlabs') return 'xtts'
@@ -129,50 +190,19 @@ export function useVoiceSettingsController() {
         })
     }
 
+    window.rex.getSetupAudioDevices()
+      .then((result) => {
+        setRuntimeAudioDevices(result.ok ? result.devices : [])
+      })
+      .catch(() => {
+        setRuntimeAudioDevices([])
+      })
+
     // Load settings
     window.rex
       .getSettings('voice')
       .then((settings: Settings) => {
-        const rawEngine = settings.ttsEngine
-        const ttsEngine: VoiceSettings['ttsEngine'] =
-          rawEngine === 'xtts' || rawEngine === 'edge-tts' || rawEngine === 'pyttsx3'
-            ? rawEngine
-            : rawEngine === 'elevenlabs'
-              ? 'xtts'
-              : rawEngine === 'openai'
-                ? 'edge-tts'
-                : 'pyttsx3'
-        const rawSttDevice = settings.sttDevice
-        const sttDevice: VoiceSettings['sttDevice'] =
-          rawSttDevice === 'cpu' || rawSttDevice === 'cuda' ? rawSttDevice : 'auto'
-        setForm({
-          microphoneDeviceId:
-            typeof settings.microphoneDeviceId === 'string' ? settings.microphoneDeviceId : '',
-          speakerDeviceId:
-            typeof settings.speakerDeviceId === 'string' ? settings.speakerDeviceId : '',
-          ttsEngine,
-          ttsVoice: typeof settings.ttsVoice === 'string' ? settings.ttsVoice : '',
-          speechRate: typeof settings.speechRate === 'number' ? settings.speechRate : 1.0,
-          volume: typeof settings.volume === 'number' ? settings.volume : 1.0,
-          sttModel: typeof settings.sttModel === 'string' ? settings.sttModel : 'base',
-          sttLanguage: typeof settings.sttLanguage === 'string' ? settings.sttLanguage : 'auto',
-          sttDevice,
-          wakeWord: typeof settings.wakeWord === 'string' ? settings.wakeWord : '',
-          wakeWordBackend:
-            settings.wakeWordBackend === 'custom_onnx' || settings.wakeWordBackend === 'custom_embedding'
-              ? settings.wakeWordBackend
-              : 'openwakeword',
-          customWakeWordId:
-            typeof settings.customWakeWordId === 'string' ? settings.customWakeWordId : '',
-          wakeWordPhrase:
-            typeof settings.wakeWordPhrase === 'string' && settings.wakeWordPhrase.trim()
-              ? settings.wakeWordPhrase
-              : 'hey rex',
-          wakeWordModelPath:
-            typeof settings.wakeWordModelPath === 'string' ? settings.wakeWordModelPath : '',
-          wakeWordEmbeddingPath:
-            typeof settings.wakeWordEmbeddingPath === 'string' ? settings.wakeWordEmbeddingPath : ''
-        })
+        setForm(normalizeVoiceSettings(settings))
       })
       .catch(() => {
         addToast('Failed to load voice settings', 'error')
@@ -189,24 +219,26 @@ export function useVoiceSettingsController() {
     }
   }, [form.ttsEngine, loading]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const { wakeWordBackend, wakeWord, customWakeWordId, wakeWordPhrase,
+    wakeWordModelPath, wakeWordEmbeddingPath } = form
   useEffect(() => {
     if (loading) return
+    let current = true
     window.rex
-      .getWakeWordStatus(form)
+      .getWakeWordStatus({
+        wakeWordBackend, wakeWord, customWakeWordId, wakeWordPhrase,
+        wakeWordModelPath, wakeWordEmbeddingPath
+      })
       .then((status) => {
-        setWakeWordStatus(status)
+        if (current) setWakeWordStatus(status)
       })
       .catch(() => {
-        setWakeWordStatus(null)
+        if (current) setWakeWordStatus(null)
       })
+    return () => { current = false }
   }, [
-    loading,
-    form.wakeWordBackend,
-    form.wakeWord,
-    form.customWakeWordId,
-    form.wakeWordPhrase,
-    form.wakeWordModelPath,
-    form.wakeWordEmbeddingPath
+    loading, wakeWordBackend, wakeWord, customWakeWordId,
+    wakeWordPhrase, wakeWordModelPath, wakeWordEmbeddingPath
   ])
 
   function showSaved(field: keyof VoiceSettings): void {
@@ -357,6 +389,9 @@ export function useVoiceSettingsController() {
       setWwTrainError('Enter a wake word phrase first.')
       return
     }
+    const capture = beginCapture({ audio: selectedMicrophone })
+    if (!capture) return
+    const { signal } = capture
     setWwTraining(true)
     setWwTrainError(null)
     setWwTrainMessage(null)
@@ -364,21 +399,20 @@ export function useVoiceSettingsController() {
     setWwNegativeSamples([])
     setWwTrainStep('positive')
 
-    let stream: MediaStream | null = null
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: form.microphoneDeviceId ? { deviceId: { exact: form.microphoneDeviceId } } : true
-      })
+      const stream = await capture.stream
 
       // Record positive samples
       const positives: number[][] = []
       for (let i = 0; i < WW_POSITIVE_TARGET; i++) {
         setWwTrainMessage(`Say "${wwTrainPhrase.trim()}" — sample ${i + 1} of ${WW_POSITIVE_TARGET}`)
-        await runEnrollmentCountdown(setWwTrainCountdown)
-        const sample = await captureEnrollmentSample(stream)
+        await runEnrollmentCountdown(setWwTrainCountdown, signal)
+        const sample = await captureEnrollmentSample(stream, signal)
+        signal.throwIfAborted()
         positives.push(sample)
         setWwPositiveSamples([...positives])
         await sleep(300)
+        signal.throwIfAborted()
       }
 
       // Record negative samples (background noise / other speech)
@@ -386,15 +420,18 @@ export function useVoiceSettingsController() {
       const negatives: number[][] = []
       for (let i = 0; i < WW_NEGATIVE_TARGET; i++) {
         setWwTrainMessage(`Stay silent or say something else — sample ${i + 1} of ${WW_NEGATIVE_TARGET}`)
-        await runEnrollmentCountdown(setWwTrainCountdown)
-        const sample = await captureEnrollmentSample(stream)
+        await runEnrollmentCountdown(setWwTrainCountdown, signal)
+        const sample = await captureEnrollmentSample(stream, signal)
+        signal.throwIfAborted()
         negatives.push(sample)
         setWwNegativeSamples([...negatives])
         await sleep(300)
+        signal.throwIfAborted()
       }
 
       setWwTrainMessage('Training… please wait.')
       const result = await window.rex.trainWakeWord(wwTrainPhrase.trim(), positives, negatives)
+      signal.throwIfAborted()
       if (!result.ok) {
         throw new Error(result.error ?? 'Training failed')
       }
@@ -417,24 +454,29 @@ export function useVoiceSettingsController() {
       setForm(updatedForm)
       try {
         const saveResult = await window.rex.setSettings('voice', updatedForm as unknown as Settings)
+        if (signal.aborted) return
         if (!saveResult.ok) {
           addToast(saveResult.error ?? 'Failed to save custom wake word settings', 'error')
         } else {
           addToast('Custom wake word trained', 'success')
         }
       } catch {
+        if (signal.aborted) return
         addToast('Failed to save custom wake word settings', 'error')
       }
       loadWakeWords()
     } catch (err) {
+      if (signal.aborted) return
       const msg = err instanceof Error ? err.message : String(err)
       setWwTrainError(msg)
       setWwTrainStep('idle')
       addToast(msg, 'error')
     } finally {
-      setWwTraining(false)
-      setWwTrainCountdown(0)
-      stream?.getTracks().forEach((t) => t.stop())
+      if (!signal.aborted) {
+        setWwTraining(false)
+        setWwTrainCountdown(0)
+      }
+      capture.close()
     }
   }
 
@@ -494,32 +536,32 @@ export function useVoiceSettingsController() {
   }
 
   async function handleStartEnrollment(): Promise<void> {
+    const capture = beginCapture({ audio: selectedMicrophone })
+    if (!capture) return
+    const { signal } = capture
     setEnrolling(true)
     setEnrollmentCountdown(0)
     setCapturedSamples(0)
     setEnrollmentMessage(null)
     setEnrollmentError(null)
 
-    let stream: MediaStream | null = null
-
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: form.microphoneDeviceId
-          ? { deviceId: { exact: form.microphoneDeviceId } }
-          : true
-      })
+      const stream = await capture.stream
 
       const samples: number[][] = []
       for (let index = 0; index < ENROLLMENT_SAMPLE_TARGET; index += 1) {
-        await runEnrollmentCountdown(setEnrollmentCountdown)
-        const sample = await captureEnrollmentSample(stream)
+        await runEnrollmentCountdown(setEnrollmentCountdown, signal)
+        const sample = await captureEnrollmentSample(stream, signal)
+        signal.throwIfAborted()
         samples.push(sample)
         setCapturedSamples(index + 1)
         setEnrollmentMessage(`Captured sample ${index + 1} of ${ENROLLMENT_SAMPLE_TARGET}.`)
         await sleep(250)
+        signal.throwIfAborted()
       }
 
       const result = await window.rex.enrollVoice(activeUserId, samples)
+      signal.throwIfAborted()
       if (!result.ok) {
         throw new Error(result.error ?? 'Voice enrollment failed')
       }
@@ -528,13 +570,16 @@ export function useVoiceSettingsController() {
       addToast('Voice enrollment saved', 'success')
       loadEnrollmentState()
     } catch (error) {
+      if (signal.aborted) return
       const message = error instanceof Error ? error.message : 'Voice enrollment failed'
       setEnrollmentError(message)
       addToast(message, 'error')
     } finally {
-      setEnrollmentCountdown(0)
-      setEnrolling(false)
-      stream?.getTracks().forEach((track) => track.stop())
+      if (!signal.aborted) {
+        setEnrollmentCountdown(0)
+        setEnrolling(false)
+      }
+      capture.close()
     }
   }
 
@@ -569,6 +614,7 @@ export function useVoiceSettingsController() {
     loading,
     mics,
     speakers,
+    runtimeAudioDevices,
     savedField,
     testing,
     testResult,
