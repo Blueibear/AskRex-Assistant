@@ -151,6 +151,11 @@ def verify(resources: Path, *, runtime_probe: RuntimeProbe | None = None) -> lis
             if not str(metadata.get("python_version", "")).startswith("3.11."):
                 errors.append("managed runtime is not Python 3.11")
 
+    for name in ("LICENSE", "LICENSE-MIT"):
+        notice = resources / "licenses" / name
+        if not notice.is_file() or not notice.read_bytes().strip():
+            errors.append(f"missing or empty packaged license: {name}")
+
     bridge_dir = resources / "bridge"
     actual_bridges = {path.name for path in bridge_dir.glob("*.py")}
     for missing in sorted(REQUIRED_BRIDGES - actual_bridges):
