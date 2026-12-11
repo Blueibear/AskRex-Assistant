@@ -74,6 +74,14 @@
     ],
     "extraResources": [
       {
+        "from": "../LICENSE",
+        "to": "licenses/LICENSE"
+      },
+      {
+        "from": "../LICENSE-MIT",
+        "to": "licenses/LICENSE-MIT"
+      },
+      {
         "from": "../assets/brand",
         "to": "assets/brand"
       },

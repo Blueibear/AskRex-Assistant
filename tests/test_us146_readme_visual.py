@@ -46,7 +46,10 @@ def test_license_badge_present():
     text = _readme_text()
     # Must have a license badge (shields.io or similar)
     assert "license" in text.lower(), "License badge/text not found"
-    assert "MIT" in text, "License badge must reference MIT"
+    assert (
+        "License-Noncommercial%20%2B%20exceptions" in text
+    ), "License badge must reference the current license"
+    assert "(LICENSE-MIT)" in text, "Prior MIT license notice must remain linked"
     # Specifically a badge image for license
     assert re.search(
         r"badge.*license|license.*badge", text, re.IGNORECASE

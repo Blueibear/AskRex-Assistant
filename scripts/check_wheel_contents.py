@@ -31,6 +31,8 @@ from pathlib import Path
 # check_wheel() resolves both forms — see its docstring for details.
 # ---------------------------------------------------------------------------
 REQUIRED_ENTRIES: list[tuple[str, str, str]] = [
+    ("licenses/LICENSE", "all recipients", "current AskRex license"),
+    ("licenses/LICENSE-MIT", "all recipients", "preserved MIT license"),
     # -- Console script entry-point modules ----------------------------------
     # Every declared [project.scripts] entry must have its source module
     # present so `pip install` wires the console script correctly.
@@ -113,7 +115,9 @@ REQUIRED_ENTRIES: list[tuple[str, str, str]] = [
 def check_wheel(wheel_path: Path) -> list[tuple[str, str, str]]:
     """Return list of (logical_path, audience, description) tuples for missing entries.
 
-    Two matching strategies are applied for each REQUIRED_ENTRIES entry:
+    Three matching strategies are applied for each REQUIRED_ENTRIES entry:
+
+    License notices must be nonempty under the wheel .dist-info/licenses/ directory.
 
     1. **Exact match**: the entry path appears verbatim in the wheel zip (used for
        package files such as ``rex/cli.py``).
@@ -128,6 +132,11 @@ def check_wheel(wheel_path: Path) -> list[tuple[str, str, str]]:
     """
     with zipfile.ZipFile(wheel_path) as zf:
         present = set(zf.namelist())
+        license_entries = {
+            name.split(".dist-info/", 1)[1]
+            for name in present
+            if ".dist-info/licenses/" in name and zf.read(name).strip()
+        }
 
     # Build suffix → full_path mapping for data-file entries.
     # Data files in a wheel appear as "{name}-{version}.data/data/{suffix}".
@@ -139,6 +148,10 @@ def check_wheel(wheel_path: Path) -> list[tuple[str, str, str]]:
 
     missing = []
     for entry, audience, description in REQUIRED_ENTRIES:
+        if entry.startswith("licenses/"):
+            if entry not in license_entries:
+                missing.append((entry, audience, description))
+            continue
         if entry in present:
             continue
         if entry in data_suffixes:

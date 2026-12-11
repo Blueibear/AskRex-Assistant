@@ -8,7 +8,8 @@ version = "1.4.1"
 description = "AskRex Assistant Python package — library, console scripts, and Electron bridge scripts for developers/operators (end-user artifact: Electron desktop installer)"
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
-license = {text = "MIT"}
+license = "MIT AND LicenseRef-AskRex-Noncommercial"
+license-files = ["LICENSE", "LICENSE-MIT"]
 authors = [
     {name = "AskRex Assistant Contributors"}
 ]
@@ -16,7 +17,6 @@ keywords = ["ai", "assistant", "voice", "speech", "llm"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
 ]

@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/Blueibear/AskRex-Assistant/actions/workflows/ci.yml"><img src="https://github.com/Blueibear/AskRex-Assistant/actions/workflows/ci.yml/badge.svg?branch=master" alt="Continuous integration status"></a>
   <a href="INSTALL.md"><img src="https://img.shields.io/badge/python-3.11-blue" alt="Python 3.11"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green" alt="MIT license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Noncommercial%20%2B%20exceptions-blue" alt="Noncommercial license with integration and contribution permissions"></a>
 </p>
 
 **Your voice. Your AI. Your hardware.**
@@ -206,4 +206,6 @@ Trying AskRex on a different machine, fixing a confusing setup step, and adding 
 
 ## License
 
-AskRex Assistant is available under the [MIT license](LICENSE). You can also [support the project](https://www.buymeacoffee.com/Blueibear).
+AskRex Assistant is source-available under the [noncommercial license with additional permissions](LICENSE) for newly licensed material. Personal and other permitted noncommercial use remain free; commercial participation and independent integrations are expressly supported within the license conditions. Commercial exploitation of newly licensed AskRex material outside those permissions requires separate written authorization.
+
+Previously MIT-licensed material retains its [original MIT terms](LICENSE-MIT). See the [licensing and contribution guide](docs/LICENSING.md) for examples and commercial licensing inquiries. You can also [support the project](https://www.buymeacoffee.com/Blueibear).

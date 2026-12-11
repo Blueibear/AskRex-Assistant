@@ -42,6 +42,10 @@ The canonical primary branch is **`master`**.
 - The active default-branch ruleset requires the Wheel Contents Smoke Test and an up-to-date base. Do not push directly to the default branch or use automatic merging. Independently verify every applicable CI and security check on the exact PR head before requesting a merge; preserve release and independent-review gates.
 - See `CONTRIBUTING.md` for full branching model details.
 
+## Licensing and contributor rights
+
+- Preserve prior MIT grants and separate third-party licenses. New original material is governed by the prospective policy in `LICENSE` and `docs/LICENSING.md`; obtain and verify applicable contributor permission before merge. Do not claim commercial licensing rights for third-party code, models or assets without evidence.
+
 ## Final accountability
 
 Follow the final accountability and verification policy in `AGENTS.md` before concluding substantive work. Preserve all project-specific gates and output contracts below.
