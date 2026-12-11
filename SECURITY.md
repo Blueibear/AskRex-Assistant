@@ -46,7 +46,7 @@ Please remove any private tokens, passwords, API keys, or personal data before s
 
 ## Response expectations
 
-AskRex is an early-stage open-source project, so response times may vary.
+AskRex is an early-stage source-available project, so response times may vary.
 
 The maintainer will make a best effort to:
 
