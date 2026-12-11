@@ -56,6 +56,10 @@ def packaged_resources(tmp_path: Path) -> Path:
         "triage_rules.json",
     ):
         (config / name).write_text("{}", encoding="utf-8")
+    licenses = resources / "licenses"
+    licenses.mkdir()
+    for name in ("LICENSE", "LICENSE-MIT"):
+        (licenses / name).write_bytes((ROOT / name).read_bytes())
     return resources
 
 
@@ -63,6 +67,19 @@ def test_packaged_resources_accept_complete_resource_structure_with_runtime_prob
     tmp_path: Path,
 ) -> None:
     assert verify(packaged_resources(tmp_path), runtime_probe=_successful_runtime_probe) == []
+
+
+@pytest.mark.parametrize("name", ["LICENSE", "LICENSE-MIT"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_packaged_resources_require_licenses(tmp_path: Path, name: str, empty: bool) -> None:
+    resources = packaged_resources(tmp_path)
+    notice = resources / "licenses" / name
+    if empty:
+        notice.write_bytes(b"")
+    else:
+        notice.unlink()
+    errors = verify(resources, runtime_probe=_successful_runtime_probe)
+    assert f"missing or empty packaged license: {name}" in errors
 
 
 def test_packaged_resources_reject_flask_and_user_configuration(tmp_path: Path) -> None:
@@ -161,6 +178,8 @@ def test_runtime_builder_is_pinned_and_package_filters_private_config() -> None:
     assert "torch==2.15.0" in voice_requirements
     assert "'verify_dependency_profile.py') --profile electron_voice" in builder
     resources = package["build"]["extraResources"]
+    for name in ("LICENSE", "LICENSE-MIT"):
+        assert {"from": f"../{name}", "to": f"licenses/{name}"} in resources
     config_rule = next(item for item in resources if item["to"] == "config")
     assert "rex_config.json" not in config_rule["filter"]
     assert next(item for item in resources if item["to"] == "python")["from"] == "runtime/python"
