@@ -17,7 +17,7 @@ RUN apt-get update && \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Copy dependency files
-COPY pyproject.toml setup.py* ./
+COPY pyproject.toml setup.py* LICENSE LICENSE-MIT ./
 COPY rex/ ./rex/
 
 # Install Python dependencies (CPU-only by default)
@@ -56,7 +56,7 @@ COPY --from=deps /usr/local/bin /usr/local/bin
 #   /app/logs/                   — application logs (volume)
 COPY rex/ ./rex/
 COPY rex_speak_api.py rex_loop.py voice_loop.py ./
-COPY pyproject.toml setup.py* ./
+COPY pyproject.toml setup.py* LICENSE LICENSE-MIT ./
 COPY config/rex_config.example.json ./config/
 COPY assets/ ./assets/
 
