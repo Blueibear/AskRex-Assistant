@@ -35,7 +35,10 @@ def _make_wheel(tmp_path: Path, entries: list[str]) -> Path:
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         for entry in entries:
-            zf.writestr(entry, b"")
+            if entry.startswith("licenses/"):
+                zf.writestr(f"askrex_assistant-0.1.0.dist-info/{entry}", b"License notice")
+            else:
+                zf.writestr(entry, b"")
     wheel_path.write_bytes(buf.getvalue())
     return wheel_path
 
@@ -70,6 +73,15 @@ def _make_wheel_with_data_files(tmp_path: Path) -> Path:
 def test_check_wheel_all_present_returns_empty(tmp_path: Path) -> None:
     wheel = _make_wheel(tmp_path, _all_required_entries())
     assert script.check_wheel(wheel) == []
+
+
+@pytest.mark.parametrize("name", ["LICENSE", "LICENSE-MIT"])
+def test_check_wheel_rejects_empty_license_notice(tmp_path: Path, name: str) -> None:
+    entry = f"licenses/{name}"
+    entries = [path for path in _all_required_entries() if path != entry]
+    entries.append(f"askrex_assistant-0.1.0.dist-info/{entry}")
+    wheel = _make_wheel(tmp_path, entries)
+    assert entry in {path for path, _, _ in script.check_wheel(wheel)}
 
 
 def test_check_wheel_missing_one_returns_that_entry(tmp_path: Path) -> None:
