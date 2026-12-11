@@ -18,6 +18,8 @@ grant, including material in the pre-transition public versions and commit
 1344b73108dbeaa8cc217b6c3e100ad6f8dd014f. See LICENSE-MIT for the original
 notice and terms. No previously granted rights are withdrawn, and that
 preserved grant does not automatically extend to new original material.
+The cited commit is a known MIT baseline, not a cutoff that excludes any
+other legitimately MIT-licensed material.
 
 Third-party code, models, assets and dependencies remain subject to their
 own applicable terms and notices. This policy does not grant rights in
@@ -35,6 +37,9 @@ forks solely for that collaboration is also permitted without charging for
 copies of, or access to, AskRex. The notices and other applicable conditions
 of the license below continue to apply to this additional permission, except
 to the extent that it expressly authorizes an otherwise non-permitted purpose.
+When distributing copies under this additional permission, include the full
+AskRex licensing policy and applicable original notices so recipients can
+identify the additional permission and its conditions.
 
 Independent integrations, plugins, adapters and services communicating with
 AskRex through documented interfaces may be developed, licensed, distributed
