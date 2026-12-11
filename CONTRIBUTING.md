@@ -2,7 +2,7 @@
 
 Thanks for your interest in contributing to AskRex Assistant.
 
-AskRex is an open-source, local-first AI assistant focused on voice control, Home Assistant integration, smart home automation, local/cloud LLM support, and privacy-friendly personal assistant features.
+AskRex is a source-available, local-first AI assistant focused on voice control, Home Assistant integration, smart home automation, local/cloud LLM support, and privacy-friendly personal assistant features.
 
 The project is still early, so documentation, testing, cleanup, UX improvements, bug reports, and small fixes are all useful.
 
@@ -15,6 +15,10 @@ If you are new to the project, start with issues labeled:
 - `documentation`
 
 You can also open a GitHub Discussion if you are not sure where to begin.
+
+## Contribution rights
+
+Contributions from individuals and commercial organizations are welcome. For new original contributions after the licensing transition, review the [contributor permission](docs/LICENSING.md#contributor-permission) and explicitly confirm it in your pull request before merge. Preserve all third-party terms and notices. The maintainer must verify the rights grant; existing MIT grants are unaffected.
 
 ## First-time contributor checklist
 
