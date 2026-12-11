@@ -245,10 +245,11 @@ export function AgentDraftLifecycle({ agents, memoryAgents = [], scopes, disable
 }): ReactElement | null {
   const [selectedId, setSelectedId] = useState('')
   const [editedName, setEditedName] = useState<{ revision: string; text: string }>()
+  const currentEditedName = useRef<typeof editedName>()
   const [feedback, setFeedback] = useState('')
   const [busy, setBusy] = useState(false)
   const [newDraft, setNewDraft] = useState<typeof emptyDraft & { form: symbol }>()
-  const currentCreateForm = useRef<symbol>()
+  const currentCreateForm = useRef<typeof newDraft>()
   const [textEditor, setTextEditor] = useState<DraftEditor>()
   const [loadingText, setLoadingText] = useState(false)
   const [focusEpoch, setFocusEpoch] = useState(0)
@@ -309,15 +310,30 @@ export function AgentDraftLifecycle({ agents, memoryAgents = [], scopes, disable
     if (requestId) void window.rex.cancelAgentDraftConfirmation(requestId).catch(() => undefined)
   }
 
+  function setCreateForm(form?: typeof newDraft): void {
+    currentCreateForm.current = form
+    setNewDraft(form)
+  }
+
   function closeCreateForm(): void {
-    currentCreateForm.current = undefined
-    setNewDraft(undefined)
+    setCreateForm()
   }
 
   function updateCreateForm(change: Partial<typeof emptyDraft>): void {
-    if (newDraft && newDraft.form === currentCreateForm.current && !pending.current) {
-      setNewDraft({ ...newDraft, ...change })
+    const current = currentCreateForm.current
+    if (current && newDraft?.form === current.form && !pending.current) {
+      setCreateForm({ ...current, ...change })
     }
+  }
+
+  function setDraftName(entry?: typeof editedName): void {
+    currentEditedName.current = entry
+    setEditedName(entry)
+  }
+
+  function canUseDraftName(): boolean {
+    return textVisit !== null && activeTextVisit.current === textVisit &&
+      !document.hidden && document.hasFocus() && !pending.current
   }
 
   function closeDraftEditor(requestId?: string): void {
@@ -364,7 +380,7 @@ export function AgentDraftLifecycle({ agents, memoryAgents = [], scopes, disable
     const unconfirmedCreation = draftAction === 'create' && result.status === 'unavailable'
     if (unconfirmedCreation) closeCreateForm()
     if (result.status !== 'cancelled') {
-      setEditedName(undefined)
+      setDraftName()
       closeDraftEditor()
       await reload()
     }
@@ -458,7 +474,7 @@ export function AgentDraftLifecycle({ agents, memoryAgents = [], scopes, disable
       {scopes.length > 0 && (newDraft ? (
         <form className="space-y-2" onSubmit={event => {
           event.preventDefault()
-          if (!canCreate || newDraft.form !== currentCreateForm.current) return
+          if (!canCreate || newDraft !== currentCreateForm.current) return
           const { scope, name, purpose, instructions } = newDraft
           void runChange(
             requestId => window.rex.createAgentDraft(scope, requestId, name.trim(), purpose.trim(), instructions.trim()),
@@ -488,7 +504,7 @@ export function AgentDraftLifecycle({ agents, memoryAgents = [], scopes, disable
               disabled={disabled || busy || !canCreate}>Review new draft</button>
             <button type="button" className="rounded border border-border px-2 py-1"
               disabled={busy} onClick={() => {
-                if (newDraft.form === currentCreateForm.current && !pending.current) closeCreateForm()
+                if (newDraft.form === currentCreateForm.current?.form && !pending.current) closeCreateForm()
               }}>Close form</button>
           </div>
         </form>
@@ -496,10 +512,8 @@ export function AgentDraftLifecycle({ agents, memoryAgents = [], scopes, disable
         <button type="button" className="rounded border border-border px-2 py-1" disabled={disabled || busy}
           onClick={() => {
             if (disabled || pending.current || currentCreateForm.current) return
-            const form = Symbol()
-            currentCreateForm.current = form
             setFeedback('')
-            setNewDraft({ ...emptyDraft, form, scope: scopes.length === 1 ? scopes[0] : '' })
+            setCreateForm({ ...emptyDraft, form: Symbol(), scope: scopes.length === 1 ? scopes[0] : '' })
           }}>
           New agent draft
         </button>
@@ -517,7 +531,7 @@ export function AgentDraftLifecycle({ agents, memoryAgents = [], scopes, disable
               setLoadingText(false)
               closeDraftEditor()
               setSelectedId(event.target.value)
-              setEditedName(undefined)
+              setDraftName()
               setFeedback('')
             }}>
             <option value="">Choose an agent</option>
@@ -559,6 +573,8 @@ export function AgentDraftLifecycle({ agents, memoryAgents = [], scopes, disable
         <>
           <form className="flex flex-wrap items-end gap-2" onSubmit={event => {
             event.preventDefault()
+            if (!canUseDraftName() || editedName?.revision !== selected.revision ||
+                currentEditedName.current !== editedName) return
             const next = name.trim()
             if (next && next !== selected.name) void changeAgent(selected, { kind: 'rename', name: next })
           }}>
@@ -566,7 +582,9 @@ export function AgentDraftLifecycle({ agents, memoryAgents = [], scopes, disable
               <span>Draft name</span>
               <input type="text" className="rounded border border-border bg-surface px-2 py-1"
                 value={name} maxLength={120} disabled={disabled || busy}
-                onChange={event => setEditedName({ revision: selected.revision, text: event.target.value })} />
+                onChange={event => {
+                  if (canUseDraftName()) setDraftName({ revision: selected.revision, text: event.target.value })
+                }} />
             </label>
             <button type="submit" className="rounded border border-border px-2 py-1"
               disabled={disabled || busy || !name.trim() || name.trim() === selected.name}>Rename draft</button>

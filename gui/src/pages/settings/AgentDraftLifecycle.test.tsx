@@ -114,6 +114,79 @@ it('retires an unconfirmed creation form and refreshes the saved drafts without 
   expect(createAgentDraft).toHaveBeenCalledOnce()
 })
 
+it('opens native creation review with the current workspace and form values', () => {
+  const createAgentDraft = vi.fn(() => new Promise(() => {}))
+  vi.stubGlobal('React', React)
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { rex: { createAgentDraft } }))
+  const render = () => renderLifecycle({
+    agents: [], scopes: ['project', 'personal'], disabled: false, reload: async () => {}
+  })
+  const event = { preventDefault: vi.fn() }
+  const select = () => find<{ onChange(event: { target: { value: string } }): void }>(
+    render(), element => element.type === 'select'
+  )
+  const edit = (value: string) => ({ target: { value } })
+  const form = () => find<{ onSubmit(event: { preventDefault(): void }): void }>(
+    render(), element => element.type === 'form'
+  )
+  const inputWith = (value: string) => find<{ onChange(event: { target: { value: string } }): void }>(
+    render(), element => element.type === 'input' && (element.props as { value?: string }).value === value
+  )
+
+  find<{ onClick(): void }>(render(), element =>
+    element.type === 'button' && (element.props as { children?: ReactNode }).children === 'New agent draft').onClick()
+  select().onChange(edit('project'))
+  for (const value of ['Reading assistant', 'Summarize documents', 'Use short sentences']) {
+    inputWith('').onChange(edit(value))
+  }
+  const oldForm = form()
+  const purpose = inputWith('Summarize documents')
+  const instructions = inputWith('Use short sentences')
+  purpose.onChange(edit('Summarize reports'))
+  instructions.onChange(edit('Use short paragraphs'))
+  select().onChange(edit('personal'))
+
+  oldForm.onSubmit(event)
+  expect(createAgentDraft).not.toHaveBeenCalled()
+  form().onSubmit(event)
+  expect(createAgentDraft).toHaveBeenCalledExactlyOnceWith(
+    'personal', expect.any(String), 'Reading assistant', 'Summarize reports', 'Use short paragraphs'
+  )
+})
+
+it('reviews a draft rename only from the current name and Settings visit', () => {
+  const renameAgentDraft = vi.fn().mockResolvedValue({ status: 'cancelled' })
+  const reload = vi.fn().mockResolvedValue(undefined)
+  const windowFixture = Object.assign(new EventTarget(), { rex: { renameAgentDraft } })
+  vi.stubGlobal('React', React)
+  vi.stubGlobal('window', windowFixture)
+  const draft = { agentId: 'reader', scope: 'project', revision: 'r1', name: 'Reader', lifecycle: 'draft' as const }
+  const render = (): ReactElement | null => renderLifecycle({ agents: [draft], scopes: ['project'], disabled: false, reload })
+  const input = () => find<{ onChange(event: { target: { value: string } }): void }>(render(), element => element.type === 'input')
+  const form = () => find<{ onSubmit(event: { preventDefault(): void }): void }>(render(), element => element.type === 'form')
+  find<{ onChange(event: { target: { value: string } }): void }>(render(), element =>
+    element.type === 'select').onChange({ target: { value: draft.agentId } })
+
+  input().onChange({ target: { value: 'Earlier name' } })
+  const oldForm = form()
+  input().onChange({ target: { value: 'Current name' } })
+  const currentForm = form()
+  const event = { preventDefault: vi.fn() }
+  oldForm.onSubmit(event)
+  expect(renameAgentDraft).not.toHaveBeenCalled()
+
+  windowFixture.dispatchEvent(new Event('blur'))
+  currentForm.onSubmit(event)
+  form()
+  currentForm.onSubmit(event)
+  expect(renameAgentDraft).not.toHaveBeenCalled()
+
+  form().onSubmit(event)
+  expect(renameAgentDraft).toHaveBeenCalledExactlyOnceWith(
+    draft.agentId, draft.scope, draft.revision, expect.any(String), 'Current name'
+  )
+})
+
 it('requires a fresh private draft editor after an unconfirmed save', async () => {
   const getAgentDraftText = vi.fn()
     .mockResolvedValueOnce({ status: 'ready', purpose: 'Old purpose' })

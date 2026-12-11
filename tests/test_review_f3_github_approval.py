@@ -333,12 +333,14 @@ def test_service_consumes_a_bound_approval_once_and_uses_the_grant_credential() 
     with patch("rex.github_service.requests.request", return_value=_issue_response()) as request:
         issue = service.create_issue(REPO, "t", "b", user_id="alice", approval_id=approval_id)
         assert issue.number == 3
-        assert request.call_count == 1
-        headers = request.call_args.kwargs["headers"]
-        assert headers["Authorization"] == "token synthetic-token"
+        # One write and its independent read-back, both with the grant credential.
+        assert [c.kwargs["method"] for c in request.call_args_list] == ["POST", "GET"]
+        assert {c.kwargs["headers"]["Authorization"] for c in request.call_args_list} == {
+            "token synthetic-token"
+        }
         with pytest.raises(GitHubAuthorizationError):
             service.create_issue(REPO, "t", "b", user_id="alice", approval_id=approval_id)
-        assert request.call_count == 1
+        assert request.call_count == 2
 
 
 @pytest.mark.parametrize(
@@ -414,8 +416,9 @@ def test_preview_reports_the_binding_a_human_must_approve_without_side_effects()
     service._get_token = real_token  # type: ignore[method-assign]
     with patch("rex.github_service.requests.request", return_value=_issue_response()) as request:
         service.create_issue(REPO, "t", "b", user_id="alice", approval_id=approval_id)
-        assert request.call_count == 1
-        assert request.call_args.kwargs["url"].endswith(preview.endpoint)
+        writes = [c for c in request.call_args_list if c.kwargs["method"] == "POST"]
+        assert len(writes) == 1
+        assert writes[0].kwargs["url"].endswith(preview.endpoint)
     with patch("rex.github_service.requests.request", side_effect=_no_network):
         spent = service.preview_create_issue(
             REPO, "t", "b", user_id="alice", approval_id=approval_id
