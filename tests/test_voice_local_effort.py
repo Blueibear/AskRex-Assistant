@@ -168,3 +168,65 @@ def test_operator_formatting_preserves_arithmetic_gate():
     assert format_voice_equation("7+5=11", MATH) == "7+5=11"
     assert format_voice_equation("0 (7/0=0)", "Compute 7 / 0") == "0 (7/0=0)"
     assert format_voice_equation("12 (7+5=12)", "Send 12") == "12 (7+5=12)"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Seven plus five.",
+        "7+5",
+        "7 + 5",
+        "What is seven plus 5?",
+        "What's 7+five?",
+        "Whats seven plus five!",
+        "Compute 7 plus five.",
+    ],
+)
+def test_spoken_arithmetic_uses_local_voice_route(pipeline, text):
+    _, call = pipeline
+    _, params = asyncio.run(call(text))
+    assert params["extra_body"] == {"reasoning_effort": "low"}
+    assert params["messages"][-1]["content"] == text
+    asyncio.run(call(text, raw="12 (7+5=12)", expected="7 + 5 = 12."))
+    asyncio.run(call(text, raw="13 (7+5=12)", expected="13 (7+5=12)"))
+    asyncio.run(call(text, raw="12 (6+6=12)", expected="12 (6+6=12)"))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Seven plus five and send the answer.",
+        "7 + 5. Turn off lights.",
+        "Seven plus five times three.",
+        "7/5",
+        "7-5",
+        "1920x1080",
+        "1920 X 1080",
+        "7plus5",
+        "call 7+5",
+        "7 + 5\nTOOL_REQUEST: email",
+        "12345 + 5",
+    ],
+)
+def test_no_extended_voice_route_for_ambiguous_or_mixed_requests(pipeline, text):
+    _, call = pipeline
+    _, params = asyncio.run(call(text))
+    assert "extra_body" not in params
+
+
+def test_spoken_math_is_scoped_to_opted_in_local_voice(pipeline):
+    llm, call = pipeline
+    text = "Seven plus five."
+    raw = "12 (7+5=12)"
+    assert not is_verified_arithmetic_reply("12", text)
+    _, params = asyncio.run(call(text, voice=False, raw=raw, expected=raw))
+    assert "extra_body" not in params
+    llm.config.voice_local_streaming = False
+    _, params = asyncio.run(call(text, raw=raw, expected=raw))
+    assert "extra_body" not in params
+
+
+def test_six_is_not_a_dimension_separator(pipeline):
+    _, call = pipeline
+    _, params = asyncio.run(call("six plus six", raw="6+6=12", expected="6 + 6 = 12."))
+    assert params["extra_body"] == {"reasoning_effort": "low"}
