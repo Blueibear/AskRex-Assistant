@@ -70,6 +70,18 @@ class SpeechToText:
             else (_DEFAULT_STT_INITIAL_PROMPT if self._language in (None, "en") else "")
         )
 
+        # Give English Whisper the configured spelling of the wake phrase.
+        # Keep the original audio for verification and commands spoken without a pause.
+        settings = _vl().settings
+        if (
+            not configured_prompt
+            and self._language == "en"
+            and getattr(settings, "voice_local_streaming", False) is True
+            and getattr(settings, "wakeword_backend", None) == "openwakeword"
+            and str(getattr(settings, "wakeword_keyword", "")).strip().casefold() == "hey jarvis"
+        ):
+            self._initial_prompt = "Hey Jarvis. " + self._initial_prompt
+
         if device == "auto":
             try:
                 import torch

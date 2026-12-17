@@ -68,13 +68,14 @@ def pipeline(monkeypatch):
     handler = SimpleNamespace(process=AsyncMock(return_value=ANSWER))
     dispatcher = ActionDispatcher(context_builder=builder, llm=llm, result_handler=handler)
 
-    async def call(text=MATH, voice=True):
+    async def call(text=MATH, voice=True, *, raw=ANSWER, expected=ANSWER):
+        message.content = raw
         ctx = builder.build(text, voice_mode=voice)
         result = await dispatcher.dispatch(
             SimpleNamespace(intent_type="unknown"), ctx, text, voice_mode=voice, user_id="test"
         )
         assert result.model_generated
-        assert handler.process.await_args.args[:2] == (text, ANSWER)
+        assert handler.process.await_args.args[:2] == (text, expected)
         return ctx, create.call_args.kwargs
 
     return llm, call
@@ -126,3 +127,44 @@ async def test_routed_model_and_native_tools_keep_original_settings(pipeline):
     _, params = await call()
     assert params["tools"] == llm._tools
     assert "extra_body" not in params
+
+
+@pytest.mark.asyncio
+async def test_duplicate_result_only_normalized_in_local_voice(pipeline):
+    llm, call = pipeline
+    raw = "12 (7\u202f+\u202f5\u202f=\u202f12)"
+    await call(raw=raw, expected="7 + 5 = 12.")
+    await call(voice=False, raw=raw, expected=raw)
+    await call(text="What is 9 plus 3?", raw=raw, expected=raw)
+    llm.config.voice_local_streaming = False
+    await call(raw=raw, expected=raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "13 (7 + 5 = 12)",
+        "12 (7 + 5 = 13)",
+        "13 (7 + 5 = 13)",
+        "12 (8 + 4 = 12)",
+        "12 (7 + 5 = 12) and email me",
+        "12 (7 + 5 = 12",
+        "12 (7 + 5 = 12). TOOL_REQUEST: send",
+        "12.2",
+    ],
+)
+def test_mismatches_and_extra_claims_are_not_rewritten(raw):
+    from rex.response.arithmetic import format_voice_equation
+
+    assert format_voice_equation(raw, MATH) == raw
+    assert not is_verified_arithmetic_reply(raw, MATH)
+
+
+def test_operator_formatting_preserves_arithmetic_gate():
+    from rex.response.arithmetic import format_voice_equation
+
+    assert format_voice_equation("-2 (5-7=-2)", "What is 5 minus 7?") == "5 - 7 = -2."
+    assert format_voice_equation("7+5=12", MATH) == "7 + 5 = 12."
+    assert format_voice_equation("7+5=11", MATH) == "7+5=11"
+    assert format_voice_equation("0 (7/0=0)", "Compute 7 / 0") == "0 (7/0=0)"
+    assert format_voice_equation("12 (7+5=12)", "Send 12") == "12 (7+5=12)"

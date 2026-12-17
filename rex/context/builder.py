@@ -261,7 +261,8 @@ class ContextBuilder:
                 # Include the instruction in both prompt formats before counting tokens.
                 system_prompt += (
                     "\n\nAnswer only the current question. For simple spoken answers use one "
-                    "short sentence. For arithmetic use digits and state the full equation. "
+                    "short sentence. For simple arithmetic give only the full equation in "
+                    "plain text with digits and spaces around operators. Do not repeat the result. "
                     "Ask which room only for an ambiguous device command."
                 )
 

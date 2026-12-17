@@ -21,7 +21,8 @@ checks and response verification still apply.
    Confirm the card names in each process. The profile does not assign GPUs.
 4. Merge these values into the QA `config/rex_config.json`, adjusting the port
    and speaker name to match the local installation. Keep credentials out of
-   the file. Use `cpu` instead of `cuda` for a CPU speech trial.
+   the file. The STT device setting controls Whisper only. For a CPU-only
+   speech trial, also hide CUDA devices from the voice process.
 
 ```json
 {
@@ -61,8 +62,11 @@ reasoning effort. Complex questions and tool calls keep their usual settings.
 
 With the tester present and consenting, confirm the active wake phrase and a
 live detector attempt. Listen for false triggers during 30 seconds of quiet.
-Then say the wake phrase and ask “What is seven plus five?” The tester should
-hear the complete equation once on the selected speaker. Confirm capture,
+For English openWakeWord trials with the built-in Hey Jarvis model, select the
+matching wake phrase in the QA profile. Whisper uses that spelling as a hint
+unless a custom prompt is present. Say the wake phrase and ask "What is seven
+plus five?" Expect one clear answer of twelve on the selected speaker.
+Reject extra syllables or an incorrect equation. Confirm capture,
 transcription, a verified answer, `xtts_stream` playback and a new detector
 attempt. Repeat five cycles without touching the controls.
 

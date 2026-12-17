@@ -1133,10 +1133,18 @@ class LanguageModel:
                     messages=normalized_messages,
                     **extra,
                 )
-                return result.strip() if isinstance(result, str) else str(result).strip()
             except TypeError:
                 result = strategy.generate(prompt_text, config or self.generation)
-                return result.strip() if isinstance(result, str) else str(result).strip()
+            reply = result.strip() if isinstance(result, str) else str(result).strip()
+            if (
+                extra.get("low_voice_effort")
+                and normalized_messages
+                and normalized_messages[-1]["role"] == "user"
+            ):
+                from rex.response.arithmetic import format_voice_equation
+
+                return format_voice_equation(reply, normalized_messages[-1]["content"])
+            return reply
         except Exception as exc:
             from rex.dep_errors import LMStudioConnectionError, is_connection_error
 

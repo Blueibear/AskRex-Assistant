@@ -200,3 +200,30 @@ def test_transcripts_respect_session_opt_out(tmp_path):
     assistant._log_turn("sample question", "sample answer", user_id="voiceqa")
     (entry,) = (assistant._transcripts_dir / "voiceqa").glob("*.txt")
     assert "sample answer" in entry.read_text(encoding="utf-8")
+
+
+def test_english_wake_hint_respects_custom_prompts_and_opt_in(monkeypatch):
+    from rex.voice import stt
+
+    cfg = SimpleNamespace(
+        voice_local_streaming=True, wakeword_backend="openwakeword", wakeword_keyword="hey jarvis"
+    )
+    monkeypatch.setattr(stt._vl(), "settings", cfg)
+    monkeypatch.setattr(stt._vl(), "_lazy_import_whisper", lambda: object())
+    monkeypatch.setattr(stt.SpeechToText, "_load_model", lambda self: None)
+
+    def prompt(language="en"):
+        return stt.SpeechToText("base", "cpu", language)._initial_prompt
+
+    assert prompt() == "Hey Jarvis. " + stt._DEFAULT_STT_INITIAL_PROMPT
+    cfg.wakeword_keyword = "Hey Jarvis"
+    assert prompt() == "Hey Jarvis. " + stt._DEFAULT_STT_INITIAL_PROMPT
+    assert prompt("es") == ""
+    cfg.whisper_initial_prompt = "Keep this."
+    assert prompt() == "Keep this."
+    cfg.whisper_initial_prompt = None
+    cfg.wakeword_keyword = "hey rex"
+    assert prompt() == stt._DEFAULT_STT_INITIAL_PROMPT
+    cfg.wakeword_keyword = "hey jarvis"
+    cfg.voice_local_streaming = False
+    assert prompt() == stt._DEFAULT_STT_INITIAL_PROMPT
