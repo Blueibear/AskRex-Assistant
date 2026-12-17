@@ -1655,7 +1655,7 @@ def load_config(
     if not reload and json_config is None:
         config_module = sys.modules.get("config")
         if config_module is not None:
-            cached = getattr(config_module, "_cached_config", None)
+            cached: AppConfig | None = getattr(config_module, "_cached_config", None)
             if cached is not None:
                 _cached_config = cached
                 return _cached_config
