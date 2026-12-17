@@ -25,6 +25,13 @@ checks and response verification still apply.
 
 ```json
 {
+  "runtime": {
+    "persist_history": false,
+    "transcripts_enabled": false,
+    "file_logging_enabled": false,
+    "conversation_export": false
+  },
+  "response_cache": { "ttl": 0 },
   "models": {
     "voice_local_streaming": true,
     "llm_provider": "openai",

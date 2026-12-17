@@ -743,6 +743,10 @@ class TextToSpeech:
 
         # A one-word number produced an audible extra syllable in local QA.
         # Keep the verified transcript and any verbatim readback unchanged.
+        if not exact and self._language == "en":
+            from rex.voice.xtts_stream import verbalize_equation
+
+            text = verbalize_equation(text)
         if (
             not exact
             and self._language == "en"

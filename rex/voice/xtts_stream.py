@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -18,6 +19,18 @@ from rex.runtime.cancellation import TurnCancelledError
 _PREROLL = 0.030
 _POLL = 0.020
 _STALL_LIMIT = 2.0
+
+
+def verbalize_equation(text: str) -> str:
+    """Spell operators only in complete English arithmetic replies for XTTS."""
+    equation = re.fullmatch(
+        r"([0-9]{1,15})\s*([+*/-])\s*([0-9]{1,15})\s*=\s*(-?[0-9]{1,15})\.?", text
+    )
+    if equation is None:
+        return text
+    left, op, right, result = equation.groups()
+    words = {"+": "plus", "-": "minus", "*": "times", "/": "divided by"}
+    return f"{left} {words[op]} {right} equals {result.replace('-', 'negative ')}."
 
 
 def load_cached_xtts(factory: Callable[..., Any]) -> Any:
