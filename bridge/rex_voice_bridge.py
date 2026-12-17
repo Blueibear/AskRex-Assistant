@@ -233,9 +233,10 @@ class _DeferredTextToSpeech:
         tts = self._resource.peek()
         return bool(tts and tts.is_speaking())
 
-    async def speak(self, text: str, *, prefer_fast: bool = False) -> None:
+    async def speak(self, text: str, *, prefer_fast: bool = False) -> dict[str, object]:
         tts = await self._resource.get()
-        await tts.speak(text, prefer_fast=prefer_fast)
+        metrics = await tts.speak(text, prefer_fast=prefer_fast)
+        return metrics if isinstance(metrics, dict) else {}
 
 
 def emit(obj: dict) -> None:  # type: ignore[type-arg]
@@ -585,6 +586,7 @@ async def _run_real_loop() -> None:
     assistant = _DeferredAssistant(
         lambda: Assistant(
             history_limit=active_settings.max_memory_items,
+            settings_obj=active_settings,
             plugins=plugin_specs,
             user_id=validate_user_id(_SESSION_USER_ID or ""),
         ),
@@ -691,7 +693,7 @@ async def _run_real_loop() -> None:
                 "event": "voice_bridge_stt_end",
                 "voice_bridge_session_id": _VOICE_BRIDGE_SESSION_ID,
                 "duration_s": round(time.perf_counter() - started_at, 3),
-                "transcript": text,
+                "transcript_chars": len(text),
             },
         )
         if text:
@@ -730,8 +732,6 @@ async def _run_real_loop() -> None:
                 "max_spoken_chars": max_spoken_chars,
                 "fast_short_path_selected": prefer_fast_speech,
                 "fast_short_max_chars": fast_short_max_chars,
-                "reply_preview": text[:160],
-                "spoken_reply_preview": spoken_text[:160],
             },
         )
         emit_log(
@@ -746,7 +746,6 @@ async def _run_real_loop() -> None:
                 "compact_speech_used": compact_speech_used,
                 "fast_short_eligible": prefer_fast_speech,
                 "fast_short_max_chars": fast_short_max_chars,
-                "spoken_reply_preview": spoken_text[:160],
             },
         )
         emit({"type": "status", "status": "preparing_voice"})

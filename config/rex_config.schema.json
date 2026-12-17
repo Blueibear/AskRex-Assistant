@@ -161,6 +161,11 @@
           "description": "Device for STT model (cpu, cuda)",
           "default": "cpu"
         },
+        "voice_local_streaming": {
+          "type": "boolean",
+          "description": "Stream XTTS to a selected local output and optimize routine local GPT-OSS voice replies.",
+          "default": false
+        },
         "tts_provider": {
           "type": "string",
           "description": "TTS provider (xtts, edge, piper, pyttsx3)",

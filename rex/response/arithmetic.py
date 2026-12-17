@@ -87,6 +87,57 @@ def _question_value(transcript: str) -> Fraction | None:
     return _evaluate(match["expr"]) if match else None
 
 
+_SPOKEN_NUMBERS = {
+    word: str(number)
+    for number, word in enumerate("zero one two three four five six seven eight nine ten".split())
+}
+_VOICE_OPERAND = r"(?:[0-9]{1,4}|" + "|".join(_SPOKEN_NUMBERS) + ")"
+_VOICE_MATH = re.compile(
+    r"(?P<prefix>(?:what is|what'?s|how much is|calculate|compute) )?"
+    rf"(?P<left>{_VOICE_OPERAND}) *(?P<op>[-+*/]) *(?P<right>{_VOICE_OPERAND})[.?!]?",
+    re.ASCII,
+)
+
+
+def voice_math_expression(transcript: str) -> str | None:
+    """Recognize one complete spoken calculation without rewriting the transcript."""
+    if len(transcript) > _MAX_REPLY_CHARS:
+        return None
+    match = _VOICE_MATH.fullmatch(_normalize(transcript))
+    if not match:
+        return None
+    # Dates, ranges and dimensions are ambiguous without a question prefix.
+    if not match["prefix"] and re.search(r"[-/×]|\d\s*[xX]\s*\d", transcript):
+        return None
+    left = _SPOKEN_NUMBERS.get(match["left"], match["left"])
+    right = _SPOKEN_NUMBERS.get(match["right"], match["right"])
+    return f"{left} {match['op']} {right}"
+
+
+def format_voice_equation(reply: str, transcript: str) -> str:
+    """Collapse a repeated answer only when all arithmetic matches the question."""
+    if len(reply) > _MAX_REPLY_CHARS or len(transcript) > _MAX_REPLY_CHARS:
+        return reply
+    question = voice_math_expression(transcript)
+    if not question:
+        return reply
+    # Some local models say "12 (7 + 5 = 12)". Accept only a complete,
+    # matching two-operand expression. Never strip trailing claims or commands.
+    match = re.fullmatch(
+        r"(?:(?P<echo>-?[0-9]{1,9})\s*\()?"
+        r"(?P<left>[0-9]{1,4})\s*(?P<op>[-+*/])\s*(?P<right>[0-9]{1,4})"
+        r"\s*=\s*(?P<answer>-?[0-9]{1,9})(?(echo)\))\.?",
+        _normalize(reply),
+    )
+    if not match or match["echo"] not in (None, match["answer"]):
+        return reply
+    expr = f"{match['left']} {match['op']} {match['right']}"
+    if expr != question:
+        return reply
+    equation = f"{expr} = {match['answer']}."
+    return equation if is_verified_arithmetic_reply(equation, transcript) else reply
+
+
 def is_verified_arithmetic_reply(reply: str, transcript: str = "") -> bool:
     """Return True only for a reply made entirely of verified arithmetic."""
     if not reply or len(reply) > _MAX_REPLY_CHARS:
@@ -115,4 +166,4 @@ def is_verified_arithmetic_reply(reply: str, transcript: str = "") -> bool:
     return True
 
 
-__all__ = ["is_verified_arithmetic_reply"]
+__all__ = ["format_voice_equation", "is_verified_arithmetic_reply", "voice_math_expression"]
