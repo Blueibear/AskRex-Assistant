@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import re
 import sys
 import threading
 import types as _types
@@ -34,6 +35,22 @@ TRANSFORMERS_AVAILABLE = _module_available("transformers")
 OPENAI_AVAILABLE = _module_available("openai")
 OLLAMA_AVAILABLE = _module_available("ollama")
 ANTHROPIC_AVAILABLE = _module_available("anthropic")
+
+
+def local_voice_target(provider: str, model: str, base_url: str | None) -> bool:
+    """Recognize only the explicit local GPT-OSS endpoint for the voice profile."""
+    if provider != "openai" or model.lower() not in {
+        "gpt-oss-20b",
+        "openai/gpt-oss-20b",
+        "gpt-oss-20b-mxfp4.gguf",
+    }:
+        return False
+    match = re.fullmatch(
+        r"https?://(?:127\.0\.0\.1|\[::1\]|localhost)(?::([1-9][0-9]{0,4}))?/v1/?",
+        base_url or "",
+        re.ASCII | re.IGNORECASE,
+    )
+    return match is not None and int(match[1] or "1") <= 65535
 
 
 @dataclass
@@ -330,6 +347,7 @@ class OpenAIStrategy:
         messages=None,
         tools=None,
         user: str | None = None,
+        low_voice_effort: bool = False,
     ) -> Any:
         payload = messages or [{"role": "user", "content": prompt}]
 
@@ -351,6 +369,9 @@ class OpenAIStrategy:
             api_params["tools"] = tools or self.tools
             # Don't force tool use, let model decide
             # api_params["tool_choice"] = "auto"
+        elif low_voice_effort:
+            # Also works with SDK versions predating the named reasoning_effort option.
+            api_params["extra_body"] = {"reasoning_effort": "low"}
 
         def _call() -> str:
             response = self._get_client().chat.completions.create(**api_params)
@@ -983,6 +1004,7 @@ class LanguageModel:
         messages: Sequence[dict[str, Any]] | None = None,
         config: GenerationConfig | None = None,
         max_tool_rounds: int = 3,
+        routine_voice: bool = False,
     ) -> str:
         if messages is not None:
             prompt_text = self._format_messages(messages)
@@ -1098,6 +1120,13 @@ class LanguageModel:
                 extra: dict[str, Any] = {}
                 if _user_key is not None:
                     extra["user"] = _user_key
+                if (
+                    routine_voice
+                    and getattr(self.config, "voice_local_streaming", False) is True
+                    and isinstance(strategy, OpenAIStrategy)
+                    and local_voice_target(self.provider, strategy.model_name, self.api_base_url)
+                ):
+                    extra["low_voice_effort"] = True
                 result = strategy.generate(
                     prompt_text,
                     config or self.generation,

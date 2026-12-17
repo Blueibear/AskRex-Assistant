@@ -247,6 +247,23 @@ class ContextBuilder:
             history = []
             followups = None
         budget = model_budget or self.resolve_budget(voice_mode=voice_mode)
+        if (
+            voice_mode
+            and agent is None
+            and not tool_context
+            and getattr(self._settings, "voice_local_streaming", False) is True
+        ):
+            from rex.llm_client import local_voice_target
+
+            if local_voice_target(
+                budget.provider, budget.model, getattr(self._settings, "openai_base_url", None)
+            ):
+                # Include the instruction in both prompt formats before counting tokens.
+                system_prompt += (
+                    "\n\nAnswer only the current question. For simple spoken answers use one "
+                    "short sentence. For arithmetic use digits and state the full equation. "
+                    "Ask which room only for an ambiguous device command."
+                )
 
         def assemble(
             profile: str | None, facts: str | None, follow: str | None, turns: list

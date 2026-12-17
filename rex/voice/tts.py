@@ -115,6 +115,11 @@ class TextToSpeech:
         # Smart speaker output device name (US-SP-002); None → local audio
         self._tts_output_device: str | None = getattr(_vl().settings, "tts_output_device", None)
 
+        self._local_streaming = (
+            getattr(_vl().settings, "voice_local_streaming", False) is True
+            and not self._tts_output_device
+        )
+        self._stream_speaker = getattr(_vl().settings, "tts_voice", None)
         self._tts_override: Any = None
         self._warm_manager: Any = None
         self._warm_component_name: str | None = None
@@ -232,13 +237,21 @@ class TextToSpeech:
             torch = _vl().import_module("torch")
             use_cuda = bool(torch.cuda.is_available())
             manager = get_global_warm_runtime(_vl().settings)
-            component_name = warm_component_key("tts", "xtts_v2", use_cuda, id(tts_class))
+            stream = getattr(self, "_local_streaming", False)
+            component_name = warm_component_key(
+                "tts", "xtts_stream" if stream else "xtts_v2", use_cuda, id(tts_class)
+            )
 
             def _load_xtts() -> Any:
-                engine = tts_class(
-                    model_name="tts_models/multilingual/multi-dataset/xtts_v2",
-                    progress_bar=False,
-                )
+                if stream:
+                    from rex.voice.xtts_stream import load_cached_xtts
+
+                    engine = load_cached_xtts(tts_class)
+                else:
+                    engine = tts_class(
+                        model_name="tts_models/multilingual/multi-dataset/xtts_v2",
+                        progress_bar=False,
+                    )
                 if use_cuda:
                     engine.to("cuda")
                 return engine
@@ -433,7 +446,15 @@ class TextToSpeech:
             ):
                 is_last_candidate = candidate_index == len(provider_chain) - 1
                 try:
-                    if candidate_provider == "xtts":
+                    if candidate_provider == "xtts" and getattr(self, "_local_streaming", False):
+                        run_metrics.update(
+                            await await_with_cancellation(
+                                self._speak_local_stream(
+                                    text, speaker_wav, started_at, exact=require_exact_audio
+                                )
+                            )
+                        )
+                    elif candidate_provider == "xtts":
                         run_metrics.update(
                             await await_with_cancellation(
                                 self._speak_xtts(text, speaker_wav, request_started_at=started_at)
@@ -672,6 +693,88 @@ class TextToSpeech:
                 ),
             )
             return False
+
+    async def _speak_local_stream(
+        self, text: str, speaker_wav: str | None, started_at: float, *, exact: bool
+    ) -> dict[str, object]:
+        """Stream verified speech only. Never replay partial audio on another route."""
+        from rex.voice.xtts_stream import play_xtts_stream
+
+        turn = current_turn_cancellation()
+        stop = threading.Event()
+
+        def cancelled() -> bool:
+            return stop.is_set() or (turn is not None and turn.cancelled)
+
+        def play() -> float:
+            if cancelled():
+                raise TurnCancelledError("xtts_stream_cancelled")
+            if self._tts is None and not self._initialize_xtts():
+                raise AudioDeviceError("Local XTTS is unavailable.")
+            manager = self._warm_manager
+            key = self._warm_component_name
+            lease = (
+                manager.acquire(key)
+                if self._tts_override is None and manager is not None and key
+                else contextlib.nullcontext(self._tts)
+            )
+            first_write = None
+            with lease as engine:
+                for phrase in chunk_text_for_xtts(text, max_tokens=300):
+                    if cancelled():
+                        raise TurnCancelledError("xtts_stream_cancelled")
+                    offset = time.perf_counter() - started_at
+                    delay = play_xtts_stream(
+                        engine,
+                        phrase,
+                        language=self._language,
+                        speaker_wav=speaker_wav or self._default_speaker,
+                        speaker=self._stream_speaker,
+                        speed=self._tts_speed,
+                        device=self._local_output_device,
+                        cancelled=cancelled,
+                        sounddevice=_require_sounddevice(),
+                    )
+                    if first_write is None:
+                        first_write = offset + delay
+            if first_write is None:
+                raise AudioDeviceError("No speech was produced.")
+            return first_write
+
+        # A one-word number produced an audible extra syllable in local QA.
+        # Keep the verified transcript and any verbatim readback unchanged.
+        if (
+            not exact
+            and self._language == "en"
+            and re.fullmatch(
+                r"(?:[0-9]{1,9}|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|"
+                r"twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+                r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\.?",
+                text,
+                re.IGNORECASE | re.ASCII,
+            )
+        ):
+            text = f"The answer is {text.rstrip('.')}."
+        worker = start_foreground_thread(play)
+        try:
+            delay = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            stop.set()
+
+            # The worker retains both leases until it actually exits. A
+            # blocked driver must not hold the caller past its turn timeout.
+            def consume(done: asyncio.Future[float]) -> None:
+                if not done.cancelled():
+                    done.exception()
+
+            worker.add_done_callback(consume)
+            await asyncio.wait({worker}, timeout=0.25)
+            raise
+        except (TurnCancelledError, AudioDeviceError):
+            raise
+        except Exception:
+            raise AudioDeviceError("Local XTTS streaming failed.") from None
+        return {"path_used": "xtts_stream", "speech_start_delay_s": round(delay, 3)}
 
     async def _speak_xtts(
         self,
