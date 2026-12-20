@@ -368,7 +368,7 @@ class TextToSpeech:
 
         provider_chain = self._resolve_active_provider_chain()
         active_provider = provider_chain[0][0]
-        max_spoken_chars = self._settings_int("tts_max_spoken_chars", 120)
+        max_spoken_chars = self._spoken_limit()
         fast_short_candidate = (
             prefer_fast
             and active_provider == "edge"
@@ -543,6 +543,15 @@ class TextToSpeech:
             )
         return run_metrics
 
+    def _spoken_limit(self) -> int:
+        # Fit a short two-sentence reply on the local stream. Explicit limits win.
+        local = (
+            getattr(self, "_local_streaming", False)
+            and self._provider == "xtts"
+            and getattr(self, "_speech_router", None) is None
+        )
+        return self._settings_int("tts_max_spoken_chars", 165 if local else 120)
+
     def _clean_text(self, text: str) -> str:
         """Clean text for TTS."""
         original_text = text
@@ -553,7 +562,7 @@ class TextToSpeech:
         text = re.sub(r"\[.*?\]", "", text)
         sentences = _split_into_sentences(text)
         text = " ".join(sentences[:2]) if sentences else text.strip()
-        max_chars = self._settings_int("tts_max_spoken_chars", 120)
+        max_chars = self._spoken_limit()
         if max_chars > 0 and len(text) > max_chars and len(text) > 80:
             selected: list[str] = []
             current_len = 0

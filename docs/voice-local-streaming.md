@@ -64,11 +64,22 @@ With the tester present and consenting, confirm the active wake phrase and a
 live detector attempt. Listen for false triggers during 30 seconds of quiet.
 For English openWakeWord trials with the built-in Hey Jarvis model, select the
 matching wake phrase in the QA profile. Whisper uses that spelling as a hint
-unless a custom prompt is present. Say the wake phrase and ask "What is seven
+unless a custom prompt is present. In that same English profile Whisper base
+on CUDA uses a beam size of two. The microphone audio for speaker verification
+is unchanged. The local XTTS stream defaults to 165 spoken characters for up
+to two sentences. Explicit shorter limits still apply.
+
+Say the wake phrase and ask "What is seven
 plus five?" Expect one clear answer of twelve on the selected speaker.
 Reject extra syllables or an incorrect equation. Confirm capture,
 transcription, a verified answer, `xtts_stream` playback and a new detector
 attempt. Repeat five cycles without touching the controls.
+
+Repeat with "Who made you?", "How are you?", "How much is nine plus six?",
+"How many minutes are in two hours?" and "What is eight times three?".
+Check that the introduction includes the second sentence. The duration
+question must return 120 minutes without a model or tool call. Count a refusal
+as unanswered even when it was clearly audible. Record retries separately.
 
 Check stop and restart. With the QA output unavailable, expect a visible
 failure without replay elsewhere. Record only stage outcomes, timings and

@@ -227,3 +227,73 @@ def test_english_wake_hint_respects_custom_prompts_and_opt_in(monkeypatch):
     cfg.wakeword_keyword = "hey jarvis"
     cfg.voice_local_streaming = False
     assert prompt() == stt._DEFAULT_STT_INITIAL_PROMPT
+
+
+def test_local_stream_keeps_creator_answer_and_respects_limits(voice, monkeypatch):
+    from rex.intent.router import IntentRouter
+
+    reply = IntentRouter().route("Who made you?").response
+    assert 120 < len(reply) <= 165
+    assert voice._clean_text(reply) == reply
+    assert voice._clean_text(reply + " Extra.") == reply
+
+    settings = tts._vl().settings
+    monkeypatch.setattr(settings, "tts_max_spoken_chars", 120, raising=False)
+    assert voice._clean_text(reply) == reply.split(". ")[0] + "."
+    monkeypatch.delattr(settings, "tts_max_spoken_chars")
+    voice._local_streaming = False
+    assert voice._spoken_limit() == 120
+    voice._local_streaming = True
+    voice._speech_router = object()
+    assert voice._spoken_limit() == 120
+    voice._speech_router = None
+    voice._provider = "edge"
+    assert voice._spoken_limit() == 120
+
+
+@pytest.mark.parametrize(
+    "enabled,language,device,model,prompt,beam",
+    [
+        (True, "en", "cuda", "base", None, 2),
+        (False, "en", "cuda", "base", None, None),
+        (True, "en", "cuda", "base", "Custom.", None),
+        (True, "es", "cuda", "base", None, None),
+        (True, "en", "cpu", "base", None, None),
+        (True, "en", "cuda", "small", None, None),
+    ],
+)
+def test_wake_decoding_is_scoped_and_preserves_words(
+    monkeypatch, enabled, language, device, model, prompt, beam
+):
+    from unittest.mock import Mock
+
+    import numpy as np
+
+    from rex.voice import stt
+
+    cfg = SimpleNamespace(
+        voice_local_streaming=enabled,
+        wakeword_backend="openwakeword",
+        wakeword_keyword="hey jarvis",
+        whisper_initial_prompt=prompt,
+    )
+    monkeypatch.setattr(stt._vl(), "settings", cfg)
+    monkeypatch.setattr(stt._vl(), "_lazy_import_whisper", lambda: object())
+    monkeypatch.setattr(stt.SpeechToText, "_load_model", lambda self: self._load_event.set())
+    engine = stt.SpeechToText(model, device, language)
+    engine._model = Mock()
+    audio = np.full(16000, 0.3, dtype=np.float32)
+    original = audio.copy()
+    for phrase in ("What's A times three?", "Do not open the door.", "Stop."):
+        engine._model.transcribe.return_value = {"text": phrase}
+        assert asyncio.run(engine.transcribe(audio, 16000)) == phrase
+        options = engine._model.transcribe.call_args.kwargs
+        assert options.get("beam_size") == beam
+        assert options["condition_on_previous_text"] is False
+        if prompt:
+            assert options["initial_prompt"] == prompt
+    np.testing.assert_array_equal(audio, original)
+    if beam:
+        engine._model.reset_mock()
+        assert asyncio.run(engine.transcribe(np.zeros_like(audio), 16000)) == ""
+        engine._model.transcribe.assert_not_called()

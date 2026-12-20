@@ -73,13 +73,14 @@ class SpeechToText:
         # Give English Whisper the configured spelling of the wake phrase.
         # Keep the original audio for verification and commands spoken without a pause.
         settings = _vl().settings
-        if (
+        self._local_english_wake = (
             not configured_prompt
             and self._language == "en"
             and getattr(settings, "voice_local_streaming", False) is True
             and getattr(settings, "wakeword_backend", None) == "openwakeword"
             and str(getattr(settings, "wakeword_keyword", "")).strip().casefold() == "hey jarvis"
-        ):
+        )
+        if self._local_english_wake:
             self._initial_prompt = "Hey Jarvis. " + self._initial_prompt
 
         if device == "auto":
@@ -178,6 +179,10 @@ class SpeechToText:
             raise SpeechToTextError(f"Model failed to load: {self._load_error}")
 
         prepared_audio = _vl()._prepare_audio_for_stt(audio)
+        quality = _audio_quality_summary(prepared_audio, sample_rate)
+        local_wake = getattr(self, "_local_english_wake", False)
+        if local_wake and quality.get("audio_peak") == 0.0:
+            return ""
         _vl().logger.info(
             "[STT] Audio input prepared",
             extra=_voice_log_extra(
@@ -187,7 +192,7 @@ class SpeechToText:
                 language=self._language or "auto",
                 condition_on_previous_text=False,
                 initial_prompt_enabled=bool(initial_prompt),
-                **_audio_quality_summary(prepared_audio, sample_rate),
+                **quality,
             ),
         )
         audio_buffer = _vl()._to_wav_buffer(prepared_audio, sample_rate)
@@ -202,6 +207,9 @@ class SpeechToText:
                     "fp16": False,
                     "condition_on_previous_text": False,
                 }
+                # Compare two decodings of the same audio without rewriting words or operands.
+                if local_wake and model_name == "base" and device == "cuda":
+                    kwargs["beam_size"] = 2
                 if initial_prompt:
                     kwargs["initial_prompt"] = initial_prompt
                 try:
