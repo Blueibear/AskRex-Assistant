@@ -159,6 +159,14 @@ class SpeechToText:
         """Return True when the Whisper model has finished loading without error."""
         return self._load_event.is_set() and self._load_error is None
 
+    def _use_wake_beam(self) -> bool:
+        """Limit beam search to the English wake profile measured on CUDA."""
+        return (
+            getattr(self, "_local_english_wake", False)
+            and self._model_name == "base"
+            and self._device == "cuda"
+        )
+
     async def transcribe(
         self,
         audio: AudioArray | bytes | bytearray | memoryview,
@@ -208,7 +216,7 @@ class SpeechToText:
                     "condition_on_previous_text": False,
                 }
                 # Compare two decodings of the same audio without rewriting words or operands.
-                if local_wake and model_name == "base" and device == "cuda":
+                if self._use_wake_beam():
                     kwargs["beam_size"] = 2
                 if initial_prompt:
                     kwargs["initial_prompt"] = initial_prompt
