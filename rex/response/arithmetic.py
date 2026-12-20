@@ -114,13 +114,24 @@ def voice_math_expression(transcript: str) -> str | None:
     return f"{left} {match['op']} {right}"
 
 
+def _complete_voice_echo(question: str, transcript: str) -> str:
+    """Calculate from the parsed question when the model supplied no result."""
+    value = _evaluate(question)
+    if value is None or value.denominator != 1:
+        return question
+    equation = f"{question} = {value.numerator}."
+    return equation if is_verified_arithmetic_reply(equation, transcript) else question
+
+
 def format_voice_equation(reply: str, transcript: str) -> str:
-    """Collapse a repeated answer only when all arithmetic matches the question."""
+    """Complete an exact echo or shorten a repeated answer matching the question."""
     if len(reply) > _MAX_REPLY_CHARS or len(transcript) > _MAX_REPLY_CHARS:
         return reply
     question = voice_math_expression(transcript)
     if not question:
         return reply
+    if reply == question:
+        return _complete_voice_echo(question, transcript)
     # Some local models say "12 (7 + 5 = 12)". Accept only a complete,
     # matching two-operand expression. Never strip trailing claims or commands.
     match = re.fullmatch(

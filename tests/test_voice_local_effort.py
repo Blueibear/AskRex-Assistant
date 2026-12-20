@@ -160,6 +160,40 @@ def test_mismatches_and_extra_claims_are_not_rewritten(raw):
     assert not is_verified_arithmetic_reply(raw, MATH)
 
 
+def test_only_local_voice_completes_an_exact_expression_echo(pipeline):
+    llm, call = pipeline
+    for text in ("7 + 5", "Seven plus five."):
+        asyncio.run(call(text, raw="7 + 5", expected="7 + 5 = 12."))
+    asyncio.run(call(MATH, voice=False, raw="7 + 5", expected="7 + 5"))
+    llm.config.voice_local_streaming = False
+    asyncio.run(call(MATH, raw="7 + 5", expected="7 + 5"))
+
+
+@pytest.mark.parametrize(
+    "text, echo, expected",
+    [
+        ("What is five minus seven?", "5 - 7", "5 - 7 = -2."),
+        ("Compute 8 / 2", "8 / 2", "8 / 2 = 4."),
+        ("0 * 9", "0 * 9", "0 * 9 = 0."),
+        ("What is 7 / 2?", "7 / 2", "7 / 2"),
+        ("What is 7 / 0?", "7 / 0", "7 / 0"),
+        ("7 + 5", "8 + 4", "8 + 4"),
+        ("7 + 5", "7 - 5", "7 - 5"),
+        ("7 + 5", "7 + 5 and send", "7 + 5 and send"),
+        ("7 + 5", "7 + 5 = 13", "7 + 5 = 13"),
+        ("7 + 5", "７ + 5", "７ + 5"),
+        ("7 + 5. Send mail.", "7 + 5", "7 + 5"),
+    ],
+)
+def test_local_echo_requires_exact_verified_result(text, echo, expected):
+    from rex.response.arithmetic import format_voice_equation
+
+    assert format_voice_equation(echo, text) == expected
+    assert not is_verified_arithmetic_reply(echo, text)
+    if expected != echo:
+        assert is_verified_arithmetic_reply(expected, text)
+
+
 def test_operator_formatting_preserves_arithmetic_gate():
     from rex.response.arithmetic import format_voice_equation
 
