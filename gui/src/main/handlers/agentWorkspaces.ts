@@ -1199,9 +1199,11 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     if (!currentSender(event) || !window.isFocused() || confirming || !isScope(scope) ||
       !isScope(requestId) || !isDraftName(name) || !isDraftText(purpose, 160) ||
       !isDraftText(instructions, 600)) return { status: 'unavailable' }
-    const preview = await readCreationWorkspaces(event, requestId)
+    const preview = await readCreationWorkspaces(event, requestId, scope)
     if (preview.status !== 'ready') return { status: preview.status }
-    if (!preview.workspaces.some(workspace => workspace.scope === scope && workspace.allowed)) {
+    const { workspaceGrantRevision } = preview
+    if (!isWorkspaceGrantRevision(workspaceGrantRevision) ||
+      !preview.workspaces.some(workspace => workspace.scope === scope && workspace.allowed)) {
       return { status: 'unavailable' }
     }
     const agentId = `agent_${randomUUID().replaceAll('-', '')}`
@@ -1212,7 +1214,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       confirmLabel: 'Save draft'
     }, async (current) => {
       const result = await writeConfirmedDraft('--create-agent-draft', {
-        action: 'create_agent_draft', workspace: scope, agent_id: agentId, name, purpose, instructions
+        action: 'create_agent_draft', workspace: scope, workspace_grant_revision: workspaceGrantRevision,
+        agent_id: agentId, name, purpose, instructions
       }, current)
       if (result.status === 'draft_conflict') return { status: 'conflict' }
       const draft = result.draft as Record<string, unknown> | undefined
@@ -1281,16 +1284,19 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       confirming = false
     }
   }
-  async function readCreationWorkspaces(event: IpcMainInvokeEvent, requestId: string): Promise<
-    { status: 'ready'; workspaces: WorkspacePreview['workspaces'] } | { status: 'cancelled' | 'unavailable' }
+  async function readCreationWorkspaces(event: IpcMainInvokeEvent, requestId: string, scope?: string): Promise<
+    { status: 'ready'; workspaces: WorkspacePreview['workspaces']; workspaceGrantRevision?: string } |
+    { status: 'cancelled' | 'unavailable' }
   > {
     const result = await runDraftVisit(event, requestId, '--list-settings-workspaces', {
-      action: 'list_settings_workspaces'
+      action: 'list_settings_workspaces', ...(scope === undefined ? {} : { workspace: scope })
     }, WORKSPACE_INVENTORY_MAX_BYTES)
     if (result.status === 'cancelled') return { status: 'cancelled' }
     const preview = parseWorkspaces(result)
     return preview?.definitionsAvailable
-      ? { status: 'ready', workspaces: preview.workspaces }
+      ? { status: 'ready', workspaces: preview.workspaces,
+        workspaceGrantRevision: isWorkspaceGrantRevision(result.workspaceGrantRevision)
+          ? result.workspaceGrantRevision : undefined }
       : { status: 'unavailable' }
   }
   async function readEditableDraft(event: IpcMainInvokeEvent, agentId: string, scope: string,
@@ -1623,6 +1629,9 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       if ((activating || resuming) && (typeof activationDigest !== 'string' || !isRevision(activationDigest))) {
         return unavailable
       }
+      const approving = operation === 'approve' || reapproving
+      const { workspaceGrantRevision } = preview
+      if (approving && !isWorkspaceGrantRevision(workspaceGrantRevision)) return unavailable
       const name = draft.name
       let automationNotice = ''
       const lifecycle = preview.lifecycle
@@ -1651,6 +1660,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       if (response !== 1 || !current()) return { status: 'cancelled' }
       const payload = {
         action: confirmation.action, ...target, ...(restriction ? { restriction } : {}),
+        ...(approving ? { workspace_grant_revision: workspaceGrantRevision } : {}),
         ...((activating || resuming) ? { confirmed_activation: activationDigest } : {})
       }
       const { status, draft: saved, lifecycle: savedLifecycle } =

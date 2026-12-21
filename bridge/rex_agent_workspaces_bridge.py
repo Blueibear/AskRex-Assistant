@@ -190,7 +190,10 @@ RETAINED_DRAFT_POLICY_KEYS = {
     "resourceLimits": AGENT_RESOURCE_LIMIT_KEYS,
     "readRetries": AGENT_RETRY_LIMIT_KEYS,
 }
-REVIEWED_DRAFT_EDITS = {
+REVIEWED_DRAFT_WRITES = {
+    "create_agent_draft",
+    "approve_agent_draft",
+    "reapprove_agent",
     "rename_agent_draft",
     "archive_agent_draft",
     "clone_agent_draft",
@@ -1766,7 +1769,9 @@ def _validate_workspace_request(
         fields.update({"note", "expected_revision"})
     if action in DRAFT_ACTIONS:
         fields.update({"agent_id", "workspace", "expected_revision"})
-    if action in REVIEWED_DRAFT_EDITS:
+    if action == "list_settings_workspaces" and "workspace" in payload:
+        fields.add("workspace")
+    if action in REVIEWED_DRAFT_WRITES:
         fields.add("workspace_grant_revision")
     activating = action in ("activate_agent_draft", "resume_agent")
     if activating:
@@ -1954,11 +1959,11 @@ def _manage_runs_and_mcp(
         if grant_revision is None:
             raise PermissionError("MCP draft workspace access is unavailable")
         require_current_draft_access()
-        workspace_revision = hashlib.sha256(
+        inventory_revision = hashlib.sha256(
             json.dumps(["mcp-draft-workspace", owner, workspace, grant_revision]).encode()
         ).hexdigest()
         creating = action == "create_mcp_draft"
-        if creating and payload["workspace_revision"] != workspace_revision:
+        if creating and payload["workspace_revision"] != inventory_revision:
             raise PermissionError("MCP draft workspace inventory is no longer current")
 
         store = McpServerDefinitionStore()
@@ -1971,7 +1976,7 @@ def _manage_runs_and_mcp(
             )
             inventory: dict[str, object] = {
                 "status": "mcp_drafts_ready",
-                "workspaceRevision": workspace_revision,
+                "workspaceRevision": inventory_revision,
                 "drafts": [
                     {
                         "serverId": draft.server_id,
@@ -2478,9 +2483,25 @@ def _workspace_snapshot(
     authority: UnattendedAuthority,
     definitions: AgentDefinitionStore,
 ) -> dict[str, object]:
+    creation_workspace = None
+    creation_grant = None
+    if action == "list_settings_workspaces" and "workspace" in payload:
+        creation_workspace = validate_workspace_scope(payload["workspace"])
+        assert visit_open is not None
+        if visit_open():
+            creation_grant = read_agent_workspace_grant_revision(owner, creation_workspace)
+        if creation_grant is None:
+            raise PermissionError("Agent draft workspace access is unavailable")
+
     def require_listing_visit() -> None:
         if visit_open is not None and not visit_open():
             raise PermissionError("Workspace visit is no longer current")
+        if creation_workspace is not None and (
+            read_agent_workspace_grant_revision(owner, creation_workspace) != creation_grant
+            or visit_open is None
+            or not visit_open()
+        ):
+            raise PermissionError("Agent draft workspace access is unavailable")
 
     definitions_available = True
     try:
@@ -2610,6 +2631,8 @@ def _workspace_snapshot(
     }
     if inbox_rows := [item for item in monitor_inbox if item["scope"] in granted]:
         workspace_snapshot["monitorInbox"] = inbox_rows
+    if creation_grant is not None:
+        workspace_snapshot["workspaceGrantRevision"] = creation_grant
     require_listing_visit()
     return workspace_snapshot
 
@@ -3237,6 +3260,7 @@ def _manage_agent_draft_lifecycle(
             return {
                 "status": "draft_approval_ready",
                 "draft": _draft_summary(draft),
+                "workspaceGrantRevision": workspace_revision,
             }
         if action in {"activate_agent_draft", "resume_agent"}:
             assert visit_open is not None
@@ -3633,7 +3657,10 @@ def _manage_agent_draft(
     workspace_revision = read_agent_workspace_grant_revision(owner, workspace)
     if workspace_revision is None or not visit_open():
         raise PermissionError("Agent draft workspace access is unavailable")
-    if action in REVIEWED_DRAFT_EDITS and payload["workspace_grant_revision"] != workspace_revision:
+    if (
+        action in REVIEWED_DRAFT_WRITES
+        and payload["workspace_grant_revision"] != workspace_revision
+    ):
         return {"status": "draft_conflict"}
 
     def may_edit_draft() -> bool:

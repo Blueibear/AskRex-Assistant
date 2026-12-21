@@ -159,6 +159,7 @@ def test_language_model_generate_raises_lm_studio_error_on_connection_refused() 
     mock_config.llm_seed = 42
 
     lm = LanguageModel.__new__(LanguageModel)
+    lm._local_only = False
     lm.config = mock_config
     lm.provider = "openai"
     lm.model_name = "local-model"
@@ -213,6 +214,7 @@ def test_language_model_generate_raises_lm_studio_error_includes_url() -> None:
     mock_config.llm_seed = 42
 
     lm = LanguageModel.__new__(LanguageModel)
+    lm._local_only = False
     lm.config = mock_config
     lm.provider = "openai"
     lm.model_name = "local-model"
@@ -255,6 +257,7 @@ def test_language_model_generate_non_connection_error_propagates() -> None:
     mock_config.llm_seed = 42
 
     lm = LanguageModel.__new__(LanguageModel)
+    lm._local_only = False
     lm.config = mock_config
     lm.provider = "openai"
     lm.model_name = "local-model"
@@ -295,6 +298,7 @@ def test_language_model_connection_error_without_base_url_propagates() -> None:
     mock_config.llm_seed = 42
 
     lm = LanguageModel.__new__(LanguageModel)
+    lm._local_only = False
     lm.config = mock_config
     lm.provider = "openai"
     lm.model_name = "gpt-4"
