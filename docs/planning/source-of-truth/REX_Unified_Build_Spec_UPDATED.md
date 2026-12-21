@@ -1241,6 +1241,14 @@ If Rex cannot pass its most common real-world requests, then "smart" is just a c
 7. Advanced retrieval
 8. Vision model support
 
+#### Voice personalization: separate everyday use from local calibration
+
+- **Standard installation and daily use.** Keep standard enrollment optional. Use only the active user's approved encrypted profile for recognition. Ordinary requests must not enroll, retrain or update speaker profiles. Default transcript and conversation exports off. Keep intentional memory and vocabulary choices separate. Voice matching alone cannot unlock private content or authorize sensitive actions.
+- **Local household testing.** Keep the extended calibration workflow outside standard onboarding and production capture. Each participant starts their own time-limited session on trusted local hardware after seeing whether it measures recognition only or also proposes a personal profile update. Default to measurement only. Keep general regression testing with the primary tester. Combine the second participant's short enrollment and second-speaker checks in one visit. Never collect bystander speech for training.
+- **Data boundary.** Process prompted samples in memory on the participant's trusted device. Do not upload audio, transcripts or embeddings to APIs, shared hosts, repositories, release artifacts or telemetry. Retain only sanitized aggregate metrics and explicitly authorized encrypted profile versions in that user's vault. If trusted processing, encryption or identity is unavailable, skip calibration. Never turn on routine exports to support testing.
+- **Validation and release.** Keep trial profiles isolated. Compare against standard enrollment on independent utterances including quiet, rapid and wake-only cases. Measure speaker mix-ups in both directions, unknown-speaker rejection, missed wakes, command accuracy and latency separately. Require user acceptance and no regression against defined thresholds before promoting a profile for that person only. Preserve rollback and deletion. Never distribute household profiles or change global defaults based on personal calibration.
+- **Exit tests.** Verify cancel, timeout, crash, user switch and restart discard transient samples and return to everyday mode with no training. Use synthetic fixtures to verify no production actions, no export-setting changes, no plaintext residue and no cross-user reads. Verify the approved profile works after restart with calibration disabled. Test fresh installs and upgrades with existing export preferences separately.
+
 #### Phase 3 experiment: encrypted adaptive vocabulary
 
 Opt in locally, disabled by default. Extend feedback learning and retrieval without changing milestone priorities. Start with synthetic fixtures and a fixed vocabulary in shadow mode. No live actions. Keep learning off the voice path.
