@@ -220,7 +220,7 @@
         "transcripts_enabled": {
           "type": "boolean",
           "description": "Enable conversation transcripts",
-          "default": true
+          "default": false
         },
         "transcripts_dir": {
           "type": "string",
@@ -275,7 +275,7 @@
         "conversation_export": {
           "type": "boolean",
           "description": "Enable conversation export",
-          "default": true
+          "default": false
         },
         "speak_language": {
           "type": "string",
