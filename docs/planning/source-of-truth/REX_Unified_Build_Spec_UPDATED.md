@@ -796,6 +796,18 @@ Administration grants no right to read another person's private data. Apply this
 - A shared host administrator can modify software or inspect unlocked memory. For protection even against that administrator, keep keys, decryption, private inference and display on a separately trusted user-controlled device. Shared infrastructure receives ciphertext and minimal operational metadata only. Disable unsupported private operations rather than silently weakening this boundary.
 - Release gate. With synthetic secrets for two users, verify both directions of denial across UI, API, agent tools, model retrieval, logs, exports, backup restore and recovery. Verify maintenance can locate storage and assess capacity while both vaults stay locked. Test disabled and compromised shared-host assumptions separately. Require independent review before claiming protection.
 
+### Post-quantum readiness and ongoing cryptographic maintenance
+
+Required design and release gates. These are planned controls. Track implementation and independent verification separately for each supported platform.
+
+- **Private storage.** Require AES-256-GCM through maintained libraries for new vault records, dictionaries, indexes, archives and backups. Enforce unique nonces per key and authenticate scope and format metadata. Protect keys separately under the owner controls above. Inventory legacy plaintext, exports, key wrapping and recovery paths. Verify migration and restore before retiring old copies. Prevent new plaintext exports by default.
+- **Device connections.** Prefer authenticated TLS 1.3 with X25519MLKEM768 (X25519 plus ML-KEM-768) through a supported protocol library. Verify peer identity separately. Prioritize long-lived secrets against capture now and decryption later. Check every hop including proxies and backup transport. If required protection is unavailable, keep private transfers disabled and report the limitation. Never silently downgrade. Hybrid key exchange alone does not establish post-quantum authentication.
+- **Software updates.** Require ML-DSA verification of signed release manifests binding artifact hashes, platform and version, alongside required platform signatures. Retain existing signing gates. Verify before installation, reject missing or invalid required signatures and unauthorized rollback, and test trusted signing-key rotation. Track unsupported clients explicitly.
+- **Maintenance.** Maintain an inventory of algorithms, libraries, key versions, endpoints and migration status without recording secrets. Version storage and protocol policies. Review NIST and IETF changes, provider support and advisories each release and on deprecation. Test replacement, key rotation, re-encryption and recovery without relaxing user isolation or allowing obsolete writes.
+- **Acceptance.** Use synthetic fixtures to verify encrypted write and restore, wrong-owner and tamper rejection, missing keys, interrupted migration, negotiated TLS groups, unsupported peers, downgrade refusal, altered updates and signing-key rollover. Record evidence by platform and exact revision before claiming coverage. Keep unsupported paths disabled for protected operations.
+
+References: [NIST IR 8547](https://csrc.nist.gov/news/2026/transition-to-pqc-standards-nist-ir-8547), [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final), [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final), [RFC 10024](https://www.rfc-editor.org/info/rfc10024). The release gates above are AskRex design decisions.
+
 ### Dangerous actions requiring confirmation
 
 | Action | Require Confirmation |
