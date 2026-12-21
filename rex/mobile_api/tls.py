@@ -1,4 +1,4 @@
-﻿"""Fail-closed desktop TLS material and transport bindings for the mobile API."""
+"""Fail-closed desktop TLS material and transport bindings for the mobile API."""
 
 from __future__ import annotations
 
@@ -16,8 +16,11 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 from urllib.parse import urlunsplit
+
+if TYPE_CHECKING:
+    from rex.config import MobileApiConfig
 
 CERT_FILENAME = "server_cert.pem"
 KEY_FILENAME = "server_key.pem"
@@ -27,6 +30,9 @@ CERT_VALIDITY_DAYS = 3650
 _LOCK_TIMEOUT_SECONDS = 10.0
 _LOOPBACK_HOSTS = {"localhost"}
 _WILDCARD_HOSTS = {"0.0.0.0", "::", "*"}
+_PRIVATE_IPV4_NETWORKS = tuple(
+    ipaddress.IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
 
 
 class MobileTlsConfigurationError(RuntimeError):
@@ -381,7 +387,7 @@ def _looks_like_ip(host: str) -> bool:
 
 
 def ensure_server_tls_material(
-    data_dir: Path | str, *, certificate_host: str = "askrex-desktop"
+    data_dir: Path | str, *, certificate_host: str = "askrex-desktop", provision: bool = True
 ) -> TlsMaterial:
     host = _canonical_host(certificate_host)
     directory = _tls_dir(Path(data_dir))
@@ -393,6 +399,8 @@ def ensure_server_tls_material(
                 "TLS certificate material is incomplete; reset and re-pair explicitly."
             )
         if not cert_exists:
+            if not provision:
+                raise MobileTlsConfigurationError("Start the mobile gateway before pairing.")
             try:
                 _generate_pair(directory, certificate_host=host)
             except MobileTlsConfigurationError:
@@ -405,14 +413,70 @@ def ensure_server_tls_material(
 
 
 def resolve_mobile_tls(
-    *, host: str, require_tls: bool, data_dir: Path | str, advertised_host: str | None = None
+    *,
+    host: str,
+    require_tls: bool,
+    data_dir: Path | str,
+    advertised_host: str | None = None,
+    provision: bool = True,
 ) -> TlsMaterial | None:
     if host_is_loopback(host) and not require_tls:
         return None
     certificate_host = _canonical_host(advertised_host or host)
     if host_is_loopback(certificate_host) and not host_is_loopback(host):
         raise MobileTlsConfigurationError("A LAN bind cannot advertise a loopback host.")
-    return ensure_server_tls_material(data_dir, certificate_host=certificate_host)
+    return ensure_server_tls_material(
+        data_dir, certificate_host=certificate_host, provision=provision
+    )
+
+
+def validate_managed_gateway(config: MobileApiConfig) -> None:
+    """Require explicit enablement and a direct, pinned private endpoint."""
+    if not config.enabled:
+        raise MobileTlsConfigurationError("Enable mobile_api.enabled before starting or pairing.")
+    try:
+        address = ipaddress.IPv4Address(config.host)
+    except ValueError:
+        address = None
+    if address is None or not (
+        address.is_loopback or any(address in network for network in _PRIVATE_IPV4_NETWORKS)
+    ):
+        raise MobileTlsConfigurationError(
+            "The managed gateway requires a concrete private or loopback IPv4 address."
+        )
+    if address.is_loopback and not config.require_tls:
+        raise MobileTlsConfigurationError("The managed gateway requires TLS.")
+    if config.advertised_host not in (None, config.host) or config.advertised_port not in (
+        None,
+        config.port,
+    ):
+        raise MobileTlsConfigurationError(
+            "The managed gateway must advertise the same address and port it binds."
+        )
+
+
+def resolve_gateway_transport(
+    config: MobileApiConfig, data_dir: Path, *, provision: bool = True
+) -> tuple[TlsMaterial | None, TransportBinding | None]:
+    """Resolve the endpoint and TLS pins from one shared gateway configuration."""
+    if host_is_wildcard(config.host) and config.advertised_host is None:
+        raise MobileTlsConfigurationError(
+            "Wildcard mobile binds require a concrete advertised_host."
+        )
+    advertised_host = config.advertised_host or config.host
+    material = resolve_mobile_tls(
+        host=config.host,
+        require_tls=config.require_tls,
+        data_dir=data_dir,
+        advertised_host=advertised_host,
+        provision=provision,
+    )
+    if material is None:
+        return None, None
+    return material, material.binding(
+        advertised_host=advertised_host,
+        advertised_port=config.advertised_port or config.port,
+    )
 
 
 def clear_tls_material(data_dir: Path | str) -> None:
@@ -434,5 +498,7 @@ __all__ = [
     "ensure_server_tls_material",
     "host_is_loopback",
     "host_is_wildcard",
+    "resolve_gateway_transport",
     "resolve_mobile_tls",
+    "validate_managed_gateway",
 ]

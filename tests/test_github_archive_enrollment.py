@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import ssl
+from contextlib import ExitStack, closing
+from contextvars import copy_context
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
@@ -15,17 +18,36 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from rex import github_observation
+from rex import github_archive_enrollment, github_observation
 from rex.credential_vault import InMemoryCredentialVault, VaultUnavailableError
 from rex.credentials import CredentialManager
+from rex.github_approvals import GitHubApprovalLedger
 from rex.github_archive_enrollment import (
     RepositoryArchiveAppSelection,
     RepositoryArchiveEnrollment,
+    RepositoryIssueAppSelection,
     enroll_repository_archive_app,
+    enroll_repository_issue_app,
     issue_repository_archive_grant,
 )
 from rex.github_observation import RepositoryArchiveTarget
-from rex.github_policy import GitHubAuthority, GitHubOperation, GitHubRequest, RepositoryPolicy
+from rex.github_policy import (
+    Decision,
+    GitHubAuthority,
+    GitHubGrant,
+    GitHubOperation,
+    GitHubRequest,
+    GrantKind,
+    RepositoryPolicy,
+    agent_run_context,
+    current_agent_run,
+)
+from rex.github_service import (
+    GitHubAuthorizationError,
+    GitHubService,
+    github_write_credential_account,
+)
+from rex.policy import PolicyDecision
 
 _NOW = datetime(2026, 12, 5, tzinfo=UTC)
 _TOKEN = "synthetic_installation_value"
@@ -143,6 +165,7 @@ def test_uncertain_provider_scope_never_opens_the_vault(source, changes):
 @pytest.mark.parametrize(
     "status, body",
     [(302, b"{}"), (201, b" " * 65_537), (201, b'{"permissions":{},"permissions":{}}')],
+    ids=["redirect", "oversized", "duplicate-fields"],
 )
 def test_non_created_oversized_or_ambiguous_receipt_is_refused(source, status, body):
     _, _, open_vault, _, _, transport, issue = source
@@ -235,6 +258,11 @@ def app(source, signing_key, monkeypatch):
     connection.getresponse.return_value = result
     tls = Mock(return_value=connection)
     monkeypatch.setattr(github_observation, "HTTPSConnection", tls)
+    # The transport is synthetic. Drive elapsed time explicitly so slow CI
+    # filesystem operations cannot consume the fake request's deadline.
+    monotonic = Mock(return_value=10.0)
+    monkeypatch.setattr(github_archive_enrollment, "monotonic", monotonic)
+    monkeypatch.setattr(github_observation, "monotonic", monotonic)
     visit = Mock(side_effect=lambda selection: selection == _SELECTION)
     cancelled = Mock(return_value=False)
 
@@ -251,6 +279,7 @@ def app(source, signing_key, monkeypatch):
         headers=headers,
         connection=connection,
         tls=tls,
+        monotonic=monotonic,
         cancelled=cancelled,
         enroll=enroll,
     )
@@ -319,6 +348,20 @@ def test_rotated_app_key_after_tls_connect_stops_post(app):
     app.connection.request.assert_not_called()
 
 
+def test_app_exchange_refuses_to_post_after_the_connection_deadline(app):
+    before = app.path.read_bytes()
+
+    def expire():
+        app.monotonic.return_value += github_observation._DEADLINE_SECONDS
+
+    app.connection.connect.side_effect = expire
+    with pytest.raises(ValueError, match="exchange was not confirmed"):
+        app.enroll()
+
+    app.connection.request.assert_not_called()
+    assert app.path.read_bytes() == before
+
+
 @pytest.mark.parametrize(
     "status, headers",
     [(302, {}), (403, {}), (201, {"Content-Length": "65537"}), (201, {"Content-Encoding": "gzip"})],
@@ -348,3 +391,301 @@ def test_cancelled_response_does_not_rotate_reference(app):
     with pytest.raises(ValueError, match="exchange was not confirmed"):
         app.enroll()
     assert app.path.read_bytes() == before
+
+
+def enroll_issue(app, *, permissions=None, selection_change=None):
+    selection = RepositoryIssueAppSelection(_ENROLLMENT, 19, _APP_REF)
+    response = {
+        "token": _TOKEN,
+        "expires_at": "2026-12-05T01:00:00Z",
+        "permissions": (
+            permissions if permissions is not None else {"issues": "write", "metadata": "read"}
+        ),
+        "repositories": [{"id": 42, "full_name": "Example/Source"}],
+    }
+    app.stream.read1.side_effect = BytesIO(json.dumps(response).encode()).read1
+    return enroll_repository_issue_app(
+        selection if selection_change is None else selection_change(selection),
+        selection_is_current=lambda candidate: candidate == selection,
+        cancelled=app.cancelled,
+        clock=lambda: _NOW,
+    )
+
+
+def test_issue_installation_scope_uses_its_own_vault_context_and_requires_review(app):
+    archive = app.enroll()
+    app.connection.request.reset_mock()
+    issue = enroll_issue(app)
+
+    args, kwargs = app.connection.request.call_args
+    assert args == ("POST", "/app/installations/37/access_tokens")
+    assert json.loads(kwargs["body"]) == {
+        "repository_ids": [42],
+        "permissions": {"issues": "write", "metadata": "read"},
+    }
+    assert issue.repositories == frozenset({"example/source"})
+    assert issue.installation_id == 37
+    assert issue.observation_repository_id is None
+    assert issue.rex_owner_user_id == "alice"
+    account = github_write_credential_account("example/source")
+    manager = CredentialManager(scope="user", user_id="alice")
+    assert (
+        manager.get_contextual_vault_secret(
+            f"github.{account}",
+            expected_ref=issue.credential_ref,
+            integration="github",
+            account=account,
+            slot="token",
+        )
+        == _TOKEN
+    )
+    assert app.vault.get_secret(archive.credential_ref, **_CONTEXT) == _TOKEN
+
+    policy = RepositoryPolicy("example/source", frozenset(GitHubOperation))
+    authority = GitHubAuthority((archive, issue), (policy,), clock=lambda: _NOW)
+    request = GitHubRequest(
+        GitHubOperation.ISSUE_WRITE,
+        "example/source",
+        "example",
+        user_id="alice",
+        action_digest="a" * 64,
+    )
+    assert authority.evaluate(request).decision is Decision.REQUIRE_APPROVAL
+    assert authority.evaluate(replace(request, user_id="bob")).decision is Decision.DENY
+    for operation in (GitHubOperation.CODE_WRITE, GitHubOperation.PR_WRITE, GitHubOperation.ADMIN):
+        assert authority.evaluate(replace(request, operation=operation)).decision is Decision.DENY
+
+
+@pytest.mark.parametrize(
+    "permissions",
+    [
+        {"metadata": "read"},
+        {"metadata": "read", "issues": "read"},
+        {"metadata": "read", "issues": "write", "contents": "read"},
+    ],
+)
+def test_issue_enrollment_refuses_under_or_over_scoped_receipts(app, permissions):
+    before = app.path.read_bytes()
+    with pytest.raises(ValueError, match="exact issue credential scope"):
+        enroll_issue(app, permissions=permissions)
+    assert app.path.read_bytes() == before
+
+
+def test_issue_enrollment_refuses_owner_change_before_vault_lookup(app):
+    with pytest.raises(PermissionError):
+        enroll_issue(
+            app,
+            selection_change=lambda selection: replace(
+                selection, enrollment=replace(_ENROLLMENT, owner_user_id="bob")
+            ),
+        )
+    app.open_vault.assert_not_called()
+    app.tls.assert_not_called()
+
+
+def test_issue_enrollment_refuses_agent_and_archive_selection_before_vault_lookup(app):
+    with agent_run_context("fixture-agent"), pytest.raises(PermissionError):
+        enroll_issue(app)
+    with pytest.raises(PermissionError):
+        enroll_issue(app, selection_change=lambda _: _SELECTION)
+    app.open_vault.assert_not_called()
+    app.tls.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_canonical_agent_cannot_enroll_even_during_cancellation(
+    app, tmp_path, monkeypatch, cancel
+):
+    from rex.agents.invocation import current_agent_invocation
+    from rex.agents.run import AgentRunStatus, AgentRunStore
+    from rex.agents.runtime import AgentRuntime
+    from rex.agents.store import AgentDefinitionStore
+    from rex.capabilities.registry import CapabilityRegistry
+    from rex.runtime.cancellation import TurnCancelledError
+    from rex.runtime.turn_engine import TurnEngine
+    from tests.test_agent_run import _context, _definition
+
+    definition = _definition(owner_user_id="alice", capability_bindings=())
+    definitions = AgentDefinitionStore(users_data_dir=tmp_path)
+    definitions.save(definition, actor_user_id="alice")
+    before = app.path.read_bytes()
+    registry_read = Mock(wraps=github_archive_enrollment.read_user_secret_reference)
+    monkeypatch.setattr(github_archive_enrollment, "read_user_secret_reference", registry_read)
+    monkeypatch.setattr("rex.github_service.read_user_secret_reference", registry_read)
+    monkeypatch.setattr("rex.github_service.get_credential_vault", app.open_vault)
+    repository = "example/source"
+    operation = GitHubOperation.ISSUE_WRITE
+    grant = GitHubGrant(
+        GrantKind.APP_INSTALLATION,
+        "example",
+        frozenset({repository}),
+        {"issues": "write"},
+        _NOW + timedelta(minutes=5),
+        "cred_" + "b" * 32,
+        installation_id=37,
+        rex_owner_user_id="alice",
+    )
+    authority = GitHubAuthority(
+        (grant,), (RepositoryPolicy(repository, frozenset({operation})),), clock=lambda: _NOW
+    )
+    service = GitHubService(authority=authority)
+    owner_decision = service.authorize(operation, repository, user_id="alice")
+    assert authority.write_grant_is_current(owner_decision)
+    captured = []
+
+    def denied():
+        assert current_agent_run() == definition.agent_id
+        with pytest.raises(PermissionError, match="owner-reviewed"):
+            enroll_issue(app)
+        with pytest.raises(GitHubAuthorizationError) as refusal:
+            service.authorize(operation, repository, user_id="alice")
+        assert refusal.value.decision.reason == "agent_issue_app_forbidden"
+        assert not authority.write_grant_is_current(owner_decision)
+        with pytest.raises(ValueError, match="no longer current"):
+            service._get_grant_token(owner_decision)
+
+    async def pipeline(events, active, _authorize):
+        invocation = current_agent_invocation()
+        assert invocation is not None and invocation.run.agent_id == active.agent_id
+        captured.append((invocation.run.run_id, copy_context()))
+        denied()
+        with agent_run_context("nested-automation"):
+            await asyncio.to_thread(denied)
+        denied()
+        if cancel:
+            events.context.cancellation.cancel("synthetic cancellation")
+            denied()
+            events.context.cancellation.raise_if_cancelled()
+        return "synthetic"
+
+    scope = definition.workspace_scope
+    with closing(AgentRunStore(root=tmp_path)) as runs:
+        runtime = AgentRuntime(
+            definitions=definitions,
+            runs=runs,
+            engine=TurnEngine(clock=lambda: 10_000_000),
+            registry=CapabilityRegistry(),
+            read_workspaces=lambda owner: frozenset({scope}) if owner == "alice" else frozenset(),
+            read_permissions=lambda _owner: frozenset(),
+            pipeline=pipeline,
+        )
+        assert current_agent_run() is None
+        work = runtime.invoke(definition.agent_id, _context("alice"), workspace_scope=scope)
+        if cancel:
+            with pytest.raises(TurnCancelledError):
+                await work
+        else:
+            _, reply = await work
+            assert reply == "synthetic"
+        ((run_id, stale_context),) = captured
+        row = runs.get(run_id, actor_user_id="alice", workspace_scope=scope)
+        assert row.status is (AgentRunStatus.CANCELLED if cancel else AgentRunStatus.COMPLETED)
+
+    # A worker with a captured, now-closed invocation cannot become an owner.
+    stale_context.run(denied)
+    assert current_agent_invocation() is None
+    assert current_agent_run() is None
+    assert authority.write_grant_is_current(owner_decision)
+    registry_read.assert_not_called()
+    app.open_vault.assert_not_called()
+    app.tls.assert_not_called()
+    assert app.path.read_bytes() == before
+    assert enroll_issue(app).require_human_approval is True
+
+
+@pytest.mark.parametrize("enter_at", ["review", "vault"])
+def test_issue_enrollment_rechecks_agent_scope_at_credential_boundaries(app, monkeypatch, enter_at):
+    selection = RepositoryIssueAppSelection(_ENROLLMENT, 19, _APP_REF)
+    registry_read = Mock(wraps=github_archive_enrollment.read_user_secret_reference)
+    monkeypatch.setattr(github_archive_enrollment, "read_user_secret_reference", registry_read)
+    secret_read = Mock(wraps=app.vault.get_secret)
+    monkeypatch.setattr(app.vault, "get_secret", secret_read)
+    with ExitStack() as stack:
+
+        def reviewed(candidate):
+            if enter_at == "review":
+                stack.enter_context(agent_run_context("nested-review"))
+            return candidate == selection
+
+        def open_vault(**_kwargs):
+            stack.enter_context(agent_run_context("nested-vault"))
+            return app.vault
+
+        app.open_vault.side_effect = open_vault
+        with pytest.raises(PermissionError):
+            enroll_repository_issue_app(
+                selection,
+                selection_is_current=reviewed,
+                cancelled=app.cancelled,
+                clock=lambda: _NOW,
+            )
+        assert current_agent_run() is not None
+    if enter_at == "review":
+        registry_read.assert_not_called()
+        app.open_vault.assert_not_called()
+    else:
+        app.open_vault.assert_called_once()
+    secret_read.assert_not_called()
+    app.tls.assert_not_called()
+    assert current_agent_run() is None
+
+
+def test_issued_grant_requires_one_exact_approval_for_the_scoped_write_and_readback(
+    app, monkeypatch
+):
+    grant = enroll_issue(app)
+    repository = "example/source"
+    operation = GitHubOperation.ISSUE_WRITE
+    ledger = GitHubApprovalLedger(clock=lambda: _NOW)
+    authority = GitHubAuthority(
+        (grant,),
+        (RepositoryPolicy(repository, frozenset({operation})),),
+        approvals=ledger,
+        clock=lambda: _NOW,
+    )
+    service = GitHubService(authority=authority)
+    monkeypatch.setattr("rex.github_service.get_credential_vault", app.open_vault)
+    decision = PolicyDecision(allowed=True, reason="fixture")
+    monkeypatch.setattr(service._policy_engine, "decide", lambda *_args, **_kwargs: decision)
+    response = Mock(status_code=201)
+    response.json.return_value = {
+        "number": 8,
+        "title": "A reviewed issue",
+        "body": "Fixture description",
+        "state": "open",
+        "html_url": f"https://github.com/{repository}/issues/8",
+        "user": {"login": "fixture-app"},
+        "created_at": "2026-12-05T00:01:00Z",
+        "updated_at": "2026-12-05T00:01:00Z",
+        "labels": [],
+    }
+    transport = Mock(return_value=response)
+    monkeypatch.setattr("requests.sessions.Session.request", transport)
+    app.open_vault.reset_mock()
+
+    title, body = "A reviewed issue", "Fixture description"
+    preview = service.preview_create_issue(repository, title, body, user_id="alice")
+    assert preview.approval_binding is not None
+    app.open_vault.assert_not_called()
+    transport.assert_not_called()
+    approval = ledger.issue(preview.approval_binding, approved_by="alice")
+    with agent_run_context("nested-automation"), pytest.raises(GitHubAuthorizationError) as denied:
+        service.create_issue(repository, title, body, user_id="alice", approval_id=approval)
+    assert denied.value.decision.reason == "agent_issue_app_forbidden"
+    app.open_vault.assert_not_called()
+    transport.assert_not_called()
+    with pytest.raises(GitHubAuthorizationError):
+        service.create_issue(repository, title, "Changed", user_id="alice", approval_id=approval)
+    transport.assert_not_called()
+    issue = service.create_issue(repository, title, body, user_id="alice", approval_id=approval)
+    assert issue.number == 8
+    with pytest.raises(GitHubAuthorizationError):
+        service.create_issue(repository, title, body, user_id="alice", approval_id=approval)
+    assert [(call.kwargs["method"], call.kwargs["url"]) for call in transport.call_args_list] == [
+        ("POST", f"https://api.github.com/repos/{repository}/issues"),
+        ("GET", f"https://api.github.com/repos/{repository}/issues/8"),
+    ]
+    assert {call.kwargs["headers"]["Authorization"] for call in transport.call_args_list} == {
+        f"token {_TOKEN}"
+    }

@@ -51,9 +51,7 @@ function makeFirstRunApi(calls: string[], overrides: SmokeApi = {}): SmokeApi {
         fallbackEnabled: true,
         fallbackKeyword: 'alexa',
         assetKind: 'builtin',
-        assetPath: '',
         assetExists: true,
-        fallbackActive: false,
         status: 'built_in',
         statusLabel: 'Built-in wake word',
         detail: ''

@@ -16,8 +16,18 @@ from typing import TypeVar
 
 from rex.agents.lifecycle import AgentLifecycle
 from rex.agents.run import REPOSITORY_AGENT_SOURCE, AgentOccurrenceClaimed, MonitorOccurrence
-from rex.agents.runtime import AgentAdmissionDenied, AgentRuntime
-from rex.agents.store import AgentDefinitionStore, AgentStoreCorruptRecordError, definition_revision
+from rex.agents.runtime import (
+    AgentAdmissionDenied,
+    AgentMonitorAdmissionCancelled,
+    AgentMonitorGrantDenied,
+    AgentRuntime,
+)
+from rex.agents.store import (
+    AgentDefinitionStore,
+    AgentDraftConflictError,
+    AgentStoreCorruptRecordError,
+    definition_revision,
+)
 from rex.credential_persistence import read_user_secret_reference
 from rex.github_archive_enrollment import (
     RepositoryArchiveAppSelection,
@@ -547,7 +557,15 @@ def install_resident_repository_monitor(
                 if event is None and prior is not None and baseline.follows(prior):
                     event = retries.get(owner)
                 if event is not None and not _settle_repository_occurrence(
-                    core_loop, runtime, authority, owner, approval, event, current
+                    core_loop,
+                    runtime,
+                    definitions,
+                    authority,
+                    owner,
+                    approval,
+                    event,
+                    current,
+                    read_workspaces=read_workspaces,
                 ):
                     pending[owner] = event
             except Exception as exc:
@@ -563,11 +581,14 @@ def install_resident_repository_monitor(
 def _settle_repository_occurrence(
     core_loop: asyncio.AbstractEventLoop,
     runtime: AgentRuntime[T],
+    definitions: AgentDefinitionStore,
     authority: UnattendedAuthority,
     owner: str,
     approval: RepositoryAgentApproval,
     occurrence: MonitorOccurrence,
     registration_is_current: Callable[[], bool],
+    *,
+    read_workspaces: Callable[[str], frozenset[str]],
 ) -> bool:
     target = approval.grant.repository_agent_target
     assert target is not None
@@ -582,6 +603,8 @@ def _settle_repository_occurrence(
             and registration_is_current()
             and target.repository.current_vault_reference(owner) == target.repository.credential_ref
             and registration_is_current()
+            and target.agent.workspace_scope in read_workspaces(owner)
+            and registration_is_current()
             and authority.repository_agent_approval(owner) == approval
             and registration_is_current()
         )
@@ -589,13 +612,22 @@ def _settle_repository_occurrence(
     def is_fresh() -> bool:
         return timedelta(0) <= datetime.now(UTC) - occurrence.due_at <= timedelta(seconds=150)
 
+    def require_access() -> None:
+        definitions.require_active_revision(
+            target.agent.agent_id,
+            actor_user_id=owner,
+            workspace_scope=target.agent.workspace_scope,
+            expected_revision=target.agent.definition_digest,
+            authorize=lambda: is_fresh() and source_is_current() and is_fresh(),
+        )
+
     work = None
     try:
-        if not is_fresh() or not source_is_current() or not is_fresh():
-            return True
-        runtime.reconcile_interrupted(owner)
-        if not is_fresh() or not source_is_current() or not is_fresh():
-            return True
+        require_access()
+        runtime.reconcile_interrupted(
+            owner, workspace_scope=target.agent.workspace_scope, require_current=require_access
+        )
+        require_access()
         context = TurnContext.create(
             user_id=owner,
             scope=TurnScope.USER,
@@ -609,19 +641,31 @@ def _settle_repository_occurrence(
             context, approval=approval, occurrence=occurrence, source_is_current=source_is_current
         )
         future = asyncio.run_coroutine_threadsafe(work, core_loop)
+    except (AgentDraftConflictError, AgentMonitorGrantDenied):
+        return True
     except RuntimeError:
         if work is not None:
             work.close()
         return False
-    except (OSError, sqlite3.Error):
+    except (AgentStoreCorruptRecordError, OSError, sqlite3.Error):
         return False
     try:
-        future.result(timeout=35)
-    except (AgentOccurrenceClaimed, TurnCancelledError, CancelledError):
-        return True
+        # Wait for settlement without raising a timeout reported by the worker.
+        future.exception(timeout=35)
     except TimeoutError:
-        context.cancellation.cancel("repository_monitor_timeout")
+        retry = context.cancellation.cancel("repository_monitor_timeout")
         future.cancel()
+        return not retry
+    except CancelledError:
+        return True
+
+    try:
+        future.result()
+    except TimeoutError:
+        logger.warning("Resident archive agent worker timed out")
+    except AgentMonitorAdmissionCancelled as exc:
+        return exc.reason != "agent_deadline_exceeded"
+    except (AgentOccurrenceClaimed, TurnCancelledError, CancelledError):
         return True
     except AgentAdmissionDenied:
         return False

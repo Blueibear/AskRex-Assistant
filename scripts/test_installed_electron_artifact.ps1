@@ -306,6 +306,10 @@ function Invoke-BackgroundLifecycleSmoke(
     }
 
     New-Item -ItemType Directory -Force -Path $RuntimeRoot | Out-Null
+    $consentDirectory = Join-Path $RuntimeRoot 'config'
+    New-Item -ItemType Directory -Force -Path $consentDirectory | Out-Null
+    Set-Content -LiteralPath (Join-Path $consentDirectory 'rex_config.json') `
+        -Value '{"runtime":{"background_voice_enabled":true}}' -Encoding ascii
     Remove-Item -Recurse -Force (Join-Path $RuntimeRoot 'background') -ErrorAction SilentlyContinue
     $harnessScript = Join-Path $RuntimeRoot 'background_lifecycle_harness.py'
     $fakeChildScript = Join-Path $RuntimeRoot 'background_lifecycle_fake_child.py'

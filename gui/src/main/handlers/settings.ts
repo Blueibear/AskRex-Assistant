@@ -29,7 +29,7 @@ import {
   persistSettingsSection,
   removeEmailAccount
 } from '../integrationSettingsStorage'
-import { discoverAiModelsAtEndpoint } from '../modelDiscovery'
+import { discoverAiModelsWithPolicy } from '../modelDiscovery'
 import { defaultSettingsMap } from '../settingsDefaults'
 import { mirrorToRexConfig } from '../settingsMirror'
 import type { ElectronSessionIdentity } from '../sessionIdentity'
@@ -269,18 +269,7 @@ export function registerSettingsHandlers(session: ElectronSessionIdentity): void
       if (provider !== 'ollama' && provider !== 'lmstudio') {
         return { ok: false, models: [], error: 'Unsupported model discovery provider' }
       }
-      try {
-        const config = readRexConfigStrict()
-        const section = objectSection(provider === 'ollama' ? config.ollama : config.openai)
-        const endpoint = typeof section.base_url === 'string' ? section.base_url : ''
-        return discoverAiModelsAtEndpoint(provider, endpoint)
-      } catch {
-        return {
-          ok: false,
-          models: [],
-          error: 'Model discovery configuration could not be read'
-        }
-      }
+      return discoverAiModelsWithPolicy(provider)
     }
   )
 

@@ -1,4 +1,5 @@
-import React, { useState } from 'react'
+import React from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { AboutSettingsSection } from './settings/AboutSettingsSection'
 import { AiSettingsSection } from './settings/AiSettingsSection'
 import { AudioOutputSettingsSection } from './settings/AudioOutputSettingsSection'
@@ -10,7 +11,7 @@ import { OutputRoutingSettingsSection } from './settings/OutputRoutingSettingsSe
 import { SystemSettingsSection } from './settings/SystemSettingsSection'
 import { UsersSettingsSection } from './settings/UsersSettingsSection'
 import { VoiceSettingsSection } from './settings/voice/VoiceSettingsSection'
-import { settingsCategoryFromHash, type SettingsCategoryId } from '../types/settingsRouting'
+import { settingsCategoryFromSearch, type SettingsCategoryId } from '../types/settingsRouting'
 
 type CategoryId = SettingsCategoryId
 
@@ -162,9 +163,8 @@ function renderPanel(categoryId: CategoryId): React.ReactElement {
 }
 
 export function SettingsPage(): React.ReactElement {
-  const [activeCategory, setActiveCategory] = useState<CategoryId>(() =>
-    settingsCategoryFromHash(window.location.hash)
-  )
+  const [searchParams, setSearchParams] = useSearchParams()
+  const activeCategory = settingsCategoryFromSearch(searchParams)
 
   return (
     <div className="flex h-full overflow-hidden">
@@ -174,7 +174,8 @@ export function SettingsPage(): React.ReactElement {
           return (
             <button
               key={cat.id}
-              onClick={() => setActiveCategory(cat.id)}
+              onClick={() => setSearchParams({ section: cat.id }, { replace: true })}
+              aria-current={isActive ? 'page' : undefined}
               className={[
                 'w-full flex items-center gap-2.5 px-4 py-2.5 text-sm text-left transition-colors',
                 isActive

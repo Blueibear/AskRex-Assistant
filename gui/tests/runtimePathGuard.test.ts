@@ -25,6 +25,7 @@ function walkTypeScriptFiles(root: string): string[] {
 describe('Python bridge runtime path isolation', () => {
   it('gives every Python bridge spawn the canonical runtime cwd and environment', () => {
     const mainRoot = join(__dirname, '../src/main')
+    const chatHandler = join(mainRoot, 'handlers/chat.ts')
     const failures: string[] = []
     for (const file of walkTypeScriptFiles(mainRoot)) {
       const source = readFileSync(file, 'utf8')
@@ -33,7 +34,9 @@ describe('Python bridge runtime path isolation', () => {
       )
       for (const bridgeCall of bridgeCalls) {
         const options = bridgeCall[1]
-        if (!/\.\.\.(?:bridgeSpawnOptions\(\)|voiceBridgeOptions),?/.test(options)) {
+        const normal = /\.\.\.(?:bridgeSpawnOptions\(\)|voiceBridgeOptions),?/.test(options)
+        const smoke = file === chatHandler && options.includes("...bridgeSpawnOptions('artifact-smoke-chat')")
+        if (!normal && !smoke) {
           failures.push(file)
         }
       }
@@ -52,7 +55,8 @@ describe('Python bridge runtime path isolation', () => {
     // Chat, conversation, persistent STT, and streaming chat all execute
     // Python. A new path must explicitly inherit the canonical runtime root.
     expect(bridgeCalls).toHaveLength(4)
-    expect(bridgeCalls.every((call) => call[1].includes('...bridgeSpawnOptions()'))).toBe(true)
+    expect(bridgeCalls.filter((call) => call[1].includes('...bridgeSpawnOptions()'))).toHaveLength(3)
+    expect(bridgeCalls.filter((call) => call[1].includes("...bridgeSpawnOptions('artifact-smoke-chat')"))).toHaveLength(1)
   })
 
   it('clears inherited Python module and prefix overrides for packaged bridges', () => {

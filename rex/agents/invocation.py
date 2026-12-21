@@ -242,7 +242,12 @@ class AgentInvocation:
         if not self.memory_still_authorized(before_read=before_read):
             return False
         snapshot = self._procedure_snapshot
-        return snapshot is None or self._read_procedures(before_read) == snapshot
+        if snapshot is None:
+            return True
+        # Resolving linked procedures and their grants can outlast the private note.
+        return self._read_procedures(before_read) == snapshot and self.memory_still_authorized(
+            before_read=before_read
+        )
 
     def require_model(self, provider: str, model: str) -> None:
         self.check_current()

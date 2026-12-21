@@ -10,7 +10,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from rex.agents.run import FILE_AGENT_SOURCE, AgentOccurrenceClaimed, AgentRunStore
+from rex.agents.lifecycle import AgentLifecycle
+from rex.agents.run import FILE_AGENT_SOURCE, AgentOccurrenceClaimed, AgentRunStatus, AgentRunStore
 from rex.agents.runtime import AgentMonitorGrantDenied, AgentRuntime
 from rex.agents.store import AgentDefinitionStore, definition_revision
 from rex.proactivity import file_monitor
@@ -22,7 +23,7 @@ from rex.runtime.turn_engine import TurnEngine
 from rex.scheduler import FILE_AGENT_JOB_ID, Scheduler
 from rex.tools.dispatcher import ToolDispatcher
 from rex.tools.registry import Tool, ToolRegistry
-from tests.test_agent_run import OTHER, OWNER, _definition
+from tests.test_agent_run import OTHER, OWNER, _context, _definition
 
 
 def test_file_baseline_requires_continuous_time_and_the_same_approval():
@@ -49,7 +50,21 @@ def test_file_baseline_requires_continuous_time_and_the_same_approval():
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("revoke_at", [None, "journal_insert", "while_observing", "real_probe"])
+@pytest.mark.parametrize(
+    "revoke_at",
+    [
+        None,
+        "journal_insert",
+        "recovery_write",
+        "recovery_readback",
+        "recovery_definition",
+        "while_observing",
+        "real_probe",
+        "admission_deadline",
+        "explicit_cancel",
+        "worker_timeout",
+    ],
+)
 async def test_resident_file_admission_rebaselines_and_checks_revocation(
     tmp_path, monkeypatch, revoke_at
 ):
@@ -121,13 +136,45 @@ async def test_resident_file_admission_rebaselines_and_checks_revocation(
         return metadata if is_current() is True else None
 
     monkeypatch.setattr(samples, "observe", observe)
+    recovery_readbacks = []
+    pause_at_recovery = revoke_at == "recovery_definition"
 
     class Runs(AgentRunStore):
+        def start(self, definition, context, **kwargs):
+            nonlocal cancel_admission
+            if cancel_admission:
+                cancel_admission = False
+                reason = (
+                    "agent_deadline_exceeded"
+                    if revoke_at == "admission_deadline"
+                    else "explicit_cancel"
+                )
+                context.cancellation.cancel(reason)
+            return super().start(definition, context, **kwargs)
+
         @contextmanager
         def _connect(self, owner, **kwargs):
             with super()._connect(owner, **kwargs) as db:
 
                 def retire(statement):
+                    nonlocal pause_at_recovery
+                    if statement.startswith("SELECT * FROM agent_runs WHERE run_id ="):
+                        recovery_readbacks.append(statement)
+                        if revoke_at == "recovery_readback":
+                            revoke()
+                        if pause_at_recovery:
+                            pause_at_recovery = False
+                            definitions.restrict_definition(
+                                definition,
+                                actor_user_id=OWNER,
+                                confirmed_revision=target.definition_digest,
+                                target_status=AgentLifecycle.PAUSED,
+                                authorize=lambda: True,
+                            )
+                    if revoke_at == "recovery_write" and statement.startswith(
+                        "UPDATE agent_runs SET status"
+                    ):
+                        revoke()
                     if revoke_at == "journal_insert" and statement.startswith(
                         "INSERT INTO agent_runs"
                     ):
@@ -136,7 +183,12 @@ async def test_resident_file_admission_rebaselines_and_checks_revocation(
                 db.set_trace_callback(retire)
                 yield db
 
+    cancel_admission = revoke_at in {"admission_deadline", "explicit_cancel"}
     journal = Runs(root=tmp_path / "journal")
+    if revoke_at in {"recovery_write", "recovery_readback", "recovery_definition"}:
+        crashed = AgentRunStore(root=tmp_path / "journal")
+        orphan = crashed.start(definition, _context(), workspace_scope=definition.workspace_scope)
+        crashed.close()
     read = Mock(return_value="ready")
     write = Mock()
     tools = ToolRegistry()
@@ -147,10 +199,15 @@ async def test_resident_file_admission_rebaselines_and_checks_revocation(
     def workspaces(owner):
         return frozenset({definition.workspace_scope}) if owner == OWNER else frozenset()
 
+    contexts = []
+
     async def pipeline(events, *_args):
+        contexts.append(events.context)
         assert events.context.user_id == OWNER
         assert dispatcher.dispatch("write_status", {}, {"user_id": OWNER}).status == "denied"
         assert dispatcher.dispatch("read_status", {}, {"user_id": OWNER}).success
+        if revoke_at == "worker_timeout":
+            raise TimeoutError("synthetic worker timeout")
         return "ready"
 
     runtime = AgentRuntime(
@@ -192,6 +249,20 @@ async def test_resident_file_admission_rebaselines_and_checks_revocation(
     path.write_bytes(b"different private fixture")
     await poll()
     write.assert_not_called()
+    if revoke_at in {"recovery_write", "recovery_readback", "recovery_definition"}:
+        read.assert_not_called()
+        assert len(recovery_readbacks) == (0 if revoke_at == "recovery_write" else 1)
+        assert (authority.file_agent_approval(OWNER, is_current=current) is not None) == (
+            revoke_at == "recovery_definition"
+        )
+        assert (
+            journal.get(
+                orphan.run_id, actor_user_id=OWNER, workspace_scope=definition.workspace_scope
+            ).status
+            is AgentRunStatus.RUNNING
+        )
+        assert journal.reconcile_interrupted(actor_user_id=OWNER)[0].run_id == orphan.run_id
+        return
     history = journal.recent_for_agent(
         definition.agent_id, actor_user_id=OWNER, workspace_scope=definition.workspace_scope
     )
@@ -201,8 +272,34 @@ async def test_resident_file_admission_rebaselines_and_checks_revocation(
         assert authority.file_agent_approval(OWNER, is_current=current) is None
         return
 
+    if revoke_at in {"admission_deadline", "explicit_cancel"}:
+        read.assert_not_called()
+        assert history == ()
+        await poll()
+        if revoke_at == "explicit_cancel":
+            read.assert_not_called()
+            assert not journal.recent_for_agent(
+                definition.agent_id, actor_user_id=OWNER, workspace_scope=definition.workspace_scope
+            )
+            return
+        read.assert_called_once()
+        history = journal.recent_for_agent(
+            definition.agent_id, actor_user_id=OWNER, workspace_scope=definition.workspace_scope
+        )
+        assert len(history) == 1 and history[0][3] == FILE_AGENT_SOURCE
+        await poll()
+        read.assert_called_once()
+        return
+
     read.assert_called_once()
     assert len(history) == 1 and history[0][3] == FILE_AGENT_SOURCE
+    if revoke_at == "worker_timeout":
+        assert contexts[0].cancellation.reason is None
+        with journal._connect(OWNER) as db:
+            assert db.execute("SELECT status FROM agent_runs").fetchone()[0] == "failed"
+        await poll()
+        read.assert_called_once()
+        return
 
     def context(owner):
         return TurnContext.create(

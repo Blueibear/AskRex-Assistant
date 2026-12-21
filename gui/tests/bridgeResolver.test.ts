@@ -6,7 +6,7 @@
  */
 
 import { join } from 'path'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // vi.hoisted lifts this block before all imports so mockApp is available
 // inside the vi.mock factory below.
@@ -69,7 +69,9 @@ describe('resolveBridgePath', () => {
 
   it('packaged mode: fails closed when the managed runtime is missing', () => {
     mockApp.isPackaged = true
-    expect(() => resolvePythonCommand()).toThrow('managed Python runtime is missing')
+    expect(() => resolvePythonCommand()).toThrow(
+      /^AskRex managed Python runtime is missing\. Reinstall AskRex to restore it\.$/
+    )
   })
 
   it('packaged mode: resolves the managed windowless Python runtime', () => {
@@ -81,14 +83,42 @@ describe('resolveBridgePath', () => {
 
   it('packaged mode: fails closed when pythonw is missing', () => {
     mockApp.isPackaged = true
-    expect(() => resolvePythonwCommand()).toThrow('managed Python windowless runtime is missing')
+    expect(() => resolvePythonwCommand()).toThrow(
+      /^AskRex managed Python windowless runtime is missing\. Reinstall AskRex to restore it\.$/
+    )
   })
 
   it('packaged bridge validation leaves background-only pythonw failure to bootstrap', () => {
     mockApp.isPackaged = true
     const pythonw = join('/fake/resources', 'python', 'pythonw.exe')
     mockExistsSync.mockImplementation((path) => path !== pythonw)
-    expect(() => validateBridges()).not.toThrow()
+    expect(validateBridges()).toEqual({ missingScripts: [], managedPythonMissing: false })
+  })
+
+  it('reports missing packaged files by registered name without logging resource paths', () => {
+    mockApp.isPackaged = true
+    const missingScript = resolveBridgePath('rex_setup_bridge.py')
+    const missingPython = join('/fake/resources', 'python', 'python.exe')
+    mockExistsSync.mockImplementation((path) => path !== missingScript && path !== missingPython)
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      expect(validateBridges()).toEqual({
+        missingScripts: ['rex_setup_bridge'],
+        managedPythonMissing: true
+      })
+      expect(log).not.toHaveBeenCalled()
+      expect(error).not.toHaveBeenCalled()
+    } finally {
+      log.mockRestore()
+      error.mockRestore()
+    }
+  })
+
+  it('does not require packaged Python while developing from source', () => {
+    mockExistsSync.mockImplementation((path) => path.endsWith('.py'))
+    expect(validateBridges()).toEqual({ missingScripts: [], managedPythonMissing: false })
+    expect(mockExistsSync.mock.calls.every(([path]) => path.endsWith('.py'))).toBe(true)
   })
 
   it('dev mode: prefers the repository virtual environment', () => {
@@ -105,6 +135,8 @@ describe('runtime path isolation', () => {
     mockApp.getAppPath.mockReturnValue('/fake/app')
     mockApp.getPath.mockReturnValue('/fake/user-data')
   })
+
+  afterEach(() => vi.unstubAllEnvs())
 
   it('uses the repository root for development bridges', () => {
     expect(resolveRuntimeRoot()).toBe(join('/fake/app', '..'))
@@ -127,6 +159,58 @@ describe('runtime path isolation', () => {
     )
     expect(options.env.ASKREX_USERS_DATA_DIR).toBe(join('/fake/user-data', 'data', 'users'))
     expect(options.env.ASKREX_MEMORY_DIR).toBe(join('/fake/user-data', 'Memory'))
+  })
+
+  it('limits the packaged bridge environment to supported inputs', () => {
+    mockApp.isPackaged = true
+    vi.stubEnv('UNRELATED_SERVICE_TOKEN', 'synthetic-only')
+    vi.stubEnv('ASKREX_UNREVIEWED_TEST_FLAG', 'synthetic-only')
+    vi.stubEnv('LOCALAPPDATA', 'C:\\synthetic-profile')
+    vi.stubEnv('HOME', '/synthetic-profile')
+    vi.stubEnv('ASKREX_RUNTIME_DIR', 'C:\\synthetic-parent-runtime')
+    const { env } = bridgeSpawnOptions()
+    expect(env.UNRELATED_SERVICE_TOKEN).toBeUndefined()
+    expect(env.ASKREX_UNREVIEWED_TEST_FLAG).toBeUndefined()
+    if (process.platform === 'win32') {
+      expect(env.LOCALAPPDATA).toBe('C:\\synthetic-profile')
+    } else {
+      expect(env.HOME).toBe('/synthetic-profile')
+    }
+    expect(env.ASKREX_RUNTIME_DIR).toBe('/fake/user-data')
+  })
+
+  it.runIf(process.platform === 'win32')('discards conflicting runtime roots regardless of casing', () => {
+    mockApp.isPackaged = true
+    vi.stubEnv('AskRex_Runtime_Dir', 'C:\\synthetic-parent-runtime')
+    const { env } = bridgeSpawnOptions()
+    expect(Object.entries(env).filter(([key]) => key.toUpperCase() === 'ASKREX_RUNTIME_DIR'))
+      .toEqual([['ASKREX_RUNTIME_DIR', '/fake/user-data']])
+  })
+
+  it('retains executable lookup while stripping ambient dependency overrides', () => {
+    mockApp.isPackaged = true
+    vi.stubEnv('PATH', '/synthetic-bin')
+    vi.stubEnv('IMAGEIO_FFMPEG_EXE', '/synthetic-override')
+    vi.stubEnv('HTTPS_PROXY', 'http://synthetic-proxy.invalid')
+    const { env } = bridgeSpawnOptions()
+    expect(env.PATH).toBe('/synthetic-bin')
+    expect(env.IMAGEIO_FFMPEG_EXE).toBeUndefined()
+    expect(env.HTTPS_PROXY).toBeUndefined()
+  })
+
+  it('allows only the designated chat child to receive the isolated smoke marker', () => {
+    mockApp.isPackaged = true
+    vi.stubEnv('ASKREX_ARTIFACT_SMOKE', '1')
+    vi.stubEnv('ASKREX_ARTIFACT_SMOKE_RUNTIME_ROOT', undefined)
+    vi.stubEnv('ASKREX_ARTIFACT_SMOKE_OUTPUT', '/synthetic-smoke/output')
+    expect(bridgeSpawnOptions('artifact-smoke-chat').env.ASKREX_ARTIFACT_SMOKE).toBeUndefined()
+
+    vi.stubEnv('ASKREX_ARTIFACT_SMOKE_RUNTIME_ROOT', '/fake/user-data')
+    expect(bridgeSpawnOptions().env.ASKREX_ARTIFACT_SMOKE).toBeUndefined()
+    const { env } = bridgeSpawnOptions('artifact-smoke-chat')
+    expect(env.ASKREX_ARTIFACT_SMOKE).toBe('1')
+    expect(env.ASKREX_ARTIFACT_SMOKE_RUNTIME_ROOT).toBeUndefined()
+    expect(env.ASKREX_ARTIFACT_SMOKE_OUTPUT).toBeUndefined()
   })
 
   it('isolates packaged children from machine Python packages', () => {

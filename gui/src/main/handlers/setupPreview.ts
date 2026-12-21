@@ -8,7 +8,7 @@ import type {
   WakeWordStatus
 } from '../../types/ipc'
 import { bridgeSpawnOptions, resolveBridgePath, resolvePythonCommand } from '../bridgeResolver'
-import { discoverAiModelsAtEndpoint } from '../modelDiscovery'
+import { discoverAiModelsWithPolicy } from '../modelDiscovery'
 import { buildWakeWordStatus } from '../voiceSettings'
 
 const SETUP_PREVIEW_CHANNELS = [
@@ -218,7 +218,7 @@ export function registerSetupPreviewHandlers(): void {
       if (provider !== 'ollama' && provider !== 'lmstudio') {
         return { ok: false, models: [], error: 'Unsupported model discovery provider' }
       }
-      return discoverAiModelsAtEndpoint(provider, typeof endpoint === 'string' ? endpoint : '')
+      return discoverAiModelsWithPolicy(provider, typeof endpoint === 'string' ? endpoint : '')
     }
   )
 }

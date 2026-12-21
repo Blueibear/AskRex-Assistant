@@ -20,7 +20,12 @@ from rex.agents.definition import AgentDefinition
 from rex.agents.lifecycle import AgentLifecycle
 from rex.agents.policy import intersect_agent_policy
 from rex.agents.run import AgentRunStatus, AgentRunStore
-from rex.agents.runtime import AgentAdmissionDenied, AgentMonitorAdmissionCancelled, AgentRuntime
+from rex.agents.runtime import (
+    AgentAdmissionDenied,
+    AgentMonitorAdmissionCancelled,
+    AgentResultWithheld,
+    AgentRuntime,
+)
 from rex.agents.store import AgentDefinitionStore
 from rex.capabilities.registry import Capability, CapabilityRegistry
 from rex.policy import PolicyDecision
@@ -225,6 +230,143 @@ def test_agent_rejects_authority_checks_that_finish_after_deadline(
         assert [row["status"] for row in statuses] == [AgentRunStatus.CANCELLED]
 
 
+async def test_workspace_revoked_during_schedule_check_skips_permissions(tmp_path: Path) -> None:
+    definition = _definition()
+    definitions = AgentDefinitionStore(users_data_dir=tmp_path)
+    definitions.save(definition, actor_user_id=OWNER)
+    scope = definition.workspace_scope
+    workspaces = {scope}
+    authority = UnattendedAuthority(UnattendedGrantStore(root=tmp_path))
+    authority.grant(
+        owner_user_id=OWNER,
+        actor_user_id=OWNER,
+        kind=UnattendedKind.MONITOR,
+        source="schedule",
+        lifetime=timedelta(hours=1),
+    )
+    permissions = Mock(return_value=frozenset())
+    pipeline = AsyncMock()
+    runs = Mock(spec=AgentRunStore)
+    runtime = AgentRuntime(
+        definitions=definitions,
+        runs=runs,
+        engine=TurnEngine(),
+        registry=CapabilityRegistry(),
+        read_workspaces=lambda _: frozenset(workspaces),
+        read_permissions=permissions,
+        pipeline=pipeline,
+        unattended_authority=authority,
+    )
+
+    def check_schedule(current: AgentDefinition) -> bool:
+        assert current == definition
+        workspaces.clear()
+        return True
+
+    with pytest.raises(TurnCancelledError, match="agent_authority_changed"):
+        await runtime.invoke_unattended_monitor(
+            definition.agent_id,
+            replace(_context(), response_mode=ResponseMode.AUTOMATION),
+            workspace_scope=scope,
+            source="schedule",
+            trigger_id="synthetic-schedule",
+            due_at=datetime(2026, 11, 22, 16, tzinfo=UTC),
+            check_schedule=check_schedule,
+        )
+
+    permissions.assert_not_called()
+    assert not runs.mock_calls
+    pipeline.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["after_claim", "before_result"])
+async def test_live_schedule_check_rejects_withdrawn_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    definition = _definition()
+    definitions = AgentDefinitionStore(users_data_dir=tmp_path)
+    definitions.save(definition, actor_user_id=OWNER)
+    scope = definition.workspace_scope
+    workspaces = {scope}
+    authority = UnattendedAuthority(UnattendedGrantStore(root=tmp_path))
+    authority.grant(
+        owner_user_id=OWNER,
+        actor_user_id=OWNER,
+        kind=UnattendedKind.MONITOR,
+        source="schedule",
+        lifetime=timedelta(hours=1),
+    )
+    pipeline = AsyncMock(return_value="private owner result")
+    definition_path = definitions.path_for(OWNER, definition.agent_id)
+    read_text = Path.read_text
+    unauthorized_reads = []
+    registration_reads = 0
+    at_boundary = False
+
+    def track_definition_read(path, *args, **kwargs):
+        if path == definition_path and not workspaces:
+            unauthorized_reads.append(path)
+        return read_text(path, *args, **kwargs)
+
+    def check_schedule(current: AgentDefinition) -> bool:
+        nonlocal registration_reads
+        assert current == definition
+        if at_boundary:
+            registration_reads += 1
+            # The result check verifies registration before and after the
+            # definition read, then once more before returning the reply.
+            if registration_reads == (1 if phase == "after_claim" else 3):
+                workspaces.clear()
+        return True
+
+    monkeypatch.setattr(Path, "read_text", track_definition_read)
+    with closing(AgentRunStore(root=tmp_path)) as runs:
+        operation = "start" if phase == "after_claim" else "finish"
+        journal = getattr(runs, operation)
+
+        def enter_boundary(*args, **kwargs):
+            nonlocal at_boundary
+            result = journal(*args, **kwargs)
+            at_boundary = True
+            return result
+
+        monkeypatch.setattr(runs, operation, enter_boundary)
+        runtime = AgentRuntime(
+            definitions=definitions,
+            runs=runs,
+            engine=TurnEngine(),
+            registry=CapabilityRegistry(),
+            read_workspaces=lambda _: frozenset(workspaces),
+            read_permissions=lambda _: frozenset(),
+            pipeline=pipeline,
+            unattended_authority=authority,
+        )
+        error = TurnCancelledError if phase == "after_claim" else AgentResultWithheld
+        with pytest.raises(error, match="agent_authority_changed"):
+            await runtime.invoke_unattended_monitor(
+                definition.agent_id,
+                replace(_context(), response_mode=ResponseMode.AUTOMATION),
+                workspace_scope=scope,
+                source="schedule",
+                trigger_id="synthetic-schedule",
+                due_at=datetime(2026, 11, 22, 16, tzinfo=UTC),
+                check_schedule=check_schedule,
+            )
+        with runs._connect(OWNER) as connection:
+            statuses = connection.execute("SELECT status FROM agent_runs").fetchall()
+            claims = connection.execute("SELECT COUNT(*) FROM agent_monitor_occurrences").fetchone()
+
+    assert not workspaces
+    assert unauthorized_reads == []
+    assert claims[0] == 1
+    if phase == "after_claim":
+        pipeline.assert_not_called()
+        assert [row["status"] for row in statuses] == [AgentRunStatus.CANCELLED]
+    else:
+        pipeline.assert_awaited_once()
+        assert [row["status"] for row in statuses] == [AgentRunStatus.COMPLETED]
+
+
 @pytest.mark.parametrize("entry", ["desktop", "monitor", "workspace"])
 @pytest.mark.parametrize("interruption", ["cancellation", "deadline"])
 def test_interrupted_agent_admission_skips_later_authority_reads(monkeypatch, entry, interruption):
@@ -357,6 +499,78 @@ def test_desktop_agent_stops_admission_reads_when_the_owner_visit_retires(last_a
     assert reads == ordered_reads[: ordered_reads.index(last_allowed_read) + 1]
     runs.start.assert_not_called()
     pipeline.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retired", ["workspace", "workspace_replaced", "desktop_visit"])
+async def test_agent_pipeline_rechecks_queued_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retired: str
+) -> None:
+    from rex import permissions
+
+    definition = _definition()
+    scope = definition.workspace_scope
+    definitions = AgentDefinitionStore(users_data_dir=tmp_path)
+    definitions.save(definition, actor_user_id=OWNER)
+    monkeypatch.setattr(permissions, "_get_db_path", lambda: tmp_path / "users.db")
+    permissions.set_agent_workspace_grant(OWNER, scope, actor_user_id=OWNER, allowed=True)
+    current_visit = True
+    run_ids: list[str] = []
+    pipeline = AsyncMock(return_value="synthetic reply")
+
+    def retire_authority() -> None:
+        nonlocal current_visit
+        if retired in {"workspace", "workspace_replaced"}:
+            permissions.set_agent_workspace_grant(OWNER, scope, actor_user_id=OWNER, allowed=False)
+            if retired == "workspace_replaced":
+                permissions.set_agent_workspace_grant(
+                    OWNER, scope, actor_user_id=OWNER, allowed=True
+                )
+        else:
+            current_visit = False
+
+    with closing(AgentRunStore(root=tmp_path)) as runs:
+        start_run = runs.start
+
+        def start_then_queue_retirement(*args, **kwargs):
+            run = start_run(*args, **kwargs)
+            run_ids.append(run.run_id)
+            asyncio.get_running_loop().call_soon(retire_authority)
+            return run
+
+        monkeypatch.setattr(runs, "start", start_then_queue_retirement)
+        runtime = AgentRuntime(
+            definitions=definitions,
+            runs=runs,
+            engine=TurnEngine(),
+            registry=CapabilityRegistry(),
+            read_permissions=lambda _owner: frozenset(),
+            pipeline=pipeline,
+        )
+
+        with pytest.raises(TurnCancelledError, match="agent_authority_changed"):
+            await runtime.invoke(
+                definition.agent_id,
+                _context(source="electron"),
+                workspace_scope=scope,
+                is_current_desktop_visit=lambda: current_visit,
+            )
+
+        pipeline.assert_not_called()
+        (run_id,) = run_ids
+        recorded = runs.get(run_id, actor_user_id=OWNER, workspace_scope=scope)
+        assert recorded is not None and recorded.status is AgentRunStatus.CANCELLED
+        if retired == "workspace_replaced":
+            monkeypatch.setattr(runs, "start", start_run)
+            fresh, reply = await runtime.invoke(
+                definition.agent_id,
+                _context(source="electron"),
+                workspace_scope=scope,
+                is_current_desktop_visit=lambda: current_visit,
+            )
+            assert fresh.run_id != run_id and fresh.status is AgentRunStatus.COMPLETED
+            assert reply == "synthetic reply"
+            pipeline.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1027,6 +1241,76 @@ def test_agent_policy_can_only_narrow_canonical_authority() -> None:
     )
     assert _decision(_definition(capability_bindings=explicit_deny)).denied
     assert _decision(_definition(capability_bindings=())).denied
+
+
+def test_live_authorizer_keeps_capabilities_and_workspace_grants_separate(tmp_path: Path) -> None:
+    definition = _definition(
+        capability_bindings=tuple(
+            {"capability_id": name, "effect": "allow"}
+            for name in ("read_status", "change_status", "blocked_status")
+        )
+    )
+    definitions = AgentDefinitionStore(users_data_dir=tmp_path)
+    definitions.save(definition, actor_user_id=OWNER)
+    registry = CapabilityRegistry()
+    registry.register(Capability("read_status", "Read", required_permissions=("status.read",)))
+    registry.register(
+        Capability(
+            "change_status",
+            "Change",
+            operation="mutation",
+            risk="sensitive",
+            required_permissions=("status.write",),
+        )
+    )
+    registry.register(Capability("blocked_status", "Blocked", risk="prohibited"))
+    registry.register(Capability("unbound", "Unbound"))
+    grants = {"status.read", "status.write"}
+    workspaces = {definition.workspace_scope, "second-workspace"}
+    calls = []
+
+    async def pipeline(_events, active, authorize):
+        calls.append(active.workspace_scope)
+        allowed = PolicyDecision(allowed=True, reason="read")
+        confirm = PolicyDecision(allowed=True, requires_approval=True, reason="confirm")
+        denied = PolicyDecision(allowed=False, denied=True, reason="deny")
+        assert authorize("unbound", allowed, True).denied
+        assert authorize("blocked_status", allowed, True).denied
+        assert authorize("change_status", denied, True).denied
+        assert authorize("read_status", allowed, False).denied
+        decision = authorize("change_status", confirm, True)
+        assert decision.allowed and not decision.denied and decision.requires_approval
+        grants.remove("status.write")
+        assert authorize("change_status", confirm, True).denied
+        read = authorize("read_status", allowed, True)
+        assert read.allowed and not read.denied and not read.requires_approval
+        workspaces.remove(active.workspace_scope)
+        assert authorize("read_status", allowed, True).denied
+        return "withhold after revocation"
+
+    with closing(AgentRunStore(root=tmp_path)) as runs:
+        runtime = AgentRuntime(
+            definitions=definitions,
+            runs=runs,
+            engine=TurnEngine(),
+            registry=registry,
+            read_workspaces=lambda _owner: frozenset(workspaces),
+            read_permissions=lambda _owner: frozenset(grants),
+            pipeline=pipeline,
+        )
+        for owner, scope in ((OWNER, "second-workspace"), (OTHER, definition.workspace_scope)):
+            with pytest.raises(PermissionError):
+                asyncio.run(
+                    runtime.invoke(definition.agent_id, _context(owner), workspace_scope=scope)
+                )
+        assert not calls
+        with pytest.raises(TurnCancelledError, match="agent_authority_changed"):
+            asyncio.run(
+                runtime.invoke(
+                    definition.agent_id, _context(), workspace_scope=definition.workspace_scope
+                )
+            )
+        assert calls == [definition.workspace_scope]
 
 
 def test_agent_policy_preserves_or_adds_approval() -> None:

@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import ANY, MagicMock, Mock
 
 import pytest
 
@@ -645,7 +645,15 @@ async def test_repository_settlement_retires_before_next_consent_lookup(
     occurrence = MonitorOccurrence(REPOSITORY_AGENT_SOURCE, "1" * 64, datetime.now(UTC))
 
     assert _settle_repository_occurrence(
-        asyncio.get_running_loop(), runtime, case.authority, "alice", approval, occurrence, current
+        asyncio.get_running_loop(),
+        runtime,
+        case.definitions,
+        case.authority,
+        "alice",
+        approval,
+        occurrence,
+        current,
+        read_workspaces=case.read_workspaces,
     )
     read_approval.assert_called_once_with("alice")
     assert runtime.mock_calls == []
@@ -672,7 +680,7 @@ def test_repository_settlement_discards_a_stale_occurrence_before_handoff(
     runtime = Mock()
     runtime.invoke_repository_monitor.side_effect = PermissionError
 
-    def reconcile(_owner):
+    def reconcile(_owner, *, workspace_scope, require_current):
         if change == "retired":
             current.return_value = False
         elif change == "revoked":
@@ -685,17 +693,39 @@ def test_repository_settlement_discards_a_stale_occurrence_before_handoff(
     occurrence = MonitorOccurrence(REPOSITORY_AGENT_SOURCE, "1" * 64, due_at)
 
     assert _settle_repository_occurrence(
-        Mock(), runtime, case.authority, "alice", approval, occurrence, current
+        Mock(),
+        runtime,
+        case.definitions,
+        case.authority,
+        "alice",
+        approval,
+        occurrence,
+        current,
+        read_workspaces=case.read_workspaces,
     )
     if change == "future":
         runtime.reconcile_interrupted.assert_not_called()
     else:
-        runtime.reconcile_interrupted.assert_called_once_with("alice")
+        runtime.reconcile_interrupted.assert_called_once_with(
+            "alice", workspace_scope=case.agent_selection.workspace_scope, require_current=ANY
+        )
     runtime.invoke_repository_monitor.assert_not_called()
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("failure", [None, "journal", "revoke", "rotate"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        "journal",
+        "admission_deadline",
+        "explicit_cancel",
+        "revoke",
+        "rotate",
+        "recovery_lock",
+        "worker_timeout",
+    ],
+)
 async def test_resident_archive_poll_uses_private_journal(
     enrollment_review, tmp_path, monkeypatch, failure
 ):
@@ -726,15 +756,21 @@ async def test_resident_archive_poll_uses_private_journal(
     )
     case.store.mutate("bob", lambda state: state)
     reads = []
+    contexts = []
     registry = ToolRegistry()
     registry.register(Tool("fixture_write", "Fixture write", [], [], Mock(), operation="mutation"))
     dispatcher = ToolDispatcher(registry)
 
     async def pipeline(events, *_args):
+        contexts.append(events.context)
         assert events.context.user_id == "alice"
         assert dispatcher.dispatch("fixture_write", {}, {"user_id": "alice"}).status == "denied"
         reads.append(events.context.user_id)
+        if failure == "worker_timeout":
+            raise TimeoutError("synthetic worker timeout")
         return "done"
+
+    recovery_reads = []
 
     class Runs(AgentRunStore):
         @contextmanager
@@ -742,6 +778,14 @@ async def test_resident_archive_poll_uses_private_journal(
             with super()._connect(owner, **kwargs) as db:
 
                 def retire(statement):
+                    if failure == "recovery_lock" and statement == "BEGIN IMMEDIATE":
+                        case.authority.clear_repository_agent_consent(
+                            owner_user_id="alice",
+                            actor_user_id="alice",
+                            require_current_review=lambda: None,
+                        )
+                    if "status = 'running' ORDER BY rowid" in statement:
+                        recovery_reads.append(statement)
                     if not statement.startswith("INSERT INTO agent_runs"):
                         return
                     if failure == "revoke":
@@ -769,16 +813,23 @@ async def test_resident_archive_poll_uses_private_journal(
         tools=registry,
         unattended_authority=case.authority,
     )
-    if failure == "journal":
+    if failure in {"journal", "admission_deadline", "explicit_cancel"}:
         original_start = runs.start
         first_attempt = True
 
-        def start(*args, **kwargs):
+        def start(definition, context, **kwargs):
             nonlocal first_attempt
             if first_attempt:
                 first_attempt = False
-                raise sqlite3.OperationalError("synthetic temporary journal failure")
-            return original_start(*args, **kwargs)
+                if failure == "journal":
+                    raise sqlite3.OperationalError("synthetic temporary journal failure")
+                reason = (
+                    "agent_deadline_exceeded"
+                    if failure == "admission_deadline"
+                    else "explicit_cancel"
+                )
+                context.cancellation.cancel(reason)
+            return original_start(definition, context, **kwargs)
 
         monkeypatch.setattr(runs, "start", start)
 
@@ -814,15 +865,24 @@ async def test_resident_archive_poll_uses_private_journal(
         assert case.source.connection.request.call_count == 1
         assert job in await poll(True, seconds=1)
         observed = case.source.now
-        assert reads == ([] if failure else ["alice"])
+        assert reads == (["alice"] if failure in {None, "worker_timeout"} else [])
         assert job in await poll(True)
-        if failure in {"revoke", "rotate"}:
+        if failure in {"revoke", "rotate", "recovery_lock"}:
             assert not reads and not records()
             assert case.source.connection.request.call_count == 2
+            if failure == "recovery_lock":
+                assert not recovery_reads
+            return
+        if failure == "explicit_cancel":
+            assert not reads and not records()
             return
         assert reads == ["alice"]
         assert len(records()) == 1
         assert datetime.fromisoformat(records()[0][0]) == observed
+        if failure == "worker_timeout":
+            assert contexts[0].cancellation.reason is None
+            with runs._connect("alice") as db:
+                assert db.execute("SELECT status FROM agent_runs").fetchone()[0] == "failed"
         assert all(
             call.kwargs["user_id"] == "alice" for call in case.source.vault_for.call_args_list
         )

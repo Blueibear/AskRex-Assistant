@@ -135,7 +135,7 @@ def _handle_list(user_id: str) -> dict[str, Any]:
     scheduler = get_scheduler()
     jobs = scheduler.list_jobs()
     tasks = []
-    for job, enabled in task_schedule_statuses(user_id, jobs):
+    for job, enabled in task_schedule_statuses(user_id, jobs, now=scheduler.monitor_clock()):
         task = _job_to_task(job, enabled=enabled)
         if (
             enabled

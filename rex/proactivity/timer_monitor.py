@@ -17,7 +17,12 @@ from rex.agents.run import (
     MonitorOccurrence,
 )
 from rex.agents.runtime import AgentRuntime
-from rex.agents.store import AgentDefinitionStore, definition_revision
+from rex.agents.store import (
+    AgentDefinitionStore,
+    AgentDraftConflictError,
+    AgentStoreCorruptRecordError,
+    definition_revision,
+)
 from rex.proactivity.unattended import TimerAgentApproval, UnattendedAuthority
 from rex.runtime.cancellation import TurnCancelledError
 from rex.runtime.turn import (
@@ -141,18 +146,46 @@ def install_resident_timer_monitor(
             if not access_current():
                 return None
             timers = get_timekeeping_service()
-            if not access_current():
+            try:
+                definitions.require_current_definition(
+                    definition, actor_user_id=owner, authorize=access_current
+                )
+                if not access_current():
+                    return None
+                timer = timers.get_timer(target.timer_id, owner)
+                definitions.require_current_definition(
+                    definition, actor_user_id=owner, authorize=access_current
+                )
+            except (AgentDraftConflictError, AgentStoreCorruptRecordError):
                 return None
-            timer = timers.get_timer(target.timer_id, owner)
             if not access_current():
                 return None
             return committed_timer_occurrence(approval, timer, scheduler.monitor_clock())
 
         occurrence = read_occurrence()
-        if occurrence is None or runs.has_timer_occurrence(occurrence, actor_user_id=owner):
+
+        def require_recovery_access() -> None:
+            definitions.require_active_revision(
+                target.agent.agent_id,
+                actor_user_id=owner,
+                workspace_scope=target.agent.workspace_scope,
+                expected_revision=target.agent.definition_digest,
+                authorize=access_current,
+            )
+
+        if occurrence is None:
             return False
-        require_access()
-        runtime.reconcile_interrupted(owner)
+        # A durable claim can outlive its holder. Recover this authorized
+        # workspace first, while retaining the owner's one-shot occurrence.
+        runtime.reconcile_interrupted(
+            owner,
+            workspace_scope=target.agent.workspace_scope,
+            require_current=require_recovery_access,
+        )
+        if runs.has_timer_occurrence(
+            occurrence, actor_user_id=owner, require_current=require_recovery_access
+        ):
+            return False
         if read_occurrence() != occurrence:
             return False
         context = TurnContext.create(
@@ -176,10 +209,19 @@ def install_resident_timer_monitor(
             work.close()
             raise
         try:
-            future.result(timeout=35)
+            # Wait for settlement without raising a timeout reported by the worker.
+            future.exception(timeout=35)
         except TimeoutError:
             context.cancellation.cancel("timer_monitor_timeout")
             future.cancel()
+            return True
+        except CancelledError:
+            return True
+
+        try:
+            future.result()
+        except TimeoutError:
+            logger.warning("Resident timer agent worker timed out")
         except (AgentOccurrenceClaimed, PermissionError, TurnCancelledError, CancelledError):
             pass
         return True

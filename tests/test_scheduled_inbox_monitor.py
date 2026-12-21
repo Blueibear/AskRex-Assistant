@@ -30,7 +30,7 @@ MESSAGE_KEYS = ("c" * 64, "d" * 64)
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "change", ["replay", "pause", "scheduler-pause", "mailbox", "revocation", "expiry"]
+    "change", ["replay", "pause", "scheduler-pause", "mailbox", "revocation", "expiry", "recovery"]
 )
 async def test_resident_inbox_uses_the_post_consent_cursor_and_claims_only_live_work(
     tmp_path, monkeypatch, change
@@ -58,6 +58,7 @@ async def test_resident_inbox_uses_the_post_consent_cursor_and_claims_only_live_
     selected_mailbox = MAILBOX
     effects = []
     observations = []
+    recovery_reads = []
     tools = ToolRegistry()
     tools.register(Tool("read_status", "Read status", [], [], lambda **_: effects.append("read")))
     tools.register(
@@ -145,12 +146,17 @@ async def test_resident_inbox_uses_the_post_consent_cursor_and_claims_only_live_
         @contextmanager
         def _connect(self, owner, **kwargs):
             with super()._connect(owner, **kwargs) as db:
-                if change in {"expiry", "mailbox", "revocation"}:
-                    db.set_trace_callback(
-                        lambda statement: (
-                            retire() if statement.startswith("INSERT INTO agent_runs") else None
-                        )
-                    )
+                if change in {"expiry", "mailbox", "revocation", "recovery"}:
+
+                    def trace(statement):
+                        if "status = 'running' ORDER BY rowid" in statement:
+                            recovery_reads.append(statement)
+                        if statement.startswith("INSERT INTO agent_runs") or (
+                            change == "recovery" and statement == "BEGIN IMMEDIATE"
+                        ):
+                            retire()
+
+                    db.set_trace_callback(trace)
                 yield db
 
     with closing(AgentRunStore(root=tmp_path)) as runs:
@@ -198,3 +204,5 @@ async def test_resident_inbox_uses_the_post_consent_cursor_and_claims_only_live_
             if change == "replay":
                 assert db.execute("SELECT next_uid FROM agent_inbox_position").fetchone()[0] == 18
     assert effects == (["read", "read"] if change == "replay" else [])
+    if change == "recovery":
+        assert not recovery_reads

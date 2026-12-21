@@ -17,6 +17,8 @@ from rex.actions import desktop_plan
 from rex.actions.plan_approvals import PlanApprovalLedger
 from rex.actions.plan_journal import JOURNAL_SCHEMA_VERSION
 from rex.actions.typed_plan import TYPED_PLAN_SCHEMA
+from rex.assistant_errors import ConfigurationError
+from rex.config import AppConfig
 from rex.llm_client import GenerationConfig
 from rex.runtime.cancellation import TurnCancelledError
 from rex.runtime.events import EventKind
@@ -365,14 +367,20 @@ def test_explicit_plan_does_not_open_conversation_history(pilot, monkeypatch, ca
     assert pilot.reads == ["cpu", "memory"]
 
 
-def test_planning_loader_only_accepts_local_safe_weights(monkeypatch, tmp_path):
+def test_transformers_loader_uses_local_safe_weights_for_planning_and_local_only(
+    monkeypatch, tmp_path
+):
     from rex import llm_client
     from rex.runtime.warm import reset_global_warm_runtime
 
     requests = []
+    routed_model = "synthetic/routed"
+    missing_assets = {routed_model}
 
     def tokenizer(path, **options):
         requests.append(("tokenizer", path, options))
+        if path in missing_assets:
+            raise OSError("synthetic missing tokenizer")
         return SimpleNamespace(pad_token_id=0)
 
     def weights(path, **options):
@@ -409,6 +417,34 @@ def test_planning_loader_only_accepts_local_safe_weights(monkeypatch, tmp_path):
                 {"local_files_only": True, "trust_remote_code": False, "use_safetensors": True},
             ),
         ]
+        requests.clear()
+        configured_model = "synthetic/configured"
+        config = AppConfig(
+            llm_provider="transformers", llm_model=configured_model, llm_routing_mode="local_only"
+        )
+        model = llm_client.LanguageModel(config)
+        offline_options = {"local_files_only": True, "trust_remote_code": False}
+        weight_options = {**offline_options, "use_safetensors": True}
+        assert model.agent_model_resident_state() == "ready"
+        assert requests == [
+            ("tokenizer", configured_model, offline_options),
+            ("weights", configured_model, weight_options),
+        ]
+        route = model.set_request_model(routed_model)
+        requests.clear()
+        try:
+            with pytest.raises(ConfigurationError, match="tokenizer and safetensors"):
+                model._strategy_for_request()
+            assert requests == [("tokenizer", routed_model, offline_options)]
+            missing_assets.clear()
+            model._strategy_for_request()
+            assert requests[1:] == [
+                ("tokenizer", routed_model, offline_options),
+                ("weights", routed_model, weight_options),
+            ]
+        finally:
+            model.reset_request_model(route)
+        assert model.active_model_name() == configured_model
     finally:
         reset_global_warm_runtime()
 

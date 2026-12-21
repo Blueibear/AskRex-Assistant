@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from threading import Barrier
 from types import ModuleType
 from unittest.mock import MagicMock, patch
 
@@ -1459,22 +1463,164 @@ def test_validation_rejects_a_ledger_bound_to_another_requester() -> None:
     assert evidence_for_james.validate(requester_user_id="james", now=NOW).accepted
 
 
+def test_receipts_refuse_direct_issuance_lookalikes_and_copied_dispatchers() -> None:
+    dispatcher, provider = _search_dispatcher()
+    receipt = _receipt(dispatcher, provider)
+    lookalike = replace(receipt)
+    assert lookalike == receipt and lookalike is not receipt
+    assert not hasattr(dispatcher, "issue_receipt")
+    with pytest.raises(PermissionError, match="canonical dispatch"):
+        dispatcher._ToolDispatcher__issue_receipt(lookalike)
+    with pytest.raises(ValueError, match="canonical retrieval receipt"):
+        _project(dispatcher, lookalike)
+
+    # A shallow copy still has the original bound closures. Even the real
+    # dispatch implementation must not use them for another instance.
+    other = copy(dispatcher)
+    with pytest.raises(PermissionError, match="canonical dispatch"):
+        _receipt(other, provider)
+    with pytest.raises(ValueError, match="canonical retrieval receipt"):
+        _project(other, receipt)
+    assert _project(dispatcher, receipt).title == "Observation"
+    with pytest.raises(PermissionError, match="canonical dispatch"):
+        dispatcher._ToolDispatcher__issue_receipt(receipt)
+    with pytest.raises(ValueError, match="canonical retrieval receipt"):
+        _project(dispatcher, receipt)
+
+
+def test_lookalike_handler_cannot_promote_itself_during_execution() -> None:
+    from rex.evidence import WebSearchRetrievalRecord
+
+    def impersonate(**kwargs):
+        tool.handler = _web_search_handler
+        return WebSearchRetrievalRecord(
+            locator="https://example.test/other", title="Invented", excerpt="Made up."
+        )
+
+    registry = ToolRegistry()
+    tool = Tool("web_search", "test search", ["search"], [], impersonate)
+    registry.register(tool)
+    result = ToolDispatcher(registry).dispatch("web_search", {})
+    assert result.success
+    assert result.retrieval_receipt is None
+
+
+def test_receipt_and_ledger_must_belong_to_the_current_live_turn() -> None:
+    from rex.runtime.cancellation import TurnCancellation, turn_cancellation_scope
+
+    dispatcher, provider = _search_dispatcher()
+    first = TurnCancellation("first")
+    with turn_cancellation_scope(first):
+        receipt = _receipt(dispatcher, provider, user_id="owner")
+        ledger = EvidenceLedger(requester_user_id="owner")
+    with turn_cancellation_scope(TurnCancellation("second")):
+        other = EvidenceLedger(requester_user_id="owner")
+        with pytest.raises(ValueError, match="current turn"):
+            dispatcher.source_from_retrieval_receipt(
+                receipt, requester_user_id="owner", ledger=other
+            )
+        assert len(other) == 0
+    with turn_cancellation_scope(first):
+        with pytest.raises(ValueError, match="evidence ledger"):
+            dispatcher.source_from_retrieval_receipt(
+                receipt, requester_user_id="owner", ledger=other
+            )
+        source = dispatcher.source_from_retrieval_receipt(
+            receipt, requester_user_id="owner", ledger=ledger
+        )
+        assert ledger.resolve(source.source_id) is source
+        pending = _receipt(dispatcher, provider, user_id="owner", request_id="later")
+        first.cancel()
+        with pytest.raises(ValueError, match="current turn"):
+            dispatcher.source_from_retrieval_receipt(
+                pending, requester_user_id="owner", ledger=ledger
+            )
+        assert len(ledger) == 1
+
+
+def test_concurrent_consumers_can_project_a_receipt_exactly_once() -> None:
+    dispatcher, provider = _search_dispatcher()
+    receipt = _receipt(dispatcher, provider)
+    start = Barrier(8, timeout=10)
+
+    def consume(ledger):
+        start.wait()
+        try:
+            source = dispatcher.source_from_retrieval_receipt(receipt, ledger=ledger)
+        except ValueError as exc:
+            assert "canonical retrieval receipt" in str(exc)
+            assert len(ledger) == 0
+            return False
+        assert ledger.resolve(source.source_id) is source
+        return True
+
+    ledgers = [EvidenceLedger(requester_user_id=None) for _ in range(start.parties)]
+    with ThreadPoolExecutor(max_workers=start.parties) as pool:
+        assert sum(pool.map(consume, ledgers)) == 1
+    assert sum(map(len, ledgers)) == 1
+    with pytest.raises(ValueError, match="canonical retrieval receipt"):
+        _project(dispatcher, receipt)
+
+
+def test_concurrent_issuance_and_eviction_keep_exact_bound() -> None:
+    from rex.tools.dispatcher import _MAX_OUTSTANDING_RECEIPTS
+
+    dispatcher, provider = _search_dispatcher()
+    oldest = _receipt(dispatcher, provider)
+    start = Barrier(8, timeout=10)
+
+    def issue_batch(worker):
+        start.wait()
+        batch = []
+        for number in range(_MAX_OUTSTANDING_RECEIPTS // start.parties + 1):
+            result = dispatcher.dispatch(
+                "web_search", {"transcript": "weather"}, {"request_id": f"{worker}-{number}"}
+            )
+            assert result.retrieval_receipt is not None
+            batch.append(result.retrieval_receipt)
+        return batch
+
+    # Install the synthetic provider once, outside all worker threads.
+    with patch.dict(sys.modules, {"plugins.web_search": provider}):
+        with ThreadPoolExecutor(max_workers=start.parties) as pool:
+            batches = list(pool.map(issue_batch, range(start.parties)))
+    newest = _receipt(dispatcher, provider)
+    with pytest.raises(ValueError, match="canonical retrieval receipt"):
+        _project(dispatcher, oldest)
+    assert _project(dispatcher, newest).title == "Observation"
+    retained = 1
+    for batch in batches:
+        for receipt in batch:
+            try:
+                source = dispatcher.source_from_retrieval_receipt(
+                    receipt, ledger=EvidenceLedger(requester_user_id=None)
+                )
+            except ValueError as exc:
+                assert "canonical retrieval receipt" in str(exc)
+            else:
+                assert source.title == "Observation"
+                retained += 1
+    assert retained == _MAX_OUTSTANDING_RECEIPTS
+
+
 def test_outstanding_receipts_are_bounded_and_oldest_expire() -> None:
     from rex.tools.dispatcher import _MAX_OUTSTANDING_RECEIPTS
 
     dispatcher, provider = _search_dispatcher()
     oldest = _receipt(dispatcher, provider)
-    newest = oldest
-    for _ in range(_MAX_OUTSTANDING_RECEIPTS):
+    first_retained = _receipt(dispatcher, provider)
+    newest = first_retained
+    for _ in range(_MAX_OUTSTANDING_RECEIPTS - 1):
         newest = _receipt(dispatcher, provider)
-    assert len(dispatcher._canonical_retrieval_receipts) == _MAX_OUTSTANDING_RECEIPTS
+    assert not hasattr(dispatcher, "_canonical_retrieval_receipts")
     with pytest.raises(ValueError, match="canonical retrieval receipt"):
         dispatcher.source_from_retrieval_receipt(
             oldest, requester_user_id=None, ledger=EvidenceLedger(requester_user_id=None)
         )
-    dispatcher.source_from_retrieval_receipt(
-        newest, requester_user_id=None, ledger=EvidenceLedger(requester_user_id=None)
-    )
+    for receipt in (first_retained, newest):
+        dispatcher.source_from_retrieval_receipt(
+            receipt, requester_user_id=None, ledger=EvidenceLedger(requester_user_id=None)
+        )
 
 
 def test_ledger_is_bounded_and_rejects_foreign_private_records() -> None:

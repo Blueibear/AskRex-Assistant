@@ -94,6 +94,70 @@ def test_locked_definition_check_does_not_open_after_path_validation_retires_acc
     assert opened == []
 
 
+@pytest.mark.parametrize("record_state", ["valid", "missing", "unreadable"])
+def test_definition_read_withholds_result_when_access_ends_during_read(
+    tmp_path, monkeypatch, definition, record_state
+):
+    store = AgentDefinitionStore(users_data_dir=tmp_path)
+    target = store.path_for(OWNER, definition.agent_id)
+    if record_state != "missing":
+        store.save(definition, actor_user_id=OWNER)
+    if record_state == "unreadable":
+        target.write_text("invalid json", encoding="utf-8")
+    read_text = Path.read_text
+    access_current = True
+
+    def retire_access(path, *args, **kwargs):
+        nonlocal access_current
+        if path == target:
+            access_current = False
+        return read_text(path, *args, **kwargs)
+
+    def require_current_access():
+        if not access_current:
+            raise PermissionError("agent access ended")
+
+    monkeypatch.setattr(Path, "read_text", retire_access)
+    with pytest.raises(PermissionError, match="agent access ended"):
+        store.get(
+            OWNER,
+            definition.agent_id,
+            actor_user_id=OWNER,
+            require_current_access=require_current_access,
+        )
+
+
+def test_monitor_binding_rejects_replacement_during_final_authority_check(tmp_path, definition):
+    store = AgentDefinitionStore(users_data_dir=tmp_path)
+    active = store.save(
+        replace(definition, lifecycle_status=AgentLifecycle.ACTIVE), actor_user_id=OWNER
+    )
+    revision = definition_revision(active)
+    check_count = 0
+
+    def authorize():
+        nonlocal check_count
+        check_count += 1
+        if check_count == 3:
+            store.restrict_definition(
+                active,
+                actor_user_id=OWNER,
+                confirmed_revision=revision,
+                target_status=AgentLifecycle.PAUSED,
+                authorize=lambda: True,
+            )
+        return True
+
+    with pytest.raises(AgentDraftConflictError, match="monitor definition changed"):
+        store.require_active_revision(
+            active.agent_id,
+            actor_user_id=OWNER,
+            workspace_scope=active.workspace_scope,
+            expected_revision=revision,
+            authorize=authorize,
+        )
+
+
 @pytest.mark.parametrize(
     ("field", "bad_value"),
     [("schema_version", True), ("schema_version", 1.0), ("lifecycle_status", "unknown-stage")],

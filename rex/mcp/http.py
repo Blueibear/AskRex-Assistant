@@ -11,6 +11,7 @@ import re
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from io import BytesIO
 from typing import Any
 
@@ -30,6 +31,7 @@ from .stdio import (
 from .wire import CLIENT_INFO, MODERN_VERSION, decode_message, modern_params
 
 _LEGACY_HTTP_VERSION = "2025-11-25"
+_MAX_CATALOG_RESUMES = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,15 +40,24 @@ class HttpReply:
     content_type: str
     body: bytes
     session_id: str | None = None
+    complete: bool = True
 
 
 # Endpoint, headers, body, timeout in seconds, maximum response bytes.
 HttpExchange = Callable[[str, dict[str, str], bytes, float, int], HttpReply]
+HttpResume = Callable[[str, dict[str, str], float, int], HttpReply]
 HttpSessionClose = Callable[[str, dict[str, str], float], None]
 
 
-def _sse_events(body: bytes) -> Iterator[bytes]:
+@dataclass(slots=True)
+class _StreamPosition:
+    event_id: str | None = None
+    retry_ms: int = 0
+
+
+def _sse_events(body: bytes, position: _StreamPosition | None) -> Iterator[bytes]:
     data: list[bytes] = []
+    event_id: bytes | None = None
     normalized = body.removeprefix(b"\xef\xbb\xbf").replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     for raw_line in BytesIO(normalized):
         if not raw_line.endswith(b"\n"):
@@ -54,22 +65,45 @@ def _sse_events(body: bytes) -> Iterator[bytes]:
         line = raw_line[:-1]
         if not line:
             if data:
+                if position is not None:
+                    # Resume from the last complete event only. An untracked
+                    # event or an unsafe header value cannot be a cursor.
+                    position.event_id = (
+                        event_id.decode("ascii")
+                        if event_id is not None and re.fullmatch(rb"[\x21-\x7e]{1,256}", event_id)
+                        else None
+                    )
                 yield b"\n".join(data)
                 data.clear()
+            event_id = None
             continue
         field, _, value = line.partition(b":")
+        value = value.removeprefix(b" ")
         if field == b"data":
-            data.append(value.removeprefix(b" "))
+            data.append(value)
+        elif position is not None and field == b"id":
+            event_id = value
+        elif position is not None and field == b"retry" and value.isdigit():
+            # Even the maximum draft deadline is far below this cap. Treat
+            # larger values as beyond the deadline without parsing a huge int.
+            delay = value.lstrip(b"0") or b"0"
+            position.retry_ms = int(delay) if len(delay) <= 9 else 1_000_000_000
 
 
-def _catalog_result(reply: HttpReply, request_id: int) -> dict[str, Any]:
+def _catalog_result(
+    reply: HttpReply, request_id: int, *, position: _StreamPosition | None = None
+) -> dict[str, Any] | None:
     if reply.status != 200:
         raise McpProtocolError("MCP HTTP catalog request was refused")
     media_type = reply.content_type.partition(";")[0].strip().lower()
     if media_type not in {"application/json", "text/event-stream"}:
         raise McpProtocolError("Unsupported MCP HTTP response type")
     is_stream = media_type == "text/event-stream"
-    frames = _sse_events(reply.body) if is_stream else iter((reply.body,))
+    if not reply.complete and (position is None or not is_stream):
+        raise McpProtocolError("MCP HTTP catalog body ended prematurely")
+    if position is not None:
+        position.event_id = None
+    frames = _sse_events(reply.body, position) if is_stream else iter((reply.body,))
     matched_result: dict[str, Any] | None = None
     for frame in frames:
         if is_stream and not frame:
@@ -97,13 +131,16 @@ def _catalog_result(reply: HttpReply, request_id: int) -> dict[str, Any]:
         if matched_result is not None:
             raise McpProtocolError("MCP HTTP stream repeated the catalog response")
         matched_result = result
-    if matched_result is None:
+    if not reply.complete and matched_result is not None:
+        # An incomplete reply can supply a resume cursor only. The missing
+        # bytes might otherwise hide a contradictory terminal frame.
+        raise McpProtocolError("MCP HTTP catalog body ended prematurely")
+    if matched_result is None and (position is None or position.event_id is None):
         raise McpProtocolError("MCP HTTP stream ended before the catalog response")
     return matched_result
 
 
-def _legacy_session(reply: HttpReply) -> tuple[dict[str, Any], str, str | None]:
-    result = _catalog_result(reply, 0)
+def _legacy_session(result: dict[str, Any], session_id: str | None) -> tuple[str, str | None]:
     version = result.get("protocolVersion")
     if (
         not isinstance(version, str)
@@ -111,12 +148,21 @@ def _legacy_session(reply: HttpReply) -> tuple[dict[str, Any], str, str | None]:
         or version == MODERN_VERSION
     ):
         raise McpProtocolError("MCP HTTP server selected an unsupported protocol")
-    session_id = reply.session_id
     if session_id is not None and (
         not isinstance(session_id, str) or not re.fullmatch(r"[\x21-\x7e]{1,256}", session_id)
     ):
         raise McpProtocolError("MCP HTTP server returned an invalid session identifier")
-    return result, version, session_id
+    return version, session_id
+
+
+def _catalog_collections(result: dict[str, Any]) -> tuple[str, ...]:
+    capabilities = result.get("capabilities")
+    if not isinstance(capabilities, dict):
+        raise McpProtocolError("MCP HTTP server returned invalid catalog capabilities")
+    collections = tuple(name for name in ("tools", "resources", "prompts") if name in capabilities)
+    if any(not isinstance(capabilities[name], dict) for name in collections):
+        raise McpProtocolError("MCP HTTP server did not negotiate a valid catalog")
+    return collections
 
 
 def discover_http_catalog(
@@ -126,6 +172,7 @@ def discover_http_catalog(
     cancelled: Callable[[], bool] | None = None,
     legacy: bool = False,
     close_session: HttpSessionClose | None = None,
+    resume_exchange: HttpResume | None = None,
     deadline_monotonic: float | None = None,
 ) -> McpSnapshot:
     """Discover a catalog through the selected profile with one deadline and byte budget."""
@@ -150,22 +197,25 @@ def discover_http_catalog(
 
     headers = {
         "MCP-Protocol-Version": MODERN_VERSION,
-        "Mcp-Method": "tools/list",
         "Accept": "application/json, text/event-stream",
         "Content-Type": "application/json",
     }
     budget = MAX_TOOL_CATALOG_BYTES
     session_id: str | None = None
 
-    def post(message: dict[str, Any], *, initialize: bool = False) -> HttpReply:
+    def request(
+        send: Callable[[float, int], HttpReply],
+        *,
+        limit: int = definition.max_message_bytes,
+        initialize: bool = False,
+    ) -> HttpReply:
         nonlocal budget
-        body = json.dumps(message, separators=(",", ":")).encode("utf-8")
-        limit = min(definition.max_message_bytes, budget)
-        if len(body) > definition.max_message_bytes or limit <= 0:
+        limit = min(limit, budget)
+        if limit <= 0:
             raise McpProtocolError("MCP HTTP catalog exceeds its byte limit")
         timeout = remaining()
         try:
-            reply = exchange(endpoint, headers.copy(), body, timeout, limit)
+            reply = send(timeout, limit)
         except TimeoutError:
             remaining()
             raise McpTimeoutError("MCP HTTP catalog exchange timed out") from None
@@ -183,15 +233,90 @@ def discover_http_catalog(
             raise McpProtocolError("MCP HTTP session identity changed unexpectedly")
         return reply
 
+    def post(message: dict[str, Any], *, initialize: bool = False) -> HttpReply:
+        body = json.dumps(message, separators=(",", ":")).encode("utf-8")
+        if len(body) > definition.max_message_bytes:
+            raise McpProtocolError("MCP HTTP catalog exceeds its byte limit")
+        request_headers = headers.copy()
+        if not legacy:
+            request_headers["Mcp-Method"] = message["method"]
+        return request(
+            lambda timeout, limit: exchange(endpoint, request_headers, body, timeout, limit),
+            initialize=initialize,
+        )
+
+    resumes_left = _MAX_CATALOG_RESUMES
+
+    def read_result(reply: HttpReply, request_id: int, *, allow_resume: bool) -> dict[str, Any]:
+        nonlocal resumes_left
+        resume = resume_exchange if allow_resume else None
+        position = _StreamPosition() if resume is not None else None
+        response_budget = definition.max_message_bytes - len(reply.body)
+        result = _catalog_result(reply, request_id, position=position)
+        resumed_ids: set[str] = set()
+        while result is None:
+            assert resume is not None and position is not None and position.event_id is not None
+            event_id = position.event_id
+            if resumes_left == 0 or event_id in resumed_ids:
+                raise McpProtocolError("MCP HTTP catalog resumption did not make progress")
+            resumed_ids.add(event_id)
+            resumes_left -= 1
+            delay = position.retry_ms / 1000
+            if delay >= remaining():
+                raise McpTimeoutError("MCP HTTP catalog retry exceeds its deadline")
+            retry_at = time.monotonic() + delay
+            while (wait := retry_at - time.monotonic()) > 0:
+                time.sleep(min(wait, remaining(), 0.1))
+            resume_headers = {**headers, "Accept": "text/event-stream", "Last-Event-ID": event_id}
+            resume_headers.pop("Content-Type")
+            reply = request(partial(resume, endpoint, resume_headers), limit=response_budget)
+            if reply.content_type.partition(";")[0].strip().lower() != "text/event-stream":
+                raise McpProtocolError("MCP HTTP resumption did not return an SSE stream")
+            response_budget -= len(reply.body)
+            result = _catalog_result(reply, request_id, position=position)
+        if (
+            resumed_ids
+            and request_id == 0
+            and result.get("protocolVersion") != _LEGACY_HTTP_VERSION
+        ):
+            raise McpProtocolError("MCP HTTP resumed initialization selected a different protocol")
+        if not legacy and result.get("resultType") != "complete":
+            raise McpProtocolError("MCP HTTP server did not return a complete catalog result")
+        return result
+
     version = MODERN_VERSION
-    tools: list[dict[str, Any]] = []
-    seen_cursors: set[str] = set()
-    params: dict[str, Any] = {}
+    request_id = 0
+    entry_count = 0
+
+    def list_catalog(collection: str) -> list[dict[str, Any]]:
+        nonlocal request_id, entry_count
+        entries: list[dict[str, Any]] = []
+        seen_cursors: set[str] = set()
+        params: dict[str, Any] = {}
+        for _ in range(MAX_TOOL_PAGES):
+            request_id += 1
+            reply = post(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": f"{collection}/list",
+                    "params": params if legacy else modern_params(params),
+                }
+            )
+            result = read_result(reply, request_id, allow_resume=version == _LEGACY_HTTP_VERSION)
+            page, cursor = _catalog_page(result, collection, entry_count, seen_cursors)
+            entries.extend(page)
+            entry_count += len(page)
+            if cursor is None:
+                return entries
+            seen_cursors.add(cursor)
+            params = {"cursor": cursor}
+        raise McpProtocolError("MCP HTTP catalog did not finish within the page limit")
+
     try:
         if legacy:
             if close_session is None:
                 raise ValueError("A session close operation is required for legacy MCP HTTP")
-            headers.pop("Mcp-Method")
             headers["MCP-Protocol-Version"] = _LEGACY_HTTP_VERSION
             reply = post(
                 {
@@ -207,7 +332,10 @@ def discover_http_catalog(
                 initialize=True,
             )
             try:
-                result, version, session_id = _legacy_session(reply)
+                # A session header cannot be used until the matching InitializeResult.
+                # Only a stateless stream can be resumed before that result arrives.
+                initialized = read_result(reply, 0, allow_resume=reply.session_id is None)
+                version, session_id = _legacy_session(initialized, reply.session_id)
             except McpProtocolError:
                 remaining()
                 raise
@@ -215,42 +343,50 @@ def discover_http_catalog(
             if session_id is not None:
                 headers["Mcp-Session-Id"] = session_id
             remaining()
-            capabilities = result.get("capabilities")
-            info = result.get("serverInfo")
-            if (
-                not isinstance(info, dict)
-                or any(
-                    not isinstance(info.get(key), str) or not info[key].strip()
-                    for key in ("name", "version")
-                )
-                or not isinstance(capabilities, dict)
-                or not isinstance(capabilities.get("tools"), dict)
+            info = initialized.get("serverInfo")
+            if not isinstance(info, dict) or any(
+                not isinstance(info.get(key), str) or not info[key].strip()
+                for key in ("name", "version")
             ):
-                raise McpProtocolError("MCP HTTP server did not negotiate a tools catalog")
+                raise McpProtocolError("MCP HTTP server returned invalid catalog capabilities")
+            collections = _catalog_collections(initialized)
+            if not collections:
+                raise McpProtocolError("MCP HTTP server did not negotiate a valid catalog")
             reply = post({"jsonrpc": "2.0", "method": "notifications/initialized"})
             if reply.status != 202 or reply.body:
                 raise McpProtocolError("MCP HTTP initialized notification was refused")
-
-        for request_id in range(1, MAX_TOOL_PAGES + 1):
+        else:
             reply = post(
                 {
                     "jsonrpc": "2.0",
-                    "id": request_id,
-                    "method": "tools/list",
-                    "params": params if legacy else modern_params(params),
+                    "id": 0,
+                    "method": "server/discover",
+                    "params": modern_params({}),
                 }
             )
-            result = _catalog_result(reply, request_id)
-            page, cursor = _catalog_page(result, len(tools), seen_cursors)
-            tools.extend(page)
-            if cursor is None:
-                snapshot = build_snapshot(definition, version, tools)
-                remaining()
-                break
-            seen_cursors.add(cursor)
-            params = {"cursor": cursor}
-        else:
-            raise McpProtocolError("MCP HTTP catalog did not finish within the page limit")
+            discovered = read_result(reply, 0, allow_resume=False)
+            versions = discovered.get("supportedVersions")
+            if (
+                not isinstance(versions, list)
+                or not all(
+                    isinstance(item, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", item)
+                    for item in versions
+                )
+                or len(set(versions)) != len(versions)
+                or MODERN_VERSION not in versions
+            ):
+                raise McpProtocolError("MCP HTTP server did not advertise the selected protocol")
+            collections = _catalog_collections(discovered)
+
+        pages = {collection: list_catalog(collection) for collection in collections}
+        snapshot = build_snapshot(
+            definition,
+            version,
+            pages.get("tools", ()),
+            raw_resources=pages.get("resources"),
+            raw_prompts=pages.get("prompts"),
+        )
+        remaining()
     finally:
         # A cancelled catalog cannot publish a result, but its established
         # session can still be closed inside the original deadline.
@@ -265,16 +401,16 @@ def discover_http_catalog(
 
 
 def _catalog_page(
-    result: dict[str, Any], tool_count: int, seen_cursors: set[str]
+    result: dict[str, Any], collection: str, entry_count: int, seen_cursors: set[str]
 ) -> tuple[list[dict[str, Any]], str | None]:
-    page = result.get("tools")
+    page = result.get(collection)
     if not isinstance(page, list) or not all(isinstance(item, dict) for item in page):
-        raise McpProtocolError("MCP HTTP tools/list result is invalid")
-    if tool_count + len(page) > MAX_TOOLS:
-        raise McpProtocolError("MCP HTTP server declared too many tools")
+        raise McpProtocolError(f"MCP HTTP {collection}/list result is invalid")
+    if entry_count + len(page) > MAX_TOOLS:
+        raise McpProtocolError("MCP HTTP server declared too many catalog entries")
     if "nextCursor" not in result:
         return page, None
     cursor = result["nextCursor"]
     if not isinstance(cursor, str) or not 0 < len(cursor) <= 512 or cursor in seen_cursors:
-        raise McpProtocolError("MCP HTTP tools/list cursor is invalid")
+        raise McpProtocolError(f"MCP HTTP {collection}/list cursor is invalid")
     return page, cursor

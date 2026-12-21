@@ -1,5 +1,5 @@
 import { basename, dirname, join } from 'path'
-import { existsSync } from 'fs'
+import { statSync } from 'fs'
 import type { Settings, VoiceSettings, WakeWordBackend, WakeWordStatus } from '../types/ipc'
 import { getConfigDir, readRexConfig } from './configStore'
 
@@ -41,8 +41,10 @@ export function defaultCustomWakeWordAssetPath(
     : join(baseDir, 'embedding.pt')
 }
 
-export function buildVoiceSettings(raw: Settings = {}): VoiceSettings {
-  const rexConfig = readRexConfig()
+export function buildVoiceSettings(
+  raw: Settings = {},
+  rexConfig = readRexConfig()
+): VoiceSettings {
   const models =
     rexConfig.models && typeof rexConfig.models === 'object'
       ? (rexConfig.models as Record<string, unknown>)
@@ -207,26 +209,30 @@ export function buildWakeWordStatus(raw: Settings = {}): WakeWordStatus {
       fallbackEnabled,
       fallbackKeyword,
       assetKind: 'builtin',
-      assetPath: '',
       assetExists: false,
-      fallbackActive: false,
       status: 'built_in',
-      statusLabel: 'Built-in wake path active',
-      detail: 'Built-in openWakeWord is configured. No custom asset file is required.'
+      statusLabel: 'Built-in wake word configured',
+      detail: 'Detector availability is checked when listening starts.'
     }
   }
 
   const configuredPhrase = voice.wakeWordPhrase.trim() || 'hey rex'
+  const explicitModelPath = voice.wakeWordModelPath.trim()
   const assetPath =
     voice.wakeWordBackend === 'custom_onnx'
-      ? voice.wakeWordModelPath.trim() || defaultCustomWakeWordAssetPath('custom_onnx', configuredPhrase)
+      ? explicitModelPath || defaultCustomWakeWordAssetPath('custom_onnx', configuredPhrase)
       : voice.wakeWordEmbeddingPath.trim()
         || defaultCustomWakeWordAssetPath(
           'custom_embedding',
           voice.customWakeWordId.trim() || configuredPhrase
         )
-  const assetExists = existsSync(assetPath)
-  const fallbackActive = fallbackEnabled && !assetExists
+  let assetExists = false
+  try {
+    assetExists = statSync(assetPath, { throwIfNoEntry: false })?.isFile() ?? false
+  } catch {
+    // Report an unavailable asset without exposing filesystem error details.
+  }
+  const requiresOnnxFile = voice.wakeWordBackend === 'custom_onnx' && Boolean(explicitModelPath)
 
   return {
     requestedBackend: voice.wakeWordBackend,
@@ -234,17 +240,17 @@ export function buildWakeWordStatus(raw: Settings = {}): WakeWordStatus {
     fallbackEnabled,
     fallbackKeyword,
     assetKind: voice.wakeWordBackend === 'custom_onnx' ? 'onnx' : 'embedding',
-    assetPath,
     assetExists,
-    fallbackActive,
     status: assetExists ? 'asset_ready' : 'missing_asset',
     statusLabel: assetExists
       ? `${voice.wakeWordBackend === 'custom_onnx' ? 'Custom ONNX' : 'Custom embedding'} asset found`
-      : 'Custom asset missing',
+      : 'Custom asset unavailable',
     detail: assetExists
       ? 'Asset file is present. Runtime validation happens when the voice loop starts.'
-      : fallbackEnabled
-        ? `Missing asset file. Built-in fallback '${fallbackKeyword}' will be used until this asset is added.`
-        : 'Missing asset file. Voice startup will fail until a valid custom asset is added.'
+      : requiresOnnxFile
+        ? 'Choose an existing ONNX model file or select a built-in wake word before starting voice.'
+        : fallbackEnabled
+          ? 'The custom asset is unavailable. Startup can try the configured built-in fallback.'
+          : 'Add a valid custom asset or select a built-in wake word before starting voice.'
   }
 }

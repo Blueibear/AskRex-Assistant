@@ -9,6 +9,7 @@ import pytest
 
 from rex.actions.dispatcher import ActionResult
 from rex.assistant import Assistant
+from rex.context.builder import ContextPackage
 from rex.intent.router import IntentResult
 from rex.response.builder import FinalResponse
 from rex.runtime.events import EventKind
@@ -47,8 +48,8 @@ def _assistant() -> Assistant:
     assistant._llm = MagicMock()
     assistant._llm.model_name = "test-model"
     assistant._context_builder = MagicMock()
-    assistant._context_builder.build.return_value = SimpleNamespace(
-        messages=[], prompt="prompt", system_prompt="system"
+    assistant._context_builder.build.return_value = ContextPackage(
+        prompt="prompt", system_prompt="system"
     )
     assistant._response_builder = MagicMock()
     assistant._response_builder.check_cache.return_value = None

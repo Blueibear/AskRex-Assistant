@@ -94,6 +94,30 @@ def test_openwakeword_invalid_keyword_falls_back_to_hey_jarvis(monkeypatch, capl
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "keyword, fallback_reason",
+    [("private phrase", "builtin_keyword_unavailable"), (None, None), ("hey jarvis", None)],
+)
+def test_builtin_listener_reports_only_actual_substitution(monkeypatch, keyword, fallback_reason):
+    _install_dummy_openwakeword(monkeypatch, ["hey_jarvis"])
+    monkeypatch.setattr(wake_utils, "_ensure_builtin_keyword_resources", lambda *_: None)
+    events = []
+    wake_listener.build_default_detector(
+        sample_rate=16000,
+        chunk_duration=1.0,
+        backend="openwakeword",
+        keyword=keyword,
+        event_callback=events.append,
+    )
+    assert events[-1]["extra"] == {
+        "event": "wakeword_detector_selected",
+        "backend": "openwakeword",
+        "fallback_reason": fallback_reason,
+    }
+    assert "private phrase" not in repr(events)
+
+
+@pytest.mark.unit
 def test_openwakeword_invalid_keyword_falls_back_to_first_available(monkeypatch):
     models = {
         "alexa": {"model_path": "alexa.tflite", "download_url": "http://example.com/alexa.zip"},
@@ -297,7 +321,7 @@ def test_load_custom_embedding_selection_falls_back_to_builtin_when_asset_missin
     monkeypatch.setattr(
         wake_utils,
         "_load_builtin_openwakeword_model",
-        lambda **kwargs: ("builtin-model", "hey jarvis"),
+        lambda **kwargs: ("builtin-model", "hey jarvis", False),
     )
 
     model, selection = wake_utils.load_wakeword_model_with_metadata(

@@ -84,7 +84,10 @@ def _handle_location_share(
 
 
 def _handle_upload_policy(
-    payload: Mapping[str, Any], service: ContextPrivacyService, user_id: str
+    payload: Mapping[str, Any],
+    service: ContextPrivacyService,
+    user_id: str,
+    check_owner: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     doc_id = payload.get("doc_id")
     audience = payload.get("audience_scope")
@@ -98,6 +101,7 @@ def _handle_upload_policy(
         audience_scope=audience,
         context_enabled=_bool(payload, "context_enabled"),
         actor_user_id=user_id,
+        check_owner=check_owner,
     )
     return {"ok": True, "upload": upload}
 
@@ -156,7 +160,10 @@ def _handle_contextual_daily_limit(
 
 
 def _handle_dreaming_reset(
-    service: ContextPrivacyService, user_id: str, check_owner: Callable[[], None] | None
+    _payload: Mapping[str, Any],
+    service: ContextPrivacyService,
+    user_id: str,
+    check_owner: Callable[[], None] | None,
 ) -> dict[str, Any]:
     service.reset_dreaming_checkpoint(
         owner_user_id=user_id, actor_user_id=user_id, check_owner=check_owner
@@ -170,7 +177,6 @@ _COMMAND_HANDLERS: dict[str, _CommandHandler] = {
     "set_source_context": _handle_source_context,
     "set_location_assist": _handle_location_assist,
     "set_location_share": _handle_location_share,
-    "update_upload_policy": _handle_upload_policy,
     "set_proactive_assistance": _handle_proactive_assistance,
     "set_contextual_daily_limit": _handle_contextual_daily_limit,
     "set_commute_destination_consent": _handle_commute_destination_consent,
@@ -201,7 +207,7 @@ def handle_context_policy_request(
         command = payload.get("command")
         if not isinstance(command, str) or not command:
             raise ValueError("command is required")
-        if command in {"set_dreaming_consent", "reset_dreaming_checkpoint"}:
+        if command in {"set_dreaming_consent", "reset_dreaming_checkpoint", "update_upload_policy"}:
             check_owner = None
             if bound_user_id is None:
                 epoch = payload.get("selection_epoch")
@@ -216,11 +222,12 @@ def handle_context_policy_request(
                 check_owner = require_current_owner
                 check_owner()
             active_service = service or get_context_privacy_service()
-            body = (
-                _handle_dreaming_consent(payload, active_service, user_id, check_owner)
-                if command == "set_dreaming_consent"
-                else _handle_dreaming_reset(active_service, user_id, check_owner)
-            )
+            owner_handlers = {
+                "set_dreaming_consent": _handle_dreaming_consent,
+                "reset_dreaming_checkpoint": _handle_dreaming_reset,
+                "update_upload_policy": _handle_upload_policy,
+            }
+            body = owner_handlers[command](payload, active_service, user_id, check_owner)
             if check_owner is not None:
                 check_owner()
             return body, 0

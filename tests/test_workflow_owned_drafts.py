@@ -505,6 +505,28 @@ def test_desktop_light_schedule_status_follows_exact_consent(reviewed_light_sche
     assert scheduler.get_job(job.job_id) == job
 
 
+def test_desktop_light_schedule_readback_skips_missed_slot(reviewed_light_schedule, monkeypatch):
+    clock, authority, scheduler, binding, grant = reviewed_light_schedule
+    job = _register_light(reviewed_light_schedule)
+    restored = Scheduler(scheduler.jobs_file, now_func=lambda: clock[0])
+    monkeypatch.setattr("rex.scheduler.get_scheduler", lambda: restored)
+    monkeypatch.setattr("rex.proactivity.unattended.UnattendedAuthority", lambda: authority)
+    monkeypatch.setattr(rex_tasks_bridge, "_utc_now", lambda: clock[0])
+
+    def listed():
+        return rex_tasks_bridge._handle_list("alice")["tasks"][0]
+
+    clock[0] = binding.first_run + timedelta(seconds=59)
+    assert listed()["nextRun"] == "Overdue"
+    clock[0] = binding.first_run + timedelta(minutes=1)
+    assert listed()["nextRun"] == "In 59 min"
+    clock[0] = grant.expires_at - timedelta(minutes=30)
+    assert listed()["status"] == "paused"
+    assert listed()["nextRun"] == ""
+    assert rex_tasks_bridge._handle_list("bob")["tasks"] == []
+    assert restored.get_job(job.job_id) == job
+
+
 def test_desktop_light_schedule_status_follows_current_review(
     reviewed_light_schedule, monkeypatch, change_light_capability
 ):
@@ -522,7 +544,7 @@ def test_desktop_light_schedule_status_follows_current_review(
 
 
 def test_light_task_status_reads_one_owner_snapshot(reviewed_light_schedule, monkeypatch):
-    _, authority, scheduler, binding, _ = reviewed_light_schedule
+    clock, authority, scheduler, binding, _ = reviewed_light_schedule
     authorized = _register_light(reviewed_light_schedule)
     separate = authority.grant_scheduled_light(
         owner_user_id="alice",
@@ -547,8 +569,11 @@ def test_light_task_status_reads_one_owner_snapshot(reviewed_light_schedule, mon
     monkeypatch.setattr(authority._store, "load", read)
     monkeypatch.setattr("rex.proactivity.unattended.UnattendedAuthority", lambda: authority)
     jobs = [authorized, mismatched]
-    assert list(task_schedule_statuses("bob", jobs)) == []
-    assert list(task_schedule_statuses("alice", jobs)) == [(authorized, True), (mismatched, False)]
+    assert list(task_schedule_statuses("bob", jobs, now=clock[0])) == []
+    assert list(task_schedule_statuses("alice", jobs, now=clock[0])) == [
+        (authorized, True),
+        (mismatched, False),
+    ]
     assert reads == ["alice"]
 
 
@@ -652,6 +677,8 @@ def test_scheduled_light_does_not_claim_during_quiet_hours(reviewed_light_schedu
         "connection_before_write",
         "connection_during_read",
         "permission_during_connection_read",
+        "pause_during_connection_read",
+        "grant_during_connection_read",
     ],
 )
 def test_scheduled_light_rechecks_claim_and_authority_at_write_and_readback(
@@ -662,12 +689,23 @@ def test_scheduled_light_rechecks_claim_and_authority_at_write_and_readback(
     draft, _ = approved_light
     connection = ["b" * 64 if change == "connection_at_admission" else binding.connection_digest]
     connection_checks = 0
+    provider_opened = False
+    provider_connection_checks = 0
 
     def current_connection():
-        nonlocal connection_checks
+        nonlocal connection_checks, provider_connection_checks
         connection_checks += 1
         if change == "permission_during_connection_read" and connection_checks == 3:
             revoke_permission("alice", Permission.ha_control)
+        if provider_opened:
+            provider_connection_checks += 1
+            if provider_connection_checks == 2:
+                if change == "pause_during_connection_read":
+                    scheduler.update_job(job.job_id, enabled=False)
+                if change == "grant_during_connection_read":
+                    authority.revoke(
+                        owner_user_id="alice", actor_user_id="alice", grant_id=grant.grant_id
+                    )
         return connection[0]
 
     class Light(_LightClient):
@@ -681,6 +719,8 @@ def test_scheduled_light_rechecks_claim_and_authority_at_write_and_readback(
     client = Light("off" if change == "unverified" else "on")
 
     def service(owner, digest):
+        nonlocal provider_opened
+        provider_opened = True
         assert owner == "alice"
         assert digest == _home_connection_digest()
         if change == "connection_before_write":

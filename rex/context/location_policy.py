@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -18,6 +16,7 @@ from rex.context.source_policy import (
     ContextSourceType,
     DisclosurePolicy,
 )
+from rex.file_transactions import atomic_write_text
 from rex.identity import validate_user_id
 from rex.runtime_paths import user_data_path
 
@@ -101,30 +100,6 @@ def _lock_for(path: Path) -> threading.RLock:
         return lock
 
 
-def _atomic_write(path: Path, payload: dict[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            temporary = Path(handle.name)
-            json.dump(payload, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        temporary = None
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-
 class LocationGrantStore:
     """Persist owner-controlled assistance and recipient-specific share grants."""
 
@@ -168,7 +143,7 @@ class LocationGrantStore:
             shared_with=tuple(payload["shared_with"]),
         )
 
-    def _write(self, grants: LocationGrants) -> None:
+    def _write(self, grants: LocationGrants, *, check_owner: Callable[[], None] | None) -> None:
         payload: dict[str, object] = {
             "version": _SCHEMA_VERSION,
             "owner_user_id": grants.owner_user_id,
@@ -176,7 +151,11 @@ class LocationGrantStore:
             "location_assist": grants.location_assist,
             "shared_with": list(grants.shared_with),
         }
-        _atomic_write(self._path(grants.owner_user_id), payload)
+        atomic_write_text(
+            self._path(grants.owner_user_id),
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            before_replace=check_owner,
+        )
 
     @staticmethod
     def _require_owner(owner_user_id: str, actor_user_id: str) -> str:
@@ -209,6 +188,7 @@ class LocationGrantStore:
         owner_user_id: str,
         enabled: bool,
         actor_user_id: str,
+        check_owner: Callable[[], None] | None = None,
     ) -> LocationGrants:
         """Set private location assistance; only the owner may mutate it."""
         owner = self._require_owner(owner_user_id, actor_user_id)
@@ -216,9 +196,11 @@ class LocationGrantStore:
             raise ValueError("enabled must be boolean")
         path = self._path(owner)
         with _lock_for(path):
+            if check_owner is not None:
+                check_owner()
             current = self._read(owner)
             saved = replace(current, revision=current.revision + 1, location_assist=enabled)
-            self._write(saved)
+            self._write(saved, check_owner=check_owner)
         self._sync_source_policy(saved)
         return saved
 
@@ -229,6 +211,7 @@ class LocationGrantStore:
         recipient_user_id: str,
         enabled: bool,
         actor_user_id: str,
+        check_owner: Callable[[], None] | None = None,
     ) -> LocationGrants:
         """Set one recipient-specific disclosure grant; only the owner may mutate it."""
         owner = self._require_owner(owner_user_id, actor_user_id)
@@ -237,6 +220,8 @@ class LocationGrantStore:
             raise ValueError("enabled must be boolean")
         path = self._path(owner)
         with _lock_for(path):
+            if check_owner is not None:
+                check_owner()
             current = self._read(owner)
             recipients = set(current.shared_with)
             if enabled:
@@ -248,7 +233,7 @@ class LocationGrantStore:
                 revision=current.revision + 1,
                 shared_with=tuple(sorted(recipients)),
             )
-            self._write(saved)
+            self._write(saved, check_owner=check_owner)
         self._sync_source_policy(saved)
         return saved
 

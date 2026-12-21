@@ -5,7 +5,7 @@ import { WaveformVisualizer } from '../components/voice/WaveformVisualizer'
 import { useMicrophoneCapture } from '../components/voice/useMicrophoneCapture'
 import { EmptyState } from '../components/ui/EmptyState'
 import { Tooltip } from '../components/ui/Tooltip'
-import type { ChatStreamCancelHandle, VoiceSettings, VoiceTranscriptEntry } from '../types/ipc'
+import type { ChatStreamCancelHandle, VoiceSettings, VoiceTranscriptEntry, WakeDetectorStatus } from '../types/ipc'
 import { voiceProvider } from '../types/voiceProvider'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -91,6 +91,20 @@ const statusConfig: Record<string, { label: string; color: string }> = {
   processing: { label: 'Processing', color: 'bg-accent/20 text-accent' },
   speaking: { label: 'Speaking', color: 'bg-green-600/20 text-green-400' },
   cooldown: { label: 'Resetting microphone', color: 'bg-accent/20 text-accent' },
+}
+
+const wakeDetectorLabels: Record<WakeDetectorStatus['backend'], string> = {
+  openwakeword: 'Built-in wake word',
+  custom_onnx: 'Custom ONNX wake word',
+  custom_embedding: 'Custom voice embedding',
+}
+
+const wakeFallbackMessages: Record<NonNullable<WakeDetectorStatus['fallbackReason']>, string> = {
+  asset_missing_or_empty: 'The custom wake-word file is missing or empty.',
+  asset_load_failed: 'The custom wake-word file could not be loaded.',
+  asset_unreadable: 'The custom wake-word file could not be accessed. Check file permissions.',
+  custom_model_unreliable: 'The custom detector reported a high score on quiet audio.',
+  builtin_keyword_unavailable: 'The selected built-in phrase was unavailable.',
 }
 
 const WakeWordStatusBadge: React.FC<WakeWordStatusBadgeProps> = ({ isActive, state }) => {
@@ -633,6 +647,7 @@ const MicOffIcon: React.FC = () => (
 
 export function VoicePage(): React.ReactElement {
   const [voiceState, setVoiceState] = useState<VoiceState>('idle')
+  const [wakeDetector, setWakeDetector] = useState<WakeDetectorStatus>()
   const [isActive, setIsActive] = useState(false)
   const [startingWakeMode, setStartingWakeMode] = useState(false)
   const [voiceStatusLabel, setVoiceStatusLabel] = useState<string | null>(null)
@@ -832,10 +847,11 @@ export function VoicePage(): React.ReactElement {
     setTranscripts([])
   }, [])
 
-  const handleVoiceState = useCallback((state: string) => {
+  const handleVoiceState = useCallback((state: string, detector?: WakeDetectorStatus) => {
     if (!isKnownVoiceState(state)) return
 
     setVoiceState(state)
+    setWakeDetector(detector)
     setIsActive(isWakeSessionActive(state))
     setStartingWakeMode(state === 'starting')
 
@@ -851,6 +867,7 @@ export function VoicePage(): React.ReactElement {
 
   const handleVoiceError = useCallback((err: string) => {
     setError(err)
+    setWakeDetector(undefined)
     setVoiceState('idle')
     setIsActive(false)
     setStartingWakeMode(false)
@@ -862,8 +879,12 @@ export function VoicePage(): React.ReactElement {
   }, [])
 
   useEffect(() => {
+    let receivedVoiceState = false
     const cleanup = window.rex.attachVoiceSession(
-      handleVoiceState,
+      (state, detector) => {
+        receivedVoiceState = true
+        handleVoiceState(state, detector)
+      },
       handleVoiceTranscript,
       handleVoiceError,
       handleVoiceStatus
@@ -873,16 +894,16 @@ export function VoicePage(): React.ReactElement {
     void window.rex
       .getStatus()
       .then((result) => {
-        if (cancelled) return
+        if (cancelled || receivedVoiceState) return
         const status = result.status ?? 'idle'
         if (isKnownVoiceState(status)) {
-          handleVoiceState(status)
+          handleVoiceState(status, result.wakeDetector)
         } else {
           handleVoiceState('idle')
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!cancelled && !receivedVoiceState) {
           handleVoiceState('idle')
         }
       })
@@ -900,6 +921,7 @@ export function VoicePage(): React.ReactElement {
       setTranscripts([])
       setStartingWakeMode(true)
       setVoiceState('starting')
+      setWakeDetector(undefined)
       setVoiceStatusLabel('Starting bridge process')
       try {
         const microphoneLabel = selectedMicId
@@ -912,12 +934,10 @@ export function VoicePage(): React.ReactElement {
           handleVoiceStatus,
           microphoneLabel ? { microphoneLabel } : undefined
         )
-        setIsActive(true)
-        setVoiceState('wake_listening')
-        setVoiceStatusLabel('Ready and listening for wake word')
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e))
         setVoiceState('idle')
+        setWakeDetector(undefined)
       } finally {
         setStartingWakeMode(false)
       }
@@ -925,6 +945,7 @@ export function VoicePage(): React.ReactElement {
       await window.rex.stopVoice()
       setIsActive(false)
       setVoiceState('idle')
+      setWakeDetector(undefined)
       setVoiceStatusLabel(null)
     }
   }, [
@@ -988,6 +1009,14 @@ export function VoicePage(): React.ReactElement {
     <div className="flex flex-col items-center justify-start h-full pt-8 gap-6 overflow-y-auto pb-8">
       {/* Wake word status indicator */}
       <WakeWordStatusBadge isActive={isActive} state={voiceState} />
+      {wakeDetector && (isActive || startingWakeMode) && (
+        <p className="text-center text-sm text-text-muted" role="status">
+          {wakeDetectorLabels[wakeDetector.backend]}
+          {wakeDetector.fallbackReason && (
+            <> (fallback). {wakeFallbackMessages[wakeDetector.fallbackReason]} Check Voice settings.</>
+          )}
+        </p>
+      )}
 
       {/* Audio waveform visualization */}
       <WaveformVisualizer state={voiceState} width={320} height={80} />

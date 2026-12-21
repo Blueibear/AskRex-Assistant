@@ -11,10 +11,17 @@ from uuid import UUID
 
 import pytest
 
-from rex.agents.run import WEBHOOK_AGENT_SOURCE, AgentOccurrenceClaimed, AgentRunStore
+from rex.agents.lifecycle import AgentLifecycle
+from rex.agents.run import (
+    WEBHOOK_AGENT_SOURCE,
+    AgentOccurrenceClaimed,
+    AgentRunStatus,
+    AgentRunStore,
+)
 from rex.agents.runtime import AgentMonitorGrantDenied, AgentRuntime
 from rex.agents.store import AgentDefinitionStore, definition_revision
 from rex.credential_vault import generate_credential_ref
+from rex.proactivity import webhook_receiver
 from rex.proactivity.unattended import (
     AgentConsentTarget,
     UnattendedAuthority,
@@ -161,11 +168,66 @@ async def test_receiver_acknowledges_committed_admission_before_turn_finishes(
         read.assert_not_called()
         retire_at_commit = False
         grants.mutate(OWNER, lambda state: replace(state, paused=False))
-        assert await receiver.receive(**request) == 202
-        assert journal.webhook_occurrence_time(occurrence, actor_user_id=OWNER) == NOW
-        await asyncio.wait_for(entered.wait(), timeout=10)
-        assert await receiver.receive(**request) == 503
-        assert not release.is_set()
+        late_request = _request(sender, event_id=str(UUID(int=6)))
+        late_occurrence = _authenticate(late_request, sender)
+        start = journal.start
+
+        def pause_after_first_commit(*args, **kwargs):
+            run = start(*args, **kwargs)
+            grants.mutate(OWNER, lambda state: replace(state, paused=True))
+            return run
+
+        with monkeypatch.context() as retired:
+            retired.setattr(journal, "start", pause_after_first_commit)
+            assert await receiver.receive(**late_request) == 403
+        assert journal.webhook_occurrence_time(late_occurrence, actor_user_id=OWNER) == NOW
+        [(run, _, _, _)] = journal.recent_for_agent(
+            definition.agent_id, actor_user_id=OWNER, workspace_scope=target.workspace_scope
+        )
+        assert run.status is AgentRunStatus.CANCELLED
+        grants.mutate(OWNER, lambda state: replace(state, paused=False))
+        assert await receiver.receive(**late_request) == 202
+        read.assert_not_called()
+
+        slow_request = _request(sender, event_id=str(UUID(int=7)))
+        slow_occurrence = _authenticate(slow_request, sender)
+        admission_clock = Mock(return_value=0)
+
+        def finish_commit_after_deadline(*args, **kwargs):
+            run = start(*args, **kwargs)
+            # Synchronous storage can return after the monotonic deadline
+            # without giving the event loop time to deliver its timeout.
+            admission_clock.return_value = webhook_receiver._ADMISSION_SECONDS * 1_000_000_000
+            return run
+
+        with monkeypatch.context() as slow:
+            slow.setattr(webhook_receiver, "monotonic_ns", admission_clock)
+            slow.setattr(journal, "start", finish_commit_after_deadline)
+            assert await receiver.receive(**slow_request) == 503
+        assert journal.webhook_occurrence_time(slow_occurrence, actor_user_id=OWNER) == NOW
+        recent = journal.recent_for_agent(
+            definition.agent_id, actor_user_id=OWNER, workspace_scope=target.workspace_scope
+        )
+        assert [run.status for run, _, _, _ in recent] == [AgentRunStatus.CANCELLED] * 2
+        assert await receiver.receive(**slow_request) == 202
+        read.assert_not_called()
+
+        admission_clock.return_value = 0
+        with monkeypatch.context() as active:
+            active.setattr(webhook_receiver, "monotonic_ns", admission_clock)
+            assert await receiver.receive(**request) == 202
+            assert journal.webhook_occurrence_time(occurrence, actor_user_id=OWNER) == NOW
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            assert await receiver.receive(**request) == 503
+            admission_clock.return_value = webhook_receiver._ADMISSION_SECONDS * 1_000_000_000
+            running = receiver._active
+            assert running is not None
+            release.set()
+            await running
+        recent = journal.recent_for_agent(
+            definition.agent_id, actor_user_id=OWNER, workspace_scope=target.workspace_scope
+        )
+        assert [run.status for run, _, _, _ in recent].count(AgentRunStatus.COMPLETED) == 1
     finally:
         release.set()
         if receiver._active is not None:
@@ -242,6 +304,23 @@ async def test_receiver_acknowledges_committed_admission_before_turn_finishes(
         credentials.reset_mock()
         assert await receiver.receive(**retry) == 403
         credentials.assert_not_called()
+
+        grants.mutate(OWNER, lambda state: replace(state, paused=False))
+
+        def pause_after_replay_read(*args, **kwargs):
+            original_time = read_occurrence(*args, **kwargs)
+            definitions.restrict_definition(
+                definition,
+                actor_user_id=OWNER,
+                confirmed_revision=target.definition_digest,
+                target_status=AgentLifecycle.PAUSED,
+                authorize=lambda: True,
+            )
+            return original_time
+
+        with monkeypatch.context() as retired:
+            retired.setattr(reopened, "webhook_occurrence_time", pause_after_replay_read)
+            assert await receiver.receive(**retry) == 403
         read.assert_called_once()
         write.assert_not_called()
         for private in (sender.sender_id, sender.credential_ref, KEY.hex(), EVENT):

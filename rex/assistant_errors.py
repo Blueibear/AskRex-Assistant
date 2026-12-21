@@ -22,6 +22,14 @@ class WakeWordError(AssistantError):
     """Raised when wake-word detection fails."""
 
 
+class WakeWordAssetAccessError(WakeWordError):
+    """Raised when a configured wake-word asset cannot be accessed."""
+
+
+class WakeWordInferenceError(WakeWordError):
+    """Raised when the running detector repeatedly fails to process audio."""
+
+
 class SpeechToTextError(AssistantError):
     """Raised when speech-to-text transcription fails."""
 
@@ -71,6 +79,7 @@ __all__ = [
     "ConfigurationError",
     "AudioDeviceError",
     "WakeWordError",
+    "WakeWordAssetAccessError",
     "SpeechToTextError",
     "AudioFormatError",
     "SpeechRecognitionError",

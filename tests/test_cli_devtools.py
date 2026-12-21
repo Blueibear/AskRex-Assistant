@@ -129,6 +129,8 @@ def _gated_github_service():
         RepositoryPolicy,
     )
     from rex.github_service import GitHubService
+    from rex.policy import ActionPolicy
+    from rex.policy_engine import PolicyEngine
 
     grant = GitHubGrant(
         kind=GrantKind.APP_INSTALLATION,
@@ -137,6 +139,7 @@ def _gated_github_service():
         permissions={"metadata": "read", "issues": "write", "pull_requests": "write"},
         expires_at=datetime.now(UTC) + timedelta(minutes=30),
         credential_ref="vault:synthetic/github-1",
+        rex_owner_user_id="alice",
     )
     policy = RepositoryPolicy(
         repository="example-owner/sample",
@@ -146,11 +149,15 @@ def _gated_github_service():
     service = GitHubService(
         authority=GitHubAuthority((grant,), (policy,), approvals=GitHubApprovalLedger())
     )
+    service._policy_engine = PolicyEngine(
+        policies=[ActionPolicy(tool_name="github_create_pr", allow_auto=True)]
+    )
 
     def no_token(credential_name=None):
         raise AssertionError("a dry run must not read a credential")
 
     service._get_token = no_token  # type: ignore[method-assign]
+    service._get_grant_token = no_token  # type: ignore[method-assign]
     return service
 
 
@@ -166,7 +173,7 @@ class TestGitHubDryRunCLI:
         args = argparse.Namespace(dry_run=True, verbose=False, **values)
         with (
             patch("rex.cli.get_github_service", return_value=service),
-            patch("rex.github_service.requests.request", side_effect=no_network),
+            patch("requests.sessions.Session.request", side_effect=no_network),
         ):
             code = cmd_gh(args)
         return code, json.loads(capsys.readouterr().out)
@@ -242,6 +249,52 @@ def json_text(value) -> str:
     import json
 
     return json.dumps(value)
+
+
+class TestGitHubUnconfirmedCreateCLI:
+    """An unconfirmed create is reported as such, never as created or as an error."""
+
+    def test_unconfirmed_issue_exits_three(self, capsys):
+        from rex.github_service import GitHubWriteUnverified
+
+        service = Mock()
+        service.create_issue.side_effect = GitHubWriteUnverified("issue", 7)
+        args = argparse.Namespace(
+            gh_command="issue-create",
+            repo="example-owner/sample",
+            title="t",
+            body="b",
+            labels=None,
+            dry_run=False,
+            verbose=False,
+        )
+        with patch("rex.cli.get_github_service", return_value=service):
+            code = cmd_gh(args)
+        out = capsys.readouterr().out
+        assert code == 3
+        assert out.startswith("Unconfirmed:")
+        assert "created" not in out.lower()
+        assert "Error" not in out
+
+    def test_unconfirmed_pull_request_exits_three(self, capsys):
+        from rex.github_service import GitHubWriteUnverified
+
+        service = Mock()
+        service.create_pr.side_effect = GitHubWriteUnverified("pull request")
+        args = argparse.Namespace(
+            gh_command="pr-create",
+            repo="example-owner/sample",
+            head="feature",
+            base="main",
+            title="t",
+            body="b",
+            dry_run=False,
+            verbose=False,
+        )
+        with patch("rex.cli.get_github_service", return_value=service):
+            code = cmd_gh(args)
+        assert code == 3
+        assert "Check the repository" in capsys.readouterr().out
 
 
 class TestCodeCLI:

@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 from rex.actions.dispatcher import ActionDispatcher
 from rex.capabilities.recovery import RecoveryAction, RecoveryActionKind, RecoveryPlan
+from rex.context.builder import ContextPackage
 from rex.intent.router import IntentResult
 from rex.runtime.events import EventKind, TurnEventStream
 from rex.runtime.turn import (
@@ -47,15 +48,11 @@ class _SelectedToolDispatcher(_RecoveryDispatcher):
 
 
 def _context_builder():
-    return SimpleNamespace(
-        build=lambda *args, **kwargs: SimpleNamespace(
-            messages=[{"role": "user", "content": "request"}], prompt="request"
-        )
-    )
+    return SimpleNamespace(build=lambda *args, **kwargs: _context())
 
 
-def _context():
-    return SimpleNamespace(messages=[{"role": "user", "content": "request"}], prompt="request")
+def _context() -> ContextPackage:
+    return ContextPackage(messages=[{"role": "user", "content": "request"}], prompt="request")
 
 
 def _dispatcher(tool_dispatcher, *, ha_bridge=None):

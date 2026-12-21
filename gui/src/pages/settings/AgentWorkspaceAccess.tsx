@@ -306,7 +306,7 @@ function DisabledMcpDrafts({ scope }: { scope: string }): React.ReactElement {
       )}
       {result.drafts.some(draft => draft.transport === 'http') && (
         <p className="text-xs text-text-secondary">
-          Inspecting connects to the saved loopback server to read its catalog. Tools stay disabled.
+          Inspecting reads catalog names from the saved loopback server. This connection stays disabled.
         </p>
       )}
       <ul className="space-y-2">
@@ -345,6 +345,19 @@ function DisabledMcpDrafts({ scope }: { scope: string }): React.ReactElement {
                         {review.result.tools.map(name => <li key={name}>{name}</li>)}
                       </ul>
                     )}
+                    {([
+                      ['Resources', review.result.resources],
+                      ['Prompts', review.result.prompts]
+                    ] as const).map(([label, names]) => names !== null && (
+                      <div key={label} className="mt-1">
+                        <p>{label}{names.length === 0 && ' (none listed)'}</p>
+                        {names.length > 0 && (
+                          <ul className="list-disc pl-5">
+                            {names.map((name, index) => <li key={index}>{name}</li>)}
+                          </ul>
+                        )}
+                      </div>
+                    ))}
                   </>
                 )}
               </div>

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -44,7 +45,7 @@ DEFAULT_MAX_TOKENS = 1500
 # Share of a model's context window that memory may use at most.
 CONTEXT_WINDOW_SHARE = 0.15
 _RECENCY_HALF_LIFE_DAYS = 30.0
-_WORD = re.compile(r"[a-z0-9]+")
+_WORD = re.compile(r"[^\W_]+")
 _RECORD_SEPARATOR = "; "
 _STOPWORDS = frozenset(
     "a an and are as at be but by do does for from have how i in is it its me my "
@@ -61,7 +62,23 @@ def estimate_tokens(text: str) -> int:
 
 
 def _terms(text: str) -> list[str]:
-    return [word for word in _WORD.findall(text.lower()) if word not in _STOPWORDS]
+    normalized = unicodedata.normalize("NFC", text.casefold())
+    if normalized.isascii():
+        return [word for word in _WORD.findall(normalized) if word not in _STOPWORDS]
+
+    # Keep attached marks such as vowel signs that NFC cannot combine.
+    words = []
+    start = None
+    for index, character in enumerate(normalized):
+        if character.isalnum():
+            if start is None:
+                start = index
+        elif start is not None and not unicodedata.category(character).startswith("M"):
+            words.append(normalized[start:index])
+            start = None
+    if start is not None:
+        words.append(normalized[start:])
+    return [word for word in words if word not in _STOPWORDS]
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +91,8 @@ class MemoryCandidate:
     explicit: bool = True
     superseded_by: str | None = None
     provenance: str = "user_statement"
+    # A source may escape characters for display without hiding them from matching.
+    ranking_text: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,7 +199,7 @@ def _live_candidates(candidates: Iterable[MemoryCandidate]) -> list[MemoryCandid
     for candidate in candidates:
         if candidate.superseded_by or not candidate.text.strip():
             continue
-        key = " ".join(candidate.text.lower().split())
+        key = unicodedata.normalize("NFC", " ".join(candidate.text.lower().split()))
         kept = by_text.get(key)
         if kept is None or candidate.updated_at > kept.updated_at:
             by_text[key] = candidate
@@ -193,7 +212,12 @@ def _rank(
     query_terms = set(_terms(query))
     # Document frequencies contribute to scores only for terms in the query.
     overlaps = [
-        query_terms & set(_terms(candidate.text)) if query_terms else set() for candidate in pool
+        (
+            query_terms & set(_terms(candidate.ranking_text or candidate.text))
+            if query_terms
+            else set()
+        )
+        for candidate in pool
     ]
     total = len(pool) or 1
     frequency: dict[str, int] = {}
@@ -202,7 +226,8 @@ def _rank(
             frequency[term] = frequency.get(term, 0) + 1
     scored: list[tuple[MemoryCandidate, float, int]] = []
     for index, (candidate, overlap) in enumerate(zip(pool, overlaps, strict=True)):
-        relevance = sum(math.log(1 + total / frequency[term]) for term in overlap)
+        # Equal weights must tie regardless of the hash order of the terms.
+        relevance = math.fsum(math.log(1 + total / frequency[term]) for term in overlap)
         age_days = max(0.0, (now - candidate.updated_at.astimezone(UTC)).total_seconds() / 86400)
         recency = 0.5 ** (age_days / _RECENCY_HALF_LIFE_DAYS)
         score = relevance * 10 + (1.0 if candidate.explicit else 0.0) + recency

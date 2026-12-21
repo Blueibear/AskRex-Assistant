@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
+import stat
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -163,9 +165,27 @@ class ForgeCandidateStore:
         self, digest: str, *, actor_user_id: str, workspace_scope: str
     ) -> ForgeCandidate | None:
         path = self._path(actor_user_id, workspace_scope, digest)
+        try:
+            before = path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise ForgeCandidateError("Forge quarantine record is unreadable") from None
+        if not stat.S_ISREG(before.st_mode):
+            raise ForgeCandidateError("Forge quarantine requires a regular record file")
         candidate = self._read(path, owner=actor_user_id, workspace=workspace_scope, digest=digest)
-        # Withhold the parsed candidate if the quarantine path changed during the read.
         self._path(actor_user_id, workspace_scope, digest)
+        try:
+            after = path.lstat()
+        except OSError:
+            raise ForgeCandidateError("Forge quarantine record changed during readback") from None
+        if (
+            candidate is None
+            or not stat.S_ISREG(after.st_mode)
+            or not os.path.samestat(before, after)
+            or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
+        ):
+            raise ForgeCandidateError("Forge quarantine record changed during readback")
         return candidate
 
     def inspect_source(

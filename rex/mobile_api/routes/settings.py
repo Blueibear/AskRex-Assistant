@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import wraps
 from typing import Any
 
@@ -12,7 +13,7 @@ from rex.context.privacy import ContextPrivacyService, get_context_privacy_servi
 from rex.media.accounts import MediaAccountStore
 from rex.media.registry import AudioTargetRegistry
 from rex.mobile_api import errors as merr
-from rex.mobile_api.auth import require_mobile_auth, revalidate_principal
+from rex.mobile_api.auth import MobilePrincipal, require_mobile_auth, revalidate_principal
 from rex.mobile_api.authorization import ROUTE_SCOPES
 from rex.mobile_api.errors import MobileApiError
 from rex.mobile_api.services import MobileApiServices
@@ -73,24 +74,41 @@ def _run(
     user_id: str,
     command: str,
     payload: dict[str, Any] | None = None,
+    *,
+    authorize_effect: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     registry, routing, accounts = _build_routing_backend()
+    if authorize_effect is not None:
+        authorize_effect()
     body, code = handle_output_routing_request(
         {"command": command, **(payload or {})},
         registry=registry,
         routing=routing,
         media_accounts=accounts,
         bound_user_id=user_id,
+        authorize_effect=authorize_effect,
     )
+    if authorize_effect is not None:
+        authorize_effect()
     if code != 0 or not body.get("ok"):
         raise _translate_backend(body)
     return body
 
 
-def _privacy_principal(services: MobileApiServices, required_scope: str):
-    principal = g.mobile_principal
+def _privacy_principal(services: MobileApiServices, required_scope: str) -> MobilePrincipal:
+    principal: MobilePrincipal = g.mobile_principal
     revalidate_principal(services, principal, required_scope=required_scope)
     return principal
+
+
+def _settings_writer(services: MobileApiServices) -> tuple[MobilePrincipal, Callable[[], None]]:
+    scope = ROUTE_SCOPES["settings.write"]
+    principal = _privacy_principal(services, scope)
+
+    def require_current_settings_write() -> None:
+        revalidate_principal(services, principal, required_scope=scope)
+
+    return principal, require_current_settings_write
 
 
 @require_mobile_auth(required_scope=ROUTE_SCOPES["settings.read"])
@@ -106,7 +124,7 @@ def _get_context_privacy_view(services: MobileApiServices):
 
 @require_mobile_auth(required_scope=ROUTE_SCOPES["settings.write"])
 def _update_location_assist_view(services: MobileApiServices):
-    principal = _privacy_principal(services, ROUTE_SCOPES["settings.write"])
+    principal, require_current_settings_write = _settings_writer(services)
     payload = parse_json_body()
     owner = _privacy_owner(principal.user_id, payload)
     enabled = payload.get("location_assist")
@@ -117,16 +135,17 @@ def _update_location_assist_view(services: MobileApiServices):
             owner_user_id=owner,
             enabled=enabled,
             actor_user_id=principal.user_id,
+            check_owner=require_current_settings_write,
         )
     except (KeyError, PermissionError, TypeError, ValueError) as exc:
         raise _translate_privacy_error(exc) from exc
-    revalidate_principal(services, principal, required_scope=ROUTE_SCOPES["settings.write"])
+    require_current_settings_write()
     return jsonify({"ok": True, "location": location}), 200
 
 
 @require_mobile_auth(required_scope=ROUTE_SCOPES["settings.write"])
 def _update_location_share_view(services: MobileApiServices):
-    principal = _privacy_principal(services, ROUTE_SCOPES["settings.write"])
+    principal, require_current_settings_write = _settings_writer(services)
     payload = parse_json_body()
     owner = _privacy_owner(principal.user_id, payload)
     recipient = payload.get("recipient_user_id")
@@ -141,16 +160,17 @@ def _update_location_share_view(services: MobileApiServices):
             recipient_user_id=recipient,
             enabled=enabled,
             actor_user_id=principal.user_id,
+            check_owner=require_current_settings_write,
         )
     except (KeyError, PermissionError, TypeError, ValueError) as exc:
         raise _translate_privacy_error(exc) from exc
-    revalidate_principal(services, principal, required_scope=ROUTE_SCOPES["settings.write"])
+    require_current_settings_write()
     return jsonify({"ok": True, "location": location}), 200
 
 
 @require_mobile_auth(required_scope=ROUTE_SCOPES["settings.write"])
 def _update_proactive_assistance_view(services: MobileApiServices):
-    principal = _privacy_principal(services, ROUTE_SCOPES["settings.write"])
+    principal, require_current_settings_write = _settings_writer(services)
     payload = parse_json_body()
     owner = _privacy_owner(principal.user_id, payload)
     enabled = payload.get("enabled")
@@ -161,16 +181,17 @@ def _update_proactive_assistance_view(services: MobileApiServices):
             owner_user_id=owner,
             enabled=enabled,
             actor_user_id=principal.user_id,
+            check_owner=require_current_settings_write,
         )
     except (KeyError, PermissionError, TypeError, ValueError) as exc:
         raise _translate_privacy_error(exc) from exc
-    revalidate_principal(services, principal, required_scope=ROUTE_SCOPES["settings.write"])
+    require_current_settings_write()
     return jsonify({"ok": True, "proactive_assistance": saved}), 200
 
 
 @require_mobile_auth(required_scope=ROUTE_SCOPES["settings.write"])
 def _update_context_source_view(services: MobileApiServices):
-    principal = _privacy_principal(services, ROUTE_SCOPES["settings.write"])
+    principal, require_current_settings_write = _settings_writer(services)
     payload = parse_json_body()
     owner = _privacy_owner(principal.user_id, payload)
     source_id = payload.get("source_id")
@@ -185,16 +206,17 @@ def _update_context_source_view(services: MobileApiServices):
             source_id=source_id,
             enabled=enabled,
             actor_user_id=principal.user_id,
+            check_owner=require_current_settings_write,
         )
     except (KeyError, PermissionError, TypeError, ValueError) as exc:
         raise _translate_privacy_error(exc) from exc
-    revalidate_principal(services, principal, required_scope=ROUTE_SCOPES["settings.write"])
+    require_current_settings_write()
     return jsonify({"ok": True, "source": source}), 200
 
 
 @require_mobile_auth(required_scope=ROUTE_SCOPES["settings.write"])
 def _update_context_upload_view(services: MobileApiServices):
-    principal = _privacy_principal(services, ROUTE_SCOPES["settings.write"])
+    principal, require_current_settings_write = _settings_writer(services)
     payload = parse_json_body()
     owner = _privacy_owner(principal.user_id, payload)
     doc_id = payload.get("doc_id")
@@ -202,7 +224,7 @@ def _update_context_upload_view(services: MobileApiServices):
     context_enabled = payload.get("context_enabled")
     if not isinstance(doc_id, str) or not doc_id:
         raise MobileApiError(merr.BAD_REQUEST, "doc_id is required.", 400)
-    if audience not in {"private", "household"}:
+    if not isinstance(audience, str) or audience not in {"private", "household"}:
         raise MobileApiError(
             merr.BAD_REQUEST,
             "audience_scope must be private or household.",
@@ -217,10 +239,15 @@ def _update_context_upload_view(services: MobileApiServices):
             audience_scope=audience,
             context_enabled=context_enabled,
             actor_user_id=principal.user_id,
+            check_owner=require_current_settings_write,
         )
     except (KeyError, PermissionError, TypeError, ValueError) as exc:
         raise _translate_privacy_error(exc) from exc
-    revalidate_principal(services, principal, required_scope=ROUTE_SCOPES["settings.write"])
+    except OSError as exc:
+        raise MobileApiError(
+            merr.INTERNAL_ERROR, "Could not save the upload privacy policy.", 500
+        ) from exc
+    require_current_settings_write()
     return jsonify({"ok": True, "upload": upload}), 200
 
 
@@ -289,32 +316,23 @@ def build_settings_blueprint(services: MobileApiServices) -> Blueprint:
         response.headers["Vary"] = "Authorization"
         return response, 200
 
+    def read_output_routing(command: str):
+        principal = g.mobile_principal
+        scope = ROUTE_SCOPES["settings.read"]
+        revalidate_principal(services, principal, required_scope=scope)
+        body = _run(principal.user_id, command)
+        revalidate_principal(services, principal, required_scope=scope)
+        return jsonify(body), 200
+
     @bp.get("/mobile/settings/output-routing")
     @require_mobile_auth(required_scope=ROUTE_SCOPES["settings.read"])
     def get_output_routing():
-        principal = g.mobile_principal
-        revalidate_principal(
-            services,
-            principal,
-            required_scope=ROUTE_SCOPES["settings.read"],
-        )
-        body = _run(principal.user_id, "get_policy")
-        revalidate_principal(
-            services,
-            principal,
-            required_scope=ROUTE_SCOPES["settings.read"],
-        )
-        return jsonify(body), 200
+        return read_output_routing("get_policy")
 
     @bp.put("/mobile/settings/output-routing")
     @require_mobile_auth(required_scope=ROUTE_SCOPES["settings.write"])
     def update_output_routing():
-        principal = g.mobile_principal
-        revalidate_principal(
-            services,
-            principal,
-            required_scope=ROUTE_SCOPES["settings.write"],
-        )
+        principal, require_current_settings_write = _settings_writer(services)
         requested = parse_json_body()
         if "user_id" in requested and requested["user_id"] != principal.user_id:
             raise MobileApiError(
@@ -325,7 +343,9 @@ def build_settings_blueprint(services: MobileApiServices) -> Blueprint:
         requested.pop("user_id", None)
 
         registry, routing, accounts = _build_routing_backend()
+        require_current_settings_write()
         current = _policy_to_dict(routing.get_policy(principal.user_id))
+        require_current_settings_write()
         merged = {**current, **requested}
         if isinstance(requested.get("quiet_hours"), dict):
             merged["quiet_hours"] = {
@@ -338,52 +358,38 @@ def build_settings_blueprint(services: MobileApiServices) -> Blueprint:
             routing=routing,
             media_accounts=accounts,
             bound_user_id=principal.user_id,
+            authorize_effect=require_current_settings_write,
         )
+        require_current_settings_write()
         if code != 0 or not body.get("ok"):
             raise _translate_backend(body)
-        revalidate_principal(
-            services,
-            principal,
-            required_scope=ROUTE_SCOPES["settings.write"],
-        )
         return jsonify(body), 200
 
     @bp.get("/mobile/settings/output-routing/targets")
     @require_mobile_auth(required_scope=ROUTE_SCOPES["settings.read"])
     def output_targets():
-        principal = g.mobile_principal
-        revalidate_principal(
-            services,
-            principal,
-            required_scope=ROUTE_SCOPES["settings.read"],
-        )
-        return jsonify(_run(principal.user_id, "list_targets")), 200
+        return read_output_routing("list_targets")
 
     @bp.get("/mobile/settings/output-routing/accounts")
     @require_mobile_auth(required_scope=ROUTE_SCOPES["settings.read"])
     def media_accounts():
-        principal = g.mobile_principal
-        revalidate_principal(
-            services,
-            principal,
-            required_scope=ROUTE_SCOPES["settings.read"],
-        )
-        return jsonify(_run(principal.user_id, "list_media_accounts")), 200
+        return read_output_routing("list_media_accounts")
 
     @bp.post("/mobile/settings/output-routing/test")
     @require_mobile_auth(required_scope=ROUTE_SCOPES["settings.write"])
     def test_output_target():
-        principal = g.mobile_principal
-        revalidate_principal(
-            services,
-            principal,
-            required_scope=ROUTE_SCOPES["settings.write"],
-        )
+        principal, require_current_settings_write = _settings_writer(services)
         payload = parse_json_body()
         target_id = payload.get("target_id")
         if not isinstance(target_id, str) or not target_id:
             raise MobileApiError(merr.BAD_REQUEST, "target_id is required.", 400)
-        return jsonify(_run(principal.user_id, "test_playback", {"target_id": target_id})), 200
+        body = _run(
+            principal.user_id,
+            "test_playback",
+            {"target_id": target_id},
+            authorize_effect=require_current_settings_write,
+        )
+        return jsonify(body), 200
 
     _register_context_privacy_routes(bp, services)
 

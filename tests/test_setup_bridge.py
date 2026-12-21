@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 from pathlib import Path
@@ -11,6 +12,103 @@ import pytest
 
 from bridge import rex_setup_bridge
 from rex.assistant_errors import AudioDeviceError
+
+
+def test_setup_status_does_not_report_first_run_when_user_records_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail_user_read() -> int:
+        raise OSError("could not read synthetic-private-path")
+
+    monkeypatch.setattr(rex_setup_bridge, "_read_user_count", fail_user_read)
+    monkeypatch.setattr("rex.config_manager.read_config_snapshot", lambda: {})
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"command":"status"}'))
+
+    rex_setup_bridge.main()
+
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": False,
+        "error": (
+            "AskRex could not read its local user records. Close and reopen AskRex to try again."
+        ),
+    }
+
+
+@pytest.mark.parametrize(("count", "needs_setup"), [(0, True), (1, False)])
+def test_setup_status_uses_a_successful_user_count(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    count: int,
+    needs_setup: bool,
+) -> None:
+    monkeypatch.setattr(rex_setup_bridge, "_read_user_count", lambda: count)
+    monkeypatch.setattr(
+        "rex.config_manager.read_config_snapshot",
+        lambda: {"runtime": {"background_voice_enabled": True}},
+    )
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"command":"status"}'))
+
+    rex_setup_bridge.main()
+
+    assert json.loads(capsys.readouterr().out) == {
+        "needs_setup": needs_setup,
+        "background_voice_enabled": True,
+    }
+
+
+@pytest.mark.parametrize("document", [b"{broken", b"[]", b"\xff"])
+def test_setup_status_preserves_invalid_config(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    document: bytes,
+) -> None:
+    path = tmp_path / "rex_config.json"
+    path.write_bytes(document)
+    monkeypatch.setenv("ASKREX_CONFIG_PATH", str(path))
+    monkeypatch.setattr(rex_setup_bridge, "_read_user_count", lambda: 1)
+
+    rex_setup_bridge._handle_status()
+
+    assert json.loads(capsys.readouterr().out).get("ok") is False
+    assert path.read_bytes() == document
+    assert not list(tmp_path.glob("*.invalid.*"))
+
+
+def test_setup_status_distinguishes_a_new_install_from_missing_household_settings(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    path = tmp_path / "rex_config.json"
+    monkeypatch.setenv("ASKREX_CONFIG_PATH", str(path))
+    monkeypatch.setattr(rex_setup_bridge, "_read_user_count", lambda: 0)
+    rex_setup_bridge._handle_status()
+    assert json.loads(capsys.readouterr().out) == {
+        "needs_setup": True,
+        "background_voice_enabled": False,
+    }
+    assert not path.exists()
+
+    monkeypatch.setattr(rex_setup_bridge, "_read_user_count", lambda: 1)
+    rex_setup_bridge._handle_status()
+    assert json.loads(capsys.readouterr().out).get("ok") is False
+    assert not path.exists()
+
+
+def test_setup_status_surfaces_config_read_failures_without_details(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    path = tmp_path / "rex_config.json"
+    path.mkdir()
+    monkeypatch.setenv("ASKREX_CONFIG_PATH", str(path))
+    monkeypatch.setattr(rex_setup_bridge, "_read_user_count", lambda: 1)
+    rex_setup_bridge._handle_status()
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": False,
+        "error": (
+            "AskRex could not load its runtime settings. Close and reopen AskRex to try again."
+        ),
+    }
+    assert path.is_dir()
 
 
 def _install_setup_fakes(

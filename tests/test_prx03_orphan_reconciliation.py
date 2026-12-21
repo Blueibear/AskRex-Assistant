@@ -156,7 +156,9 @@ async def test_scheduled_monitor_reconciles_once_before_admitting_and_fails_clos
     class FakeRuntime:
         fail = True
 
-        def reconcile_interrupted(self, owner):
+        def reconcile_interrupted(self, owner, *, workspace_scope, require_current=None):
+            assert workspace_scope == "private-workspace"
+            assert require_current is None
             calls.append(f"reconcile:{owner}")
             if self.fail:
                 raise OSError("journal unavailable")

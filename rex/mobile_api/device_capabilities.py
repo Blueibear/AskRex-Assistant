@@ -516,6 +516,10 @@ def _create_request(
                 requester.run.run_id if requester is not None else None,
             ),
         )
+        # The visit or scope may retire while the pairing and queue are checked.
+        # Roll back the staged request before it becomes visible to the phone.
+        if requester is not None and _authorized_agent(binding) is not requester:
+            raise DeviceCapabilityError("not_found", "Request not found.")
         ok = True
         return request_id
     finally:

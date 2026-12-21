@@ -10,6 +10,7 @@ from itertools import islice
 from pathlib import Path
 
 from rex.file_transactions import (
+    FileLockTimeoutError,
     atomic_write_text,
     file_transaction,
     is_redirected_path,
@@ -37,6 +38,10 @@ class McpDraftConflictError(McpStoreError):
 
 class McpDraftLimitError(McpStoreError):
     """A workspace cannot accept another draft within its review limit."""
+
+
+class McpDraftReadbackDenied(PermissionError):
+    """A draft was committed before the caller lost readback access."""
 
 
 class _McpDraftReviewEnded(Exception):
@@ -128,10 +133,13 @@ class McpServerDefinitionStore:
             self._require_direct_path(lock_path)
             self._require_direct_path(inventory_lock)
 
-        def check_before_replace() -> None:
+        def require_write_access() -> None:
             if may_write is not None and may_write() is not True:
                 raise PermissionError("MCP draft workspace access is unavailable")
+
+        def check_before_replace() -> None:
             check_write_paths()
+            require_write_access()
 
         check_before_replace()
         try:
@@ -149,6 +157,7 @@ class McpServerDefinitionStore:
                             definition.server_id,
                             actor_user_id=actor_user_id,
                             workspace_scope=workspace_scope,
+                            require_current_access=require_write_access,
                         )
                         != expected
                     ):
@@ -157,12 +166,20 @@ class McpServerDefinitionStore:
                         raise McpDraftLimitError("MCP draft list has reached the review limit")
                     check_before_replace()
                     atomic_write_text(path, encoded, before_replace=check_before_replace)
-                    saved = self.get(
-                        definition.owner_user_id,
-                        definition.server_id,
-                        actor_user_id=actor_user_id,
-                        workspace_scope=workspace_scope,
-                    )
+                    try:
+                        saved = self.get(
+                            definition.owner_user_id,
+                            definition.server_id,
+                            actor_user_id=actor_user_id,
+                            workspace_scope=workspace_scope,
+                            require_current_access=(
+                                require_write_access if may_write is not None else None
+                            ),
+                        )
+                    except PermissionError:
+                        raise McpDraftReadbackDenied(
+                            "MCP draft readback access ended after save"
+                        ) from None
                     check_write_paths()
                     if saved != definition:
                         raise McpStoreError("MCP configuration draft readback did not match")
@@ -187,6 +204,7 @@ class McpServerDefinitionStore:
             require_current_access()
             self._directory(owner_user_id, workspace_scope, actor_user_id)
             self._require_direct_path(path)
+            require_current_access()
         definition: McpServerDefinition | None
         try:
             with path.open("rb") as handle:
@@ -270,7 +288,8 @@ class McpServerDefinitionStore:
                 )
                 self._require_direct_path(lock_path)
                 return current == definition and is_current_visit() is True
-        except _McpDraftReviewEnded:
+        except (_McpDraftReviewEnded, FileLockTimeoutError):
+            # A review cannot confirm the draft while another writer owns it.
             return False
         except OSError:
             raise McpStoreError("MCP configuration draft could not be checked") from None

@@ -27,13 +27,12 @@ from rex.agents.runtime import (
     AgentAdmissionDenied,
     AgentMonitorAdmissionCancelled,
     AgentMonitorGrantDenied,
-    AgentResultWithheld,
     AgentRuntime,
 )
-from rex.agents.store import AgentDefinitionStore, AgentDraftConflictError, definition_revision
+from rex.agents.store import AgentDefinitionStore, AgentDraftConflictError
 from rex.identity import validate_user_id
 from rex.notification import Notifier
-from rex.permissions import read_agent_workspace_grants
+from rex.permissions import read_agent_workspace_grant_revision, read_agent_workspace_grants
 from rex.proactivity.file_monitor import install_resident_file_monitor
 from rex.proactivity.home_light_monitor import install_resident_home_light_monitor
 from rex.proactivity.inbox_monitor import install_resident_inbox_monitor
@@ -318,14 +317,19 @@ class OwnerAgentMonitors(Generic[T]):
         definitions: AgentDefinitionStore,
         authority: UnattendedAuthority,
         *,
-        read_workspaces: Callable[[str], frozenset[str]] = read_agent_workspace_grants,
+        read_workspaces: Callable[[str], frozenset[str]] | None = None,
         inbox_runs: AgentRunStore | None = None,
     ) -> None:
         self._scheduler = scheduler
         self._runtime = runtime
         self._definitions = definitions
         self._authority = authority
-        self._read_workspaces = read_workspaces
+        self._read_workspaces = (
+            read_agent_workspace_grants if read_workspaces is None else read_workspaces
+        )
+        self._read_workspace_revision = (
+            read_agent_workspace_grant_revision if read_workspaces is None else None
+        )
         self._inbox_runs = inbox_runs
 
     def register(self, *, actor_user_id: str, agent_id: str, interval_seconds: int) -> ScheduledJob:
@@ -350,14 +354,71 @@ class OwnerAgentMonitors(Generic[T]):
             if binding is None:
                 raise ScheduledJobDeferred
 
-            def check_schedule(definition: AgentDefinition) -> bool:
-                return (
-                    (stopping is None or not stopping.is_set())
-                    and _definition_digest(definition) == binding.definition_digest
-                    and self._scheduler.monitor_occurrence_is_current(job)
+            def registration_current() -> bool:
+                return (stopping is None or not stopping.is_set()) and (
+                    self._scheduler.monitor_occurrence_is_current(job)
                 )
 
             owner = binding.owner_user_id
+
+            try:
+                if not registration_current():
+                    raise ScheduledJobDeferred
+                _, monitoring_ticket = self._authority.admit(
+                    owner, UnattendedKind.MONITOR, "schedule"
+                )
+            except (OSError, sqlite3.Error):
+                raise ScheduledJobDeferred from None
+            if monitoring_ticket is None:
+                raise ScheduledJobDeferred
+
+            read_revision = self._read_workspace_revision
+            admitted_revision = None
+            if read_revision is not None:
+                try:
+                    admitted_revision = read_revision(owner, binding.workspace_scope)
+                except (OSError, sqlite3.Error, ValueError):
+                    raise ScheduledJobDeferred from None
+                if admitted_revision is None:
+                    raise ScheduledJobDeferred
+
+            def workspace_allowed() -> bool:
+                if read_revision is not None:
+                    return read_revision(owner, binding.workspace_scope) == admitted_revision
+                workspaces = self._read_workspaces(owner)
+                return isinstance(workspaces, frozenset) and binding.workspace_scope in workspaces
+
+            def check_schedule(definition: AgentDefinition) -> bool:
+                return (
+                    _definition_digest(definition) == binding.definition_digest
+                    and (read_revision is None or workspace_allowed())
+                    and registration_current()
+                )
+
+            def recovery_allowed() -> bool:
+                return (
+                    registration_current()
+                    and self._authority.recheck(monitoring_ticket).allowed
+                    and workspace_allowed()
+                    and self._authority.recheck(monitoring_ticket).allowed
+                    and registration_current()
+                )
+
+            def require_recovery_access() -> None:
+                try:
+                    self._definitions.require_active_revision(
+                        binding.agent_id,
+                        actor_user_id=owner,
+                        workspace_scope=binding.workspace_scope,
+                        expected_revision=binding.definition_digest,
+                        authorize=recovery_allowed,
+                        revision_of=_definition_digest,
+                    )
+                except AgentDraftConflictError:
+                    raise AgentMonitorGrantDenied(
+                        "Scheduled monitor recovery authority changed"
+                    ) from None
+
             ticket = None
             digest = self._scheduler.monitor_inbox_revision(job)
             if digest is not None and (stopping is None or not stopping.is_set()):
@@ -389,13 +450,12 @@ class OwnerAgentMonitors(Generic[T]):
                     )
 
                 def has_current_access() -> bool:
-                    if not delivery_allowed():
-                        return False
-                    workspaces = self._read_workspaces(owner)
+                    # The registration lookup can wait after the first workspace check.
                     return (
-                        isinstance(workspaces, frozenset)
-                        and binding.workspace_scope in workspaces
+                        delivery_allowed()
+                        and workspace_allowed()
                         and delivery_allowed()
+                        and workspace_allowed()
                     )
 
                 def require_current_access() -> None:
@@ -436,6 +496,7 @@ class OwnerAgentMonitors(Generic[T]):
                 owner_user_id=binding.owner_user_id,
                 workspace_scope=binding.workspace_scope,
                 check_schedule=check_schedule,
+                require_recovery_access=require_recovery_access,
                 clock=self._scheduler.monitor_clock,
                 observe_result=observe_result,
             )(job)
@@ -521,43 +582,43 @@ class OwnerAgentMonitors(Generic[T]):
         if not candidates:
             return
 
-        def require_current_access() -> None:
-            if not (
+        def access_current() -> bool:
+            return (
                 source_is_current()
                 and self._authority.admit_calendar_agent(monitor) == approval
                 and target.workspace_scope in self._read_workspaces(owner)
                 and self._authority.admit_calendar_agent(monitor) == approval
                 and source_is_current()
-            ):
-                raise PermissionError("calendar agent access changed")
+            )
 
-        try:
-            require_current_access()
-            definition = self._definitions.get(
-                owner,
+        def require_current_access() -> None:
+            self._definitions.require_active_revision(
                 target.agent_id,
                 actor_user_id=owner,
-                require_current_access=require_current_access,
+                workspace_scope=target.workspace_scope,
+                expected_revision=target.definition_digest,
+                authorize=access_current,
             )
-            require_current_access()
-            if (
-                definition is None
-                or definition.lifecycle_status is not AgentLifecycle.ACTIVE
-                or definition.workspace_scope != target.workspace_scope
-                or definition_revision(definition) != target.definition_digest
-            ):
-                return
-            self._runtime.reconcile_interrupted(owner)
+
+        try:
+            self._runtime.reconcile_interrupted(
+                owner,
+                workspace_scope=target.workspace_scope,
+                require_current=require_current_access,
+            )
             for occurrence in candidates:
                 require_current_access()
                 if not self._runtime.monitor_was_claimed(
-                    occurrence, owner_user_id=owner, workspace_scope=target.workspace_scope
+                    occurrence,
+                    owner_user_id=owner,
+                    workspace_scope=target.workspace_scope,
+                    require_current=require_current_access,
                 ):
                     break
             else:
                 return
             require_current_access()
-        except PermissionError:
+        except (AgentDraftConflictError, PermissionError):
             return
 
         context = TurnContext.create(
@@ -582,9 +643,17 @@ class OwnerAgentMonitors(Generic[T]):
             work.close()
             return
         try:
-            future.result(timeout=35)
+            # Observe completion without raising a timeout reported by the worker.
+            future.exception(timeout=35)
         except TimeoutError:
+            context.cancellation.cancel("calendar_monitor_timeout")
             future.cancel()
+            return
+        except CancelledError:
+            return
+
+        try:
+            future.result()
         except (AgentOccurrenceClaimed, PermissionError, TurnCancelledError, CancelledError):
             return
 
@@ -603,6 +672,7 @@ class ScheduledAgentMonitor(Generic[T]):
         workspace_scope: str,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         check_schedule: Callable[[AgentDefinition], bool] | None = None,
+        require_recovery_access: Callable[[], None] | None = None,
         observe_result: Callable[[AgentRun], None] | None = None,
     ) -> None:
         self._runtime = runtime
@@ -613,6 +683,7 @@ class ScheduledAgentMonitor(Generic[T]):
         self._workspace_scope = workspace_scope
         self._clock = clock
         self._check_schedule = check_schedule
+        self._require_recovery_access = require_recovery_access
         self._observe_result = observe_result
         self._reconciled = False
         self._reconcile_guard = threading.Lock()
@@ -624,7 +695,11 @@ class ScheduledAgentMonitor(Generic[T]):
         with self._reconcile_guard:
             if self._reconciled:
                 return
-            self._runtime.reconcile_interrupted(self._owner)
+            self._runtime.reconcile_interrupted(
+                self._owner,
+                workspace_scope=self._workspace_scope,
+                require_current=self._require_recovery_access,
+            )
             self._reconciled = True
 
     def __call__(self, job: ScheduledJob) -> None:
@@ -652,9 +727,12 @@ class ScheduledAgentMonitor(Generic[T]):
                 MonitorOccurrence("schedule", self._job_id, due_at),
                 owner_user_id=self._owner,
                 workspace_scope=self._workspace_scope,
+                require_current=self._require_recovery_access,
             ):
                 raise ScheduledJobInterrupted
-        except (OSError, sqlite3.Error):
+        except AgentMonitorGrantDenied:
+            raise ScheduledJobDeferred from None
+        except (OSError, sqlite3.Error, ValueError):
             # No monitor has been submitted. Keep this occurrence pending
             # until recovery can safely reconcile the owner's earlier runs.
             logger.warning("Scheduled monitor recovery journal is unavailable")
@@ -690,6 +768,7 @@ class ScheduledAgentMonitor(Generic[T]):
             # distinct from running out of time to observe the submitted work.
             future.exception(timeout=305)
         except TimeoutError:
+            context.cancellation.cancel("scheduled_monitor_timeout")
             future.cancel()
             raise ScheduledJobInterrupted from None
         except CancelledError:
@@ -699,9 +778,9 @@ class ScheduledAgentMonitor(Generic[T]):
             run, _ = future.result()
         except (AgentAdmissionDenied, AgentMonitorGrantDenied, AgentMonitorAdmissionCancelled):
             raise ScheduledJobDeferred from None
-        except (AgentOccurrenceClaimed, AgentResultWithheld):
-            # Core already claimed the occurrence. This callback has no result
-            # to deliver and must advance without repeating the work.
+        except (AgentOccurrenceClaimed, TurnCancelledError):
+            # Pre-claim cancellation was handled above. Advance a claimed
+            # occurrence without a deliverable result or a second run.
             raise ScheduledJobInterrupted from None
 
         if self._observe_result is not None:

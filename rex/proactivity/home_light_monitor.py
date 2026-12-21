@@ -9,8 +9,8 @@ import logging
 import sqlite3
 from collections.abc import Callable
 from concurrent.futures import CancelledError
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from time import monotonic
 from typing import Literal, TypeVar
@@ -20,12 +20,23 @@ import requests
 from rex.agents.lifecycle import AgentLifecycle
 from rex.agents.run import (
     HOME_LIGHT_AGENT_SOURCE,
+    HOME_LIGHT_OCCURRENCE_MAX_AGE,
     AgentOccurrenceClaimed,
     AgentRunStore,
     MonitorOccurrence,
 )
-from rex.agents.runtime import AgentRuntime
-from rex.agents.store import AgentDefinitionStore, definition_revision
+from rex.agents.runtime import (
+    AgentAdmissionDenied,
+    AgentMonitorAdmissionCancelled,
+    AgentMonitorGrantDenied,
+    AgentRuntime,
+)
+from rex.agents.store import (
+    AgentDefinitionStore,
+    AgentDraftConflictError,
+    AgentStoreCorruptRecordError,
+    definition_revision,
+)
 from rex.assistant_errors import ConfigurationError
 from rex.ha.configured import HAConnection
 from rex.permissions import Permission, get_permissions, list_home_permission_owners
@@ -120,6 +131,7 @@ class _LightBaseline:
     generation: str
     observation: HomeLightObservation
     observed: float
+    pending: MonitorOccurrence | None = None
 
 
 def install_resident_home_light_monitor(
@@ -174,7 +186,9 @@ def install_resident_home_light_monitor(
                     generation=generation,
                     registration_current=registration_current,
                     previous=previous.get(owner),
-                    run_agent=partial(_run_light_agent, core_loop, runtime, runs, owner),
+                    settle=partial(
+                        _settle_light_occurrence, core_loop, runtime, runs, definitions, owner
+                    ),
                 )
                 if baseline is not None:
                     baselines[owner] = baseline
@@ -196,7 +210,7 @@ def _poll_owner_light(
     generation: str,
     registration_current: Callable[[], bool],
     previous: _LightBaseline | None,
-    run_agent: Callable[[HomeLightAgentApproval, MonitorOccurrence, Callable[[], bool]], None],
+    settle: Callable[[HomeLightAgentApproval, MonitorOccurrence, Callable[[], bool]], bool],
 ) -> _LightBaseline | None:
     if not registration_current():
         return None
@@ -204,12 +218,19 @@ def _poll_owner_light(
     if approval is None or (target := approval.grant.home_light_agent_target) is None:
         return None
 
+    def consent_current() -> bool:
+        return (
+            _home_permission_current(owner)
+            and authority.home_light_agent_approval(owner) == approval
+        )
+
     def access_current() -> bool:
         return (
             registration_current()
-            and _home_permission_current(owner)
-            and authority.home_light_agent_approval(owner) == approval
+            and consent_current()
             and target.agent.workspace_scope in read_workspaces(owner)
+            and registration_current()
+            and consent_current()
             and registration_current()
         )
 
@@ -257,11 +278,15 @@ def _poll_owner_light(
         )
     ):
         return None
-    if (
+    if not 0 < baseline.observed - previous.observed <= _MAX_SAMPLE_GAP_SECONDS:
+        return baseline
+    event = None
+    if sample.changed_at == previous.observation.changed_at:
+        event = previous.pending
+    elif (
         previous.observation.state != sample.state
         and previous.observation.sampled_at < sample.changed_at
         and approval.grant.created_at < sample.changed_at
-        and 0 < baseline.observed - previous.observed <= _MAX_SAMPLE_GAP_SECONDS
         and agent_current()
     ):
         key = hashlib.sha256(
@@ -270,22 +295,51 @@ def _poll_owner_light(
             )
         ).hexdigest()
         event = MonitorOccurrence(HOME_LIGHT_AGENT_SOURCE, key, sample.changed_at)
-        run_agent(approval, event, source_current)
+    if event is not None and not settle(approval, event, source_current):
+        return replace(baseline, pending=event)
     return baseline
 
 
-def _run_light_agent(
+def _settle_light_occurrence(
     core_loop: asyncio.AbstractEventLoop,
     runtime: AgentRuntime[T],
     runs: AgentRunStore,
+    definitions: AgentDefinitionStore,
     owner: str,
     approval: HomeLightAgentApproval,
     occurrence: MonitorOccurrence,
     source_is_current: Callable[[], bool],
-) -> None:
-    if not source_is_current():
-        return
-    runs.reconcile_interrupted(actor_user_id=owner)
+) -> bool:
+    """Return False when the same fresh observation can retry admission."""
+    target = approval.grant.home_light_agent_target
+    if target is None:
+        return True
+
+    def is_fresh() -> bool:
+        elapsed = datetime.now(UTC) - occurrence.due_at
+        return timedelta(0) <= elapsed <= HOME_LIGHT_OCCURRENCE_MAX_AGE
+
+    def require_access() -> None:
+        definitions.require_active_revision(
+            target.agent.agent_id,
+            actor_user_id=owner,
+            workspace_scope=target.agent.workspace_scope,
+            expected_revision=target.agent.definition_digest,
+            authorize=lambda: is_fresh() and source_is_current() and is_fresh(),
+        )
+
+    try:
+        runs.reconcile_interrupted(
+            actor_user_id=owner,
+            workspace_scope=target.agent.workspace_scope,
+            require_current=require_access,
+        )
+        require_access()
+    except (AgentDraftConflictError, AgentMonitorGrantDenied):
+        return True
+    except (AgentStoreCorruptRecordError, OSError, sqlite3.Error) as exc:
+        logger.warning("Resident light agent journal unavailable (%s)", type(exc).__name__)
+        return False
     context = TurnContext.create(
         user_id=owner,
         scope=TurnScope.USER,
@@ -302,10 +356,24 @@ def _run_light_agent(
         future = asyncio.run_coroutine_threadsafe(work, core_loop)
     except RuntimeError:
         work.close()
-        return
+        return False
     try:
-        future.result(timeout=35)
+        # Wait for settlement without raising a timeout reported by the worker.
+        future.exception(timeout=35)
     except TimeoutError:
+        retry = context.cancellation.cancel("home_light_monitor_timeout")
         future.cancel()
+        # Only this wait's cancellation can retain the still-fresh observation.
+        return not retry
+    except CancelledError:
+        return True
+
+    try:
+        future.result()
+    except (AgentAdmissionDenied, AgentMonitorAdmissionCancelled):
+        return False
+    except TimeoutError:
+        logger.warning("Resident light agent worker timed out")
     except (AgentOccurrenceClaimed, PermissionError, TurnCancelledError, CancelledError):
         pass
+    return True

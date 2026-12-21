@@ -21,6 +21,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum, auto
 
+from rex.assistant_errors import ConfigurationError
+from rex.local_model_http import model_names
+from rex.ollama_local import is_ollama_cloud_model, local_ollama_url, read_local_ollama_models
 from rex.provider_reliability import ProviderFailureKind, ProviderReliability
 
 logger = logging.getLogger(__name__)
@@ -229,8 +232,8 @@ class ModelRouter:
     Classification uses keyword heuristics (no LLM call).  Priority order:
     vision > coding > search > reasoning > fast > default.
 
-    Ollama availability is probed at init time only when at least one routing
-    target is an Ollama model.  OpenAI and HuggingFace models skip the check.
+    Ollama availability is probed at init time when a route may use Ollama.
+    Local Only probes only the configured Ollama provider, after preflight.
     The available-model list is refreshed every *refresh_interval* seconds via
     a daemon thread.
     """
@@ -248,8 +251,13 @@ class ModelRouter:
         cooldown_seconds: int = _DEFAULT_COOLDOWN_SECONDS,
         notify_callback: Callable[[str], None] | None = None,
         provider_reliability: ProviderReliability | None = None,
+        *,
+        routing_mode: str = "local_preferred",
+        provider: str = "",
+        ollama_use_cloud: bool = False,
     ) -> None:
         self._ollama_base_url = ollama_base_url.rstrip("/")
+        self._local_only = routing_mode == "local_only"
         self._refresh_interval = refresh_interval
         self._available_ollama_models: set[str] = set()
         self._stop_event = threading.Event()
@@ -265,6 +273,16 @@ class ModelRouter:
 
         # Determine whether any routing target could be an Ollama model.
         self._needs_ollama = self._any_ollama_target(routing_config)
+        if self._local_only:
+            self._needs_ollama = provider.lower() == "ollama"
+            if self._needs_ollama:
+                try:
+                    self._ollama_base_url = local_ollama_url(
+                        ollama_base_url, use_cloud=ollama_use_cloud
+                    )
+                except ConfigurationError:
+                    self._needs_ollama = False
+                    logger.warning("model_router: Local Only Ollama inventory is disabled")
 
         if self._needs_ollama:
             self._fetch_ollama_models()
@@ -284,21 +302,27 @@ class ModelRouter:
         """Fetch available Ollama models from ``/api/tags`` and update the cache."""
         url = f"{self._ollama_base_url}/api/tags"
         try:
-            req = urllib.request.Request(url, headers={"Accept": "application/json"})
-            with urllib.request.urlopen(req, timeout=5) as resp:  # noqa: S310
-                data = json.loads(resp.read())
-            entries: list[dict[str, str]] = data.get("models", [])
-            names: set[str] = set()
-            for entry in entries:
-                name = entry.get("name", "")
-                if name:
-                    names.add(name)
-                    # Also store the name without the tag (e.g. "llama3" from "llama3:latest")
-                    names.add(name.split(":")[0])
-            self._available_ollama_models = names
-            logger.debug("model_router: Ollama models available: %s", sorted(names))
+            if self._local_only:
+                model_ids = read_local_ollama_models(self._ollama_base_url)
+            else:
+                req = urllib.request.Request(url, headers={"Accept": "application/json"})
+                with urllib.request.urlopen(req, timeout=5) as resp:  # noqa: S310
+                    data = json.loads(resp.read())
+                model_ids = model_names(data.get("models", []), "name")
+            # Also store the name without the tag (e.g. "llama3" from "llama3:latest").
+            self._available_ollama_models = set(model_ids) | {
+                name.split(":")[0] for name in model_ids
+            }
+            logger.debug(
+                "model_router: %d Ollama model names available", len(self._available_ollama_models)
+            )
         except Exception as exc:
-            logger.warning("model_router: failed to fetch Ollama model list from %s: %s", url, exc)
+            if self._local_only:
+                logger.warning("model_router: Local Only Ollama inventory is unavailable")
+            else:
+                logger.warning(
+                    "model_router: failed to fetch Ollama model list from %s: %s", url, exc
+                )
             self._available_ollama_models = set()
 
     def _start_refresh_thread(self) -> None:
@@ -317,6 +341,8 @@ class ModelRouter:
         Ollama models are checked against the cached ``/api/tags`` response.
         """
         if not model_id:
+            return False
+        if self._local_only and self._needs_ollama and is_ollama_cloud_model(model_id):
             return False
         if not _is_ollama_model(model_id):
             return True  # OpenAI / HuggingFace — always available
@@ -601,7 +627,7 @@ class ModelRouter:
         return fast_model, category_model or reasoning_model or default_model
 
     @staticmethod
-    def _routing_policy_conflict(routing_mode: str, provider: str) -> str | None:
+    def routing_policy_conflict(routing_mode: str, provider: str) -> str | None:
         normalized_mode = (
             routing_mode
             if routing_mode in {"local_preferred", "local_only", "cloud_only"}
@@ -676,7 +702,7 @@ class ModelRouter:
         wants_deep = complexity == "complex" or low_confidence
         escalation_count = 1 if low_confidence and wants_deep else 0
 
-        policy_conflict = self._routing_policy_conflict(routing_mode, provider)
+        policy_conflict = self.routing_policy_conflict(routing_mode, provider)
         if policy_conflict is not None:
             evidence.append(policy_conflict)
             return self._decision(

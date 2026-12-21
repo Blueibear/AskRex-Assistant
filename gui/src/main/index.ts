@@ -1,6 +1,5 @@
 import { app, BrowserWindow, dialog } from 'electron'
 import { electronApp, optimizer } from '@electron-toolkit/utils'
-import type { Settings } from '../types/ipc'
 import { createTray, destroyTray } from './tray'
 import { appendElectronLog, writeElectronSessionStart } from './handlers/logs'
 import { registerSetupHandlers, readSetupStatus } from './handlers/setup'
@@ -10,10 +9,7 @@ import {
 } from './handlers/setupPreview'
 import { validateBridges } from './bridgeResolver'
 import { applyBackgroundVoicePreference, ensureBackgroundRuntime } from './backgroundRuntime'
-import { readGuiSettings } from './configStore'
 import { planElectronStartup } from './firstRunStartup'
-import { integrationSettingsFrom } from './integrationStatus'
-import { mirrorToRexConfig } from './settingsMirror'
 import { registerAuthenticatedIpcHandlers } from './ipc'
 import {
   AmbiguousElectronIdentityError,
@@ -49,20 +45,44 @@ function promptForActiveUser(knownUserIds: string[]): string | null {
 
 app.whenReady().then(async () => {
   electronApp.setAppUserModelId('com.askrex.app')
+
+  const { missingScripts, managedPythonMissing } = validateBridges()
+  const requiredStartupFilesMissing = managedPythonMissing || missingScripts.includes('rex_setup_bridge')
+  const bridgeFileDetails = {
+    event: 'bridge_validation',
+    missing_scripts: missingScripts,
+    managed_python_missing: managedPythonMissing
+  }
+  if (app.isPackaged && requiredStartupFilesMissing) {
+    try {
+      appendElectronLog('ERROR', 'Required AskRex startup files are missing', bridgeFileDetails)
+    } catch {
+      console.error('AskRex could not record the missing startup files.')
+    }
+    dialog.showErrorBox(
+      'AskRex cannot start',
+      'Required AskRex files are missing. Reinstall AskRex to restore them.'
+    )
+    app.quit()
+    return
+  }
+
+  const bridgeFilesMissing = missingScripts.length > 0
   writeElectronSessionStart()
+  appendElectronLog(
+    bridgeFilesMissing ? 'WARNING' : 'INFO',
+    bridgeFilesMissing ? 'Some AskRex bridge files are missing' : 'AskRex startup files are present',
+    bridgeFileDetails
+  )
 
   app.on('browser-window-created', (_, window) => {
     optimizer.watchWindowShortcuts(window)
   })
 
-  validateBridges()
-  appendElectronLog('INFO', 'Electron bridge validation completed', {
-    event: 'bridge_validation'
-  })
-  mirrorToRexConfig('integrations', integrationSettingsFrom(readGuiSettings()) as Settings)
-
   let initialSetupStatus
   try {
+    // Settings saves already update the runtime config. Replaying the GUI
+    // preferences here can overwrite a more recent runtime settings change.
     initialSetupStatus = await readSetupStatus()
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
@@ -82,10 +102,12 @@ app.whenReady().then(async () => {
 
   let mainWindow: BrowserWindow | null = null
   let authenticatedBootstrapped = false
+  let authenticatedBootstrap: Promise<BrowserWindow | null> | undefined
 
-  const bootstrapAuthenticatedRuntime = (backgroundVoiceEnabled: boolean): boolean => {
-    if (authenticatedBootstrapped) return true
-    if (!mainWindow) return false
+  const startAuthenticatedRuntime = async (
+    forceArtifactBackground: boolean
+  ): Promise<BrowserWindow | null> => {
+    if (authenticatedBootstrapped) return mainWindow
 
     let sessionIdentity
     try {
@@ -97,7 +119,7 @@ app.whenReady().then(async () => {
           appendElectronLog('WARNING', 'Electron user selection was cancelled', {
             event: 'electron_identity_selection_cancelled'
           })
-          return false
+          return null
         }
         try {
           sessionIdentity = selectElectronSessionUser(chosenUserId)
@@ -109,7 +131,7 @@ app.whenReady().then(async () => {
             error: message
           })
           dialog.showErrorBox('AskRex needs an active user', message)
-          return false
+          return null
         }
       } else {
         const message = error instanceof Error ? error.message : String(error)
@@ -118,13 +140,23 @@ app.whenReady().then(async () => {
           error: message
         })
         dialog.showErrorBox('AskRex needs an active user', message)
-        return false
+        return null
       }
     }
 
-    unregisterSetupPreviewHandlers()
-    registerAuthenticatedIpcHandlers(mainWindow, sessionIdentity)
-    authenticatedBootstrapped = true
+    let backgroundVoiceEnabled: boolean | undefined
+    try {
+      // Profile selection can outlast the initial setup snapshot.
+      const currentStatus = await readSetupStatus()
+      if (currentStatus.needs_setup) return null
+      backgroundVoiceEnabled = currentStatus.background_voice_enabled || forceArtifactBackground
+    } catch {
+      appendElectronLog('WARNING', 'Background listening preference could not be checked', {
+        event: 'background_runtime_preference_unavailable'
+      })
+      if (startupPlan.mode === 'setup') return null
+    }
+    if (mainWindow?.isDestroyed()) return null
 
     if (backgroundVoiceEnabled) {
       try {
@@ -145,7 +177,7 @@ app.whenReady().then(async () => {
           detail_code: 'background_runtime_bootstrap_failed'
         })
       }
-    } else {
+    } else if (backgroundVoiceEnabled === false) {
       const disabled = applyBackgroundVoicePreference(sessionIdentity, false)
       appendElectronLog(
         disabled.ok ? 'INFO' : 'WARNING',
@@ -160,28 +192,40 @@ app.whenReady().then(async () => {
       )
     }
 
+    // The authenticated renderer can call private IPC as soon as it loads.
+    mainWindow ??= createWindow()
+    unregisterSetupPreviewHandlers()
+    registerAuthenticatedIpcHandlers(mainWindow, sessionIdentity)
+    authenticatedBootstrapped = true
+
     appendElectronLog('INFO', 'Electron user session established', {
       event: 'electron_identity_established',
       user_id: sessionIdentity.userId,
       authentication: sessionIdentity.authentication
     })
-    return true
+    return mainWindow
+  }
+
+  const bootstrapAuthenticatedRuntime = (
+    forceArtifactBackground = false
+  ): Promise<BrowserWindow | null> => {
+    authenticatedBootstrap ??= startAuthenticatedRuntime(forceArtifactBackground).finally(() => {
+      authenticatedBootstrap = undefined
+    })
+    return authenticatedBootstrap
   }
 
   registerSetupPreviewHandlers()
   registerSetupHandlers(async () => {
-    const completedStatus = await readSetupStatus()
-    if (!bootstrapAuthenticatedRuntime(completedStatus.background_voice_enabled)) {
+    const window = await bootstrapAuthenticatedRuntime()
+    if (!window) {
       throw new Error('Setup was saved, but the authenticated Rex runtime could not start.')
     }
-    if (mainWindow) {
-      createTray(mainWindow)
-    }
+    createTray(window)
   })
 
-  mainWindow = createWindow()
-
   if (startupPlan.mode === 'setup') {
+    mainWindow = createWindow()
     appendElectronLog('INFO', 'Electron started in first-run setup mode', {
       event: 'electron_first_run_setup'
     })
@@ -192,13 +236,14 @@ app.whenReady().then(async () => {
     const forceArtifactBackground =
       process.env['ASKREX_ARTIFACT_SMOKE'] === '1' &&
       process.env['ASKREX_ARTIFACT_SMOKE_FORCE_BACKGROUND'] === '1'
-    if (!bootstrapAuthenticatedRuntime(startupPlan.bootstrapBackground || forceArtifactBackground)) {
+    const window = await bootstrapAuthenticatedRuntime(forceArtifactBackground)
+    if (!window) {
       app.quit()
       return
     }
-    const runningArtifactSmoke = runInstalledArtifactSmoke(mainWindow)
+    const runningArtifactSmoke = runInstalledArtifactSmoke(window)
     if (!runningArtifactSmoke) {
-      createTray(mainWindow)
+      createTray(window)
     }
   }
 

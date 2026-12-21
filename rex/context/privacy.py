@@ -86,9 +86,13 @@ class ContextPrivacyPreferenceStore:
         owner_user_id: str,
         enabled: bool,
         actor_user_id: str,
+        check_owner: Callable[[], None] | None = None,
     ) -> ContextPrivacyPreferences:
         return self._update(
-            owner_user_id, actor_user_id, lambda saved: replace(saved, proactive_assistance=enabled)
+            owner_user_id,
+            actor_user_id,
+            lambda saved: replace(saved, proactive_assistance=enabled),
+            check_owner=check_owner,
         )
 
     def set_contextual_daily_limit(
@@ -103,6 +107,8 @@ class ContextPrivacyPreferenceStore:
         owner_user_id: str,
         actor_user_id: str,
         update: Callable[[ContextPrivacyPreferences], ContextPrivacyPreferences],
+        *,
+        check_owner: Callable[[], None] | None = None,
     ) -> ContextPrivacyPreferences:
         owner = validate_user_id(owner_user_id)
         actor = validate_user_id(actor_user_id)
@@ -110,6 +116,8 @@ class ContextPrivacyPreferenceStore:
             raise PermissionError("owner authorization required")
         path = self._path(owner)
         with file_transaction(path):
+            if check_owner is not None:
+                check_owner()
             saved = update(self.get(owner))
             payload = {
                 "version": _SCHEMA_VERSION,
@@ -117,7 +125,9 @@ class ContextPrivacyPreferenceStore:
                 "proactive_assistance": saved.proactive_assistance,
                 "contextual_daily_limit": saved.contextual_daily_limit,
             }
-            atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
+            atomic_write_text(
+                path, json.dumps(payload, indent=2) + "\n", before_replace=check_owner
+            )
         return saved
 
 
@@ -219,12 +229,15 @@ class ContextPrivacyService:
         source_id: str,
         enabled: bool,
         actor_user_id: str,
+        check_owner: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         owner = self._require_owner(owner_user_id, actor_user_id)
         if source_id == DREAMING_SOURCE_ID:
             raise PermissionError("Private memory rehearsal consent requires its own control")
         if source_id.startswith(COMMUTE_DESTINATION_CONSENT_PREFIX):
             raise PermissionError("Commute destination disclosure requires its own control")
+        if check_owner is not None:
+            check_owner()
         policy = self.source_policy_store.get(source_id, subject_user_id=owner)
         if policy is None and source_id in _OPT_IN_MEMORY_SOURCES:
             if type(enabled) is not bool:
@@ -232,11 +245,32 @@ class ContextPrivacyService:
             default = self._memory_policy(owner, source_id)
             if not enabled:
                 return self._source_payload(default, owner)
-            saved = self.source_policy_store.put(replace(default, context_enabled=True))
+            saved = self.source_policy_store.put(
+                replace(default, context_enabled=True), check_owner=check_owner
+            )
             return self._source_payload(saved, owner)
         if policy is None or policy.owner_user_id != owner:
             raise PermissionError("owner authorization required")
-        saved = self.source_policy_store.set_context_enabled(owner, source_id, enabled)
+        if policy.source_type is ContextSourceType.UPLOAD:
+            self.knowledge_base.assign_document_policy(
+                source_id.removeprefix("upload:"),
+                owner_user_id=owner,
+                actor_user_id=actor_user_id,
+                audience_scope=None,
+                context_enabled=enabled,
+                check_owner=check_owner,
+            )
+            current = self.source_policy_store.get(source_id, subject_user_id=owner)
+            if (
+                current is None
+                or current.owner_user_id != owner
+                or current.context_enabled != enabled
+            ):
+                raise OSError("Unable to verify the saved upload context preference")
+            return self._source_payload(current, owner)
+        saved = self.source_policy_store.set_context_enabled(
+            owner, source_id, enabled, check_owner=check_owner
+        )
         return self._source_payload(saved, owner)
 
     def get_dreaming_consent(self, user_id: str) -> bool:
@@ -312,6 +346,7 @@ class ContextPrivacyService:
         audience_scope: str,
         context_enabled: bool,
         actor_user_id: str,
+        check_owner: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         owner = self._require_owner(owner_user_id, actor_user_id)
         saved = self.knowledge_base.assign_document_policy(
@@ -320,6 +355,7 @@ class ContextPrivacyService:
             actor_user_id=actor_user_id,
             audience_scope=audience_scope,
             context_enabled=context_enabled,
+            check_owner=check_owner,
         )
         return self._upload_payload(saved)
 
@@ -329,12 +365,14 @@ class ContextPrivacyService:
         owner_user_id: str,
         enabled: bool,
         actor_user_id: str,
+        check_owner: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         owner = self._require_owner(owner_user_id, actor_user_id)
         grants = self.location_grant_store.set_assist(
             owner_user_id=owner,
             enabled=enabled,
             actor_user_id=actor_user_id,
+            check_owner=check_owner,
         )
         return {
             "location_assist": grants.location_assist,
@@ -348,6 +386,7 @@ class ContextPrivacyService:
         recipient_user_id: str,
         enabled: bool,
         actor_user_id: str,
+        check_owner: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         owner = self._require_owner(owner_user_id, actor_user_id)
         grants = self.location_grant_store.set_share(
@@ -355,6 +394,7 @@ class ContextPrivacyService:
             recipient_user_id=recipient_user_id,
             enabled=enabled,
             actor_user_id=actor_user_id,
+            check_owner=check_owner,
         )
         return {
             "location_assist": grants.location_assist,
@@ -367,12 +407,14 @@ class ContextPrivacyService:
         owner_user_id: str,
         enabled: bool,
         actor_user_id: str,
+        check_owner: Callable[[], None] | None = None,
     ) -> bool:
         owner = self._require_owner(owner_user_id, actor_user_id)
         saved = self.preference_store.set_proactive_assistance(
             owner_user_id=owner,
             enabled=enabled,
             actor_user_id=actor_user_id,
+            check_owner=check_owner,
         )
         return saved.proactive_assistance
 

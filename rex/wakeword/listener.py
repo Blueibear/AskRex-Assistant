@@ -11,7 +11,7 @@ from typing import TypeAlias
 
 import numpy as np
 
-from ..assistant_errors import WakeWordError
+from ..assistant_errors import WakeWordAssetAccessError, WakeWordError, WakeWordInferenceError
 from .utils import (
     WakeWordDetectionResult,
     WakeWordModelSelection,
@@ -22,6 +22,7 @@ from .utils import (
 
 logger = logging.getLogger(__name__)
 _DEFAULT_LOAD_WAKEWORD_MODEL = load_wakeword_model
+_MAX_CONSECUTIVE_INFERENCE_FAILURES = 3
 
 # Thresholds for detecting unreliable custom-embedding models: a model that
 # repeatedly reports high confidence on quiet/background audio is broken and
@@ -36,7 +37,10 @@ _UNRELIABLE_WINDOW_S: float = 10.0
 
 DetectorResult: TypeAlias = bool | WakeWordDetectionResult
 DetectorCallable: TypeAlias = Callable[[np.ndarray], DetectorResult]
-DetectorFactoryResult: TypeAlias = tuple[DetectorCallable, Callable[[], None] | None, str | None]
+DetectorFactoryResult: TypeAlias = (
+    tuple[DetectorCallable, Callable[[], None] | None, str | None]
+    | tuple[DetectorCallable, Callable[[], None] | None, str | None, WakeWordModelSelection]
+)
 DetectorFactory: TypeAlias = Callable[[], DetectorFactoryResult]
 WakeEventCallback: TypeAlias = Callable[[dict[str, object]], None]
 
@@ -54,6 +58,7 @@ class WakeWordListener:
         threshold: float | None = None,
         keyword: str | None = None,
         backend: str | None = None,
+        fallback_reason: str | None = None,
         event_callback: WakeEventCallback | None = None,
         fallback_detector_factory: DetectorFactory | None = None,
         fallback_keyword: str | None = None,
@@ -67,6 +72,7 @@ class WakeWordListener:
         self._threshold = threshold
         self._keyword = keyword
         self._backend = backend
+        self._fallback_reason = fallback_reason
         self._running = False
         self._attempt_count = 0
         self._detector_generation = 1
@@ -94,7 +100,6 @@ class WakeWordListener:
             "event": "wakeword_listening_cycle_started",
             "reason": reason,
             "threshold": self._threshold,
-            "keyword": self._keyword,
             "backend": self._backend,
             "detector_generation": self._detector_generation,
             "listening_cycle": self._listening_cycle,
@@ -119,7 +124,6 @@ class WakeWordListener:
             "accepted": accepted,
             "threshold": threshold if threshold is not None else self._threshold,
             "confidence": confidence,
-            "keyword": self._keyword,
             "backend": self._backend,
             "detector_generation": self._detector_generation,
             "listening_cycle": self._listening_cycle,
@@ -138,7 +142,6 @@ class WakeWordListener:
         enter_extra: dict[str, object] = {
             "event": "wakeword_listener_loop_entered",
             "threshold": self._threshold,
-            "keyword": self._keyword,
             "backend": self._backend,
             "detector_generation": self._detector_generation,
             "detector_ready": True,
@@ -150,25 +153,38 @@ class WakeWordListener:
             extra=enter_extra,
         )
         self._emit_event("INFO", "Wake-word listener loop entered", enter_extra)
+        consecutive_failures = 0
         try:
             while self._running:
                 frame = await source()
+                self._attempt_count += 1
                 detector_ready = True
                 try:
                     result = await asyncio.get_running_loop().run_in_executor(
                         None, self._detector, frame
                     )
-                except Exception as exc:  # pragma: no cover - defensive guard
-                    logger.exception("Wake-word detection failed: %s", exc)
+                except Exception:
+                    consecutive_failures += 1
+                    logger.error(
+                        "Wake-word detection failed", extra={"event": "wakeword_detector_failed"}
+                    )
+                    if (
+                        self._running
+                        and consecutive_failures >= _MAX_CONSECUTIVE_INFERENCE_FAILURES
+                    ):
+                        self._mark_listening_ended(reason="detector_failed", accepted=False)
+                        raise WakeWordInferenceError(
+                            "Wake-word detector stopped processing audio."
+                        ) from None
                     detector_ready = False
                     result = False
+                else:
+                    consecutive_failures = 0
 
-                self._attempt_count += 1
                 (
                     triggered,
                     threshold,
                     confidence,
-                    keyword,
                     reason,
                     result_extra,
                 ) = self._coerce_result(result)
@@ -187,7 +203,6 @@ class WakeWordListener:
                     "detector_ready": detector_ready,
                     "threshold": threshold,
                     "confidence": confidence,
-                    "keyword": keyword,
                     "accepted": triggered,
                     "accept_reason": accept_reason,
                     "reject_reason": None if triggered else reason,
@@ -202,12 +217,11 @@ class WakeWordListener:
                 }
                 logger.log(
                     log_level,
-                    "Wake-word attempt %d: %s confidence=%.6f threshold=%.3f keyword=%r",
+                    "Wake-word attempt %d: %s confidence=%.6f threshold=%.3f",
                     self._attempt_count,
                     "accepted" if triggered else "rejected",
                     confidence,
                     threshold,
-                    keyword,
                     extra=attempt_extra,
                 )
                 self._emit_event(
@@ -246,7 +260,6 @@ class WakeWordListener:
                             "audio_peak": _peak,
                             "high_confidence_quiet_frames": self._high_confidence_quiet_frames,
                             "unreliable_min_frames": _UNRELIABLE_MIN_FRAMES,
-                            "active_wake_phrase": self._keyword,
                             "active_backend": self._backend,
                         }
                         logger.debug(
@@ -274,7 +287,6 @@ class WakeWordListener:
                         extra={
                             "event": "wakeword_trigger_suppressed_fallback",
                             "confidence": confidence,
-                            "keyword": keyword,
                             "backend": self._backend,
                         },
                     )
@@ -309,7 +321,6 @@ class WakeWordListener:
             exit_extra: dict[str, object] = {
                 "event": "wakeword_listener_loop_exited",
                 "threshold": self._threshold,
-                "keyword": self._keyword,
                 "backend": self._backend,
                 "detector_generation": self._detector_generation,
             }
@@ -325,7 +336,18 @@ class WakeWordListener:
         try:
             self._event_callback({"level": level, "message": message, "extra": dict(extra)})
         except Exception:
-            logger.debug("Wake event callback failed", exc_info=True)
+            logger.debug("Wake event callback failed")
+
+    def _emit_detector_selection(self) -> None:
+        self._emit_event(
+            "INFO",
+            "Wake-word detector selected",
+            {
+                "event": "wakeword_detector_selected",
+                "backend": self._backend,
+                "fallback_reason": self._fallback_reason,
+            },
+        )
 
     async def _activate_fallback(
         self, *, audio_rms: float, audio_peak: float, confidence: float
@@ -342,7 +364,6 @@ class WakeWordListener:
         self._suppress_next_trigger = True
 
         original_backend = self._backend
-        original_keyword = self._keyword
 
         base_extra: dict[str, object] = {
             "confidence": confidence,
@@ -352,8 +373,6 @@ class WakeWordListener:
             "unreliable_rms_max": _UNRELIABLE_RMS_MAX,
             "unreliable_peak_max": _UNRELIABLE_PEAK_MAX,
             "original_backend": original_backend,
-            "original_keyword": original_keyword,
-            "fallback_keyword": self._fallback_keyword,
             "fallback_backend": self._fallback_backend,
             "detector_generation": self._detector_generation,
         }
@@ -361,9 +380,8 @@ class WakeWordListener:
         silence_extra: dict[str, object] = {**base_extra, "event": "high_confidence_silence"}
         logger.warning(
             "Wake-word custom model unreliable: high-confidence on quiet audio "
-            "(backend=%s keyword=%r rms=%.4f peak=%.4f confidence=%.4f)",
+            "(backend=%s rms=%.4f peak=%.4f confidence=%.4f)",
             original_backend,
-            original_keyword,
             audio_rms,
             audio_peak,
             confidence,
@@ -387,27 +405,21 @@ class WakeWordListener:
         loading_extra: dict[str, object] = {
             "event": "wakeword_fallback_loading",
             "original_backend": original_backend,
-            "original_keyword": original_keyword,
-            "fallback_keyword": self._fallback_keyword,
             "fallback_backend": self._fallback_backend,
         }
         self._emit_event("INFO", "Wake-word fallback detector loading", loading_extra)
 
         factory = self._fallback_detector_factory
         try:
-            fallback_detector, fallback_reset, fallback_label = (
-                await asyncio.get_running_loop().run_in_executor(None, factory)
-            )
-        except Exception as exc:
+            result = await asyncio.get_running_loop().run_in_executor(None, factory)
+            fallback_detector, fallback_reset, fallback_label = result[:3]
+        except Exception:
             disabled_extra: dict[str, object] = {
                 "event": "wakeword_backend_fallback_disabled",
-                "error": str(exc),
                 "original_backend": original_backend,
-                "original_keyword": original_keyword,
             }
             logger.error(
-                "Wake-word fallback detector failed to load: %s",
-                exc,
+                "Wake-word fallback detector failed to load",
                 extra=disabled_extra,
             )
             self._emit_event(
@@ -424,15 +436,15 @@ class WakeWordListener:
             self._keyword = fallback_label
         if self._fallback_backend:
             self._backend = self._fallback_backend
+        self._fallback_reason = "custom_model_unreliable"
         self._detector_generation += 1
+        self._emit_detector_selection()
 
         activated_extra: dict[str, object] = {
             "event": "wakeword_backend_fallback_activated",
-            "fallback_keyword": self._keyword,
             "fallback_backend": self._backend,
             "detector_generation": self._detector_generation,
             "original_backend": original_backend,
-            "original_keyword": original_keyword,
             "confidence_at_activation": confidence,
             "audio_rms_at_activation": audio_rms,
             "audio_peak_at_activation": audio_peak,
@@ -443,13 +455,12 @@ class WakeWordListener:
     @staticmethod
     def _coerce_result(
         result: DetectorResult,
-    ) -> tuple[bool, float, float, str | None, str, dict[str, object]]:
+    ) -> tuple[bool, float, float, str, dict[str, object]]:
         if isinstance(result, WakeWordDetectionResult):
             return (
                 result.triggered,
                 result.threshold,
                 result.confidence,
-                result.keyword,
                 result.reason,
                 {
                     "audio_rms": result.audio_rms,
@@ -460,7 +471,7 @@ class WakeWordListener:
                     "target_peak": result.target_peak,
                 },
             )
-        return bool(result), float("nan"), float("nan"), None, "legacy_bool_detector", {}
+        return bool(result), float("nan"), float("nan"), "legacy_bool_detector", {}
 
     def reset(self, *, reason: str = "manual") -> None:
         """Reset detector state when the backend supports it."""
@@ -476,7 +487,6 @@ class WakeWordListener:
                         "reason": reason,
                         "detector_generation": self._detector_generation,
                         "threshold": self._threshold,
-                        "keyword": self._keyword,
                         "backend": self._backend,
                         "reset_supported": self._reset_detector is not None,
                     },
@@ -499,7 +509,6 @@ class WakeWordListener:
                     "rebuild_available": self._rebuild_detector is not None,
                     "detector_generation": self._detector_generation,
                     "threshold": self._threshold,
-                    "keyword": self._keyword,
                     "backend": self._backend,
                 },
             )
@@ -514,14 +523,12 @@ class WakeWordListener:
                     "reset": True,
                     "detector_generation": self._detector_generation,
                     "threshold": self._threshold,
-                    "keyword": self._keyword,
                     "backend": self._backend,
                 },
             )
-        except Exception as exc:  # pragma: no cover - defensive guard
+        except Exception:
             logger.warning(
-                "Wake-word detector reset failed: %s",
-                exc,
+                "Wake-word detector reset failed",
                 extra={"event": "wakeword_detector_reset_failed", "reason": reason},
             )
 
@@ -530,17 +537,16 @@ class WakeWordListener:
             return
         started_at = time.perf_counter()
         try:
-            detector, reset_detector, keyword = self._rebuild_detector()
-        except Exception as exc:  # pragma: no cover - dependency/setup dependent
-            logger.exception(
-                "Wake-word detector rebuild failed: %s",
-                exc,
+            result = self._rebuild_detector()
+            detector, reset_detector, keyword = result[:3]
+        except Exception:
+            logger.error(
+                "Wake-word detector rebuild failed",
                 extra={
                     "event": "wakeword_detector_rebuild_failed",
                     "reason": reason,
                     "detector_generation": self._detector_generation,
                     "threshold": self._threshold,
-                    "keyword": self._keyword,
                     "backend": self._backend,
                 },
             )
@@ -550,8 +556,14 @@ class WakeWordListener:
         self._reset_detector = reset_detector
         if keyword:
             self._keyword = keyword
+        if len(result) == 4:
+            selection = result[3]
+            self._backend = selection.active_backend
+            self._fallback_reason = selection.validation_error
+            self._unreliable_silence_enabled = self._backend == "custom_embedding"
         self._detector_generation += 1
         self._needs_rebuild = False
+        self._emit_detector_selection()
         logger.info(
             "Wake-word detector rebuilt",
             extra={
@@ -559,7 +571,6 @@ class WakeWordListener:
                 "reason": reason,
                 "detector_generation": self._detector_generation,
                 "threshold": self._threshold,
-                "keyword": self._keyword,
                 "backend": self._backend,
                 "reset_supported": self._reset_detector is not None,
                 "duration_s": round(time.perf_counter() - started_at, 3),
@@ -592,17 +603,21 @@ def build_default_detector(
             "Set a valid keyword or leave keyword=None to use the default."
         )
     if model_path is not None and model_path.strip():
-        resolved = Path(model_path)
-        if not resolved.is_file():
+        try:
+            available = Path(model_path).is_file()
+        except OSError:
+            raise WakeWordAssetAccessError(
+                "Wake word model file could not be accessed. "
+                "Check file permissions or choose an accessible ONNX model file."
+            ) from None
+        if not available:
             raise WakeWordError(
-                f"Wake word model file not found: {resolved}. "
-                "Check wake_word.model_path in rex_config.json."
+                "Wake word model file not found. Choose an existing ONNX model file."
             )
 
-    selection: WakeWordModelSelection | None = None
-
-    def _build_detector_instance() -> DetectorFactoryResult:
-        nonlocal selection
+    def _build_detector_instance() -> (
+        tuple[DetectorCallable, Callable[[], None] | None, str, WakeWordModelSelection]
+    ):
         if load_wakeword_model is _DEFAULT_LOAD_WAKEWORD_MODEL:
             model, selection = load_wakeword_model_with_metadata(
                 keyword=keyword,
@@ -637,16 +652,16 @@ def build_default_detector(
 
         reset = getattr(model, "reset", None)
         reset_detector = reset if callable(reset) else None
-        return _detector, reset_detector, active_label
+        return _detector, reset_detector, active_label, selection
 
     try:
-        detector, reset_detector, active_label = _build_detector_instance()
-    except Exception as exc:  # pragma: no cover - dependency/setup dependent
-        raise WakeWordError(f"Failed to load wake-word model: {exc}") from exc
+        detector, reset_detector, active_label, selection = _build_detector_instance()
+    except WakeWordAssetAccessError:
+        raise
+    except Exception:  # pragma: no cover - dependency/setup dependent
+        raise WakeWordError("Failed to load wake-word model") from None
 
-    active_backend = (
-        selection.active_backend if selection is not None else (backend or "openwakeword")
-    )
+    active_backend = selection.active_backend
 
     if poll_interval is None:
         poll_interval = min(0.05, max(0.0, chunk_duration / 2))
@@ -658,7 +673,7 @@ def build_default_detector(
     _fallback_factory: DetectorFactory | None = None
     _fallback_kw: str | None = None
     _fallback_be: str | None = None
-    if active_backend == "custom_embedding" and fallback_to_builtin is not False:
+    if selection.requested_backend == "custom_embedding" and fallback_to_builtin is not False:
         _fb_kw = (fallback_keyword or "hey jarvis").strip()
         _fb_threshold = threshold
 
@@ -682,27 +697,21 @@ def build_default_detector(
         _fallback_kw = _fb_kw
         _fallback_be = "openwakeword"
 
+    detector_diagnostics = {
+        "threshold": threshold,
+        "backend": active_backend,
+        "requested_backend": selection.requested_backend,
+        "used_fallback": selection.used_fallback,
+        "validation_error": selection.validation_error,
+        "reset_supported": reset_detector is not None,
+    }
     logger.info(
         "Wake-word listener configured",
         extra={
+            **detector_diagnostics,
             "event": "wakeword_listener_configured",
-            "threshold": threshold,
             "poll_interval": poll_interval,
             "chunk_duration_s": chunk_duration,
-            "keyword": active_label,
-            "backend": active_backend,
-            "requested_backend": selection.requested_backend if selection else backend,
-            "requested_phrase": selection.requested_phrase if selection else keyword,
-            "requested_model_path": selection.requested_model_path if selection else model_path,
-            "requested_embedding_path": (
-                selection.requested_embedding_path if selection else embedding_path
-            ),
-            "resolved_model_path": selection.resolved_model_path if selection else None,
-            "resolved_embedding_path": selection.resolved_embedding_path if selection else None,
-            "used_fallback": selection.used_fallback if selection else False,
-            "fallback_keyword": selection.fallback_keyword if selection else fallback_keyword,
-            "validation_error": selection.validation_error if selection else None,
-            "reset_supported": reset_detector is not None,
             "unreliable_silence_enabled": _fallback_factory is not None
             or active_backend == "custom_embedding",
             "fallback_factory_available": _fallback_factory is not None,
@@ -711,27 +720,13 @@ def build_default_detector(
     logger.info(
         "Wake-word detector instance ready",
         extra={
+            **detector_diagnostics,
             "event": "wakeword_detector_instance_ready",
-            "threshold": threshold,
-            "keyword": active_label,
-            "backend": active_backend,
-            "requested_backend": selection.requested_backend if selection else backend,
-            "requested_phrase": selection.requested_phrase if selection else keyword,
-            "requested_model_path": selection.requested_model_path if selection else model_path,
-            "requested_embedding_path": (
-                selection.requested_embedding_path if selection else embedding_path
-            ),
-            "resolved_model_path": selection.resolved_model_path if selection else None,
-            "resolved_embedding_path": selection.resolved_embedding_path if selection else None,
-            "used_fallback": selection.used_fallback if selection else False,
-            "fallback_keyword": selection.fallback_keyword if selection else fallback_keyword,
-            "validation_error": selection.validation_error if selection else None,
             "detector_generation": 1,
-            "reset_supported": reset_detector is not None,
         },
     )
 
-    return WakeWordListener(
+    listener = WakeWordListener(
         detector,
         poll_interval=poll_interval,
         reset_detector=reset_detector,
@@ -739,12 +734,15 @@ def build_default_detector(
         threshold=threshold,
         keyword=active_label,
         backend=active_backend,
+        fallback_reason=selection.validation_error,
         event_callback=event_callback,
         fallback_detector_factory=_fallback_factory,
         fallback_keyword=_fallback_kw,
         fallback_backend=_fallback_be,
         unreliable_silence_enabled=(active_backend == "custom_embedding"),
     )
+    listener._emit_detector_selection()
+    return listener
 
 
 __all__ = ["WakeWordListener", "build_default_detector", "load_wakeword_model"]

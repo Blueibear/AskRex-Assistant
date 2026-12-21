@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from rex.file_transactions import atomic_write_text, file_transaction
+from rex.file_transactions import DEFAULT_LOCK_TIMEOUT_SECONDS, atomic_write_text, file_transaction
 from rex.logging_utils import get_logger
 from rex.runtime_paths import config_path as resolve_config_path
 from rex.runtime_paths import env_path as resolve_env_path
@@ -259,6 +259,35 @@ def _parse_float(value: str) -> Optional[float]:
         return None
 
 
+def runtime_transcripts_enabled(config: dict[str, Any]) -> bool:
+    """Keep the absent-key default, but never infer consent from a malformed value."""
+    runtime = config.get("runtime", {})
+    return isinstance(runtime, dict) and runtime.get("transcripts_enabled", True) is True
+
+
+def _recovery_config() -> Dict[str, Any]:
+    # An unreadable preference is not a first run. Preserve the opt-out on repair.
+    config = copy.deepcopy(DEFAULT_CONFIG)
+    config["runtime"]["transcripts_enabled"] = False
+    return config
+
+
+def read_config_snapshot(
+    path: str | Path | None = None, *, lock_timeout: float = DEFAULT_LOCK_TIMEOUT_SECONDS
+) -> dict[str, Any] | None:
+    """Read persisted settings without supplying defaults or repairing the file."""
+    config_path = resolve_config_path(path)
+    with file_transaction(config_path, timeout=lock_timeout):
+        try:
+            with config_path.open(encoding="utf-8") as handle:
+                config = json.load(handle)
+        except FileNotFoundError:
+            return None
+    if not isinstance(config, dict):
+        raise ValueError("Runtime settings must contain a JSON object")
+    return config
+
+
 def load_config(path: str | Path | None = None) -> Dict[str, Any]:
     """Load configuration from JSON file.
 
@@ -271,7 +300,7 @@ def load_config(path: str | Path | None = None) -> Dict[str, Any]:
     Behavior:
         - Creates directory if missing
         - Creates default file if missing
-        - If invalid JSON, renames to .invalid.<timestamp>.json and recreates defaults
+        - Invalid JSON is backed up and repaired with transcripts disabled
     """
     config_path = resolve_config_path(path)
     with file_transaction(config_path):
@@ -294,6 +323,11 @@ def _load_config_locked(config_path: Path) -> Dict[str, Any]:
         # Merge with defaults to ensure all keys exist
         _canonicalize_wakeword_config(config)
         merged = _deep_merge(copy.deepcopy(DEFAULT_CONFIG), config)
+        # Normalize before any migration can treat null or 1 as unset or default.
+        if not isinstance(merged["runtime"], dict):
+            merged["runtime"] = {"transcripts_enabled": False}
+        else:
+            merged["runtime"]["transcripts_enabled"] = runtime_transcripts_enabled(merged)
         _normalize_wake_word_config(merged)
         logger.debug(f"Loaded config from {config_path}")
         return merged
@@ -304,17 +338,20 @@ def _load_config_locked(config_path: Path) -> Dict[str, Any]:
         backup_path = config_path.with_suffix(f".invalid.{timestamp}.json")
         shutil.copy2(config_path, backup_path)
         logger.error(
-            f"Invalid JSON in config file: {exc}. "
-            f"Backed up to {backup_path} and recreating with defaults."
+            "Invalid JSON at line %d, column %d. Backed up to %s. Transcripts disabled.",
+            exc.lineno,
+            exc.colno,
+            backup_path,
         )
 
-        _save_config_locked(copy.deepcopy(DEFAULT_CONFIG), config_path)
-        return copy.deepcopy(DEFAULT_CONFIG)
+        recovered = _recovery_config()
+        _save_config_locked(recovered, config_path)
+        return recovered
 
     except Exception as exc:
-        logger.error(f"Failed to load config from {config_path}: {exc}")
-        logger.info("Using default configuration")
-        return copy.deepcopy(DEFAULT_CONFIG)
+        logger.error("Failed to load config from %s: %s", config_path, type(exc).__name__)
+        logger.info("Using default configuration with transcripts disabled")
+        return _recovery_config()
 
 
 def save_config(
@@ -573,6 +610,7 @@ def get_legacy_env_warnings() -> List[str]:
 
 __all__ = [
     "DEFAULT_CONFIG",
+    "read_config_snapshot",
     "load_config",
     "save_config",
     "migrate_legacy_env_to_config",

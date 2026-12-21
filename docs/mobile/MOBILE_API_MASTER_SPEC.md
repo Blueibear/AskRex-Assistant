@@ -292,14 +292,20 @@ Capabilities response:
     "tts": true,
     "attachments": true,
     "live_voice": false,
-    "notifications": false,
+    "notifications": true,
     "approvals": false,
+    "approval_reviews": true,
     "home_assistant": false
   }
 }
 ```
 
 Each feature is true only after its real backend path and automated tests exist. Configuration alone does not make a capability true. `attachments` (US-086 slice) has no optional ML runtime dependency, so it is reported unconditionally true, like `authentication`.
+
+`approval_reviews` announces the read-only Inbox feed in section 6.6.7.
+`approvals` describes the mobile workflow decision capability and remains false.
+The public `home_assistant` flag remains false. Paired clients with current Home
+permission check live inventory availability through `GET /mobile/home/entities`.
 
 ### 6.3 Chat
 
@@ -444,16 +450,11 @@ Upload response:
 
 To use an uploaded attachment, the client passes its `attachment_id` in the chat request's `attachment_ids` (section 6.3, at most 5 per message). The server re-validates that every referenced ID belongs to the authenticated user, the same paired device, this exact `conversation_id`, and has not expired, returning `FORBIDDEN` (403) otherwise — an attachment can never be referenced from a different conversation, device, or user than the one that uploaded it. Matching chat/SSE/WebSocket responses echo the same safe `attachment` metadata (never a filesystem path) in their `attachments` field.
 
-### 6.6 Explicit scaffolds
+### 6.6 Paired management routes
 
-Until their real ownership, permission, and persistence contracts are implemented, these routes return HTTP 501 with `NOT_IMPLEMENTED` and their capability remains false:
-
-```text
-GET  /mobile/approvals
-GET  /mobile/workflows
-```
-
-A scaffold never returns fake entities, actions, notifications, tasks, settings, approvals, or success states.
+These routes use the current device grant and the authenticated owner's records.
+The backend-owned `tests/mobile_api/contract_vectors.json` at
+`2026-11-30.combined.13` captures the current shared contract.
 
 ### 6.6.1 Notification inbox (contract `2026-11-22.combined.5`)
 
@@ -550,6 +551,34 @@ An invalid or revoked session returns 401. A bootstrap session or missing
 grant returns 403. The phone reads through the authenticated transport with
 an eight-second timeout, aborts reads when the paired visit changes, and
 offers a manual refresh. Changes use the existing desktop settings.
+
+### 6.6.6 Workflow draft titles (contract `2026-11-25.combined.10`)
+
+`GET /mobile/workflows` requires a live paired grant with `workflows.read`.
+Core lists the authenticated owner's private drafts and rechecks the grant
+before disclosure. The response is `{workflows, next_cursor}`. Each row has
+`id`, `title` (up to 256 characters), and the fixed `status` value `draft`.
+This feed exposes draft titles and status. Editing and activation use the
+desktop workflow lifecycle.
+
+### 6.6.7 Inbox workflow reviews (contract `2026-11-25.combined.12`)
+
+`GET /mobile/approvals` requires a live paired grant with `approvals.read`.
+Core reads the same owner-scoped pending draft reviews as section 6.6.4.1
+and rechecks the grant before disclosure. The response is
+`{approvals, next_cursor}`. Rows contain `id`, `workflow_name`, `step`, and
+`waiting_since` (UTC request time). Inbox labels this read-only feed
+Workflow reviews. Review decisions use the trusted desktop Tasks flow.
+The Automations Reviews feed uses `GET /mobile/tasks?type=waiting` and
+requires both `tasks.read` and `approvals.read`.
+
+Both `/mobile/workflows` and `/mobile/approvals` accept `limit` from 1 to 50
+(default 20) and a signed `cursor` bound to the owner, current grant and feed.
+Pages follow opaque ID order. A null `next_cursor` marks the last page.
+Responses include `Cache-Control: no-store` and `Vary: Authorization`.
+Invalid pagination returns 400, an invalid or revoked session returns 401,
+a bootstrap session or missing scope returns 403, and an unreadable store
+returns retryable 503.
 
 ### 6.7 Home Assistant
 

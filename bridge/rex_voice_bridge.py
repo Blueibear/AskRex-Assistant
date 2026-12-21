@@ -23,9 +23,8 @@ import re
 import sys
 import threading
 import time
-import traceback as _traceback
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any, TypeVar
@@ -156,7 +155,7 @@ class _LazyAsyncResource:
         try:
             resource = await asyncio.to_thread(self._load_resource)
         except Exception:
-            logger.exception(
+            logger.error(
                 "Optional %s warmup failed",
                 self._name,
                 extra={
@@ -283,7 +282,6 @@ def emit_log(level: str, message: str, extra: dict[str, object] | None = None) -
 def emit_audio_diagnostic(diagnostic: dict[str, object]) -> None:
     """Forward a structured audio diagnostic to the Electron error channel."""
     user_message = str(diagnostic.get("user_message") or "Voice audio device unavailable.")
-    emit_log("ERROR", "Voice audio device unavailable", diagnostic)
     emit(
         {
             "type": "error",
@@ -323,7 +321,7 @@ def _install_voice_bridge_log_filter() -> None:
 stop_event = threading.Event()
 
 
-def _stdin_watcher() -> None:
+def _stdin_watcher(on_stop: Callable[[], None] | None = None) -> None:
     """Background thread: watch stdin for a stop command."""
     try:
         for raw in sys.stdin:
@@ -333,7 +331,6 @@ def _stdin_watcher() -> None:
             try:
                 cmd = json.loads(raw)
                 if cmd.get("command") == "stop":
-                    stop_event.set()
                     break
             except Exception:
                 pass
@@ -341,6 +338,51 @@ def _stdin_watcher() -> None:
         pass
     # stdin closed or stop received
     stop_event.set()
+    if on_stop is not None:
+        on_stop()
+
+
+async def _run_wake_loop(
+    run: Coroutine[Any, Any, None], wake_ready: asyncio.Event, *, startup_timeout: float = 10.0
+) -> None:
+    """Wait for the active listener, its exit, or the startup deadline."""
+    event_loop = asyncio.get_running_loop()
+    loop_task = asyncio.create_task(run)
+    ready_task = asyncio.create_task(wake_ready.wait())
+
+    def cancel_loop() -> None:
+        # The daemon may receive EOF after the voice loop has already exited.
+        with suppress(RuntimeError):
+            event_loop.call_soon_threadsafe(loop_task.cancel)
+
+    try:
+        threading.Thread(target=_stdin_watcher, args=(cancel_loop,), daemon=True).start()
+        done, _ = await asyncio.wait(
+            (loop_task, ready_task),
+            timeout=startup_timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            if not stop_event.is_set():
+                logger.error(
+                    "GUI voice bridge wake listener failed to arm",
+                    extra={
+                        "event": "voice_bridge_wake_listen_failed",
+                        "voice_bridge_session_id": _VOICE_BRIDGE_SESSION_ID,
+                        "timeout_s": startup_timeout,
+                    },
+                )
+                emit({"type": "error", "code": "wake_listener_timeout"})
+        else:
+            await asyncio.wait((loop_task,))
+            if not loop_task.cancelled():
+                loop_task.result()
+    finally:
+        loop_task.cancel()
+        ready_task.cancel()
+        await asyncio.gather(loop_task, ready_task, return_exceptions=True)
+
+    emit({"type": "state", "state": "idle"})
 
 
 def _run_stub_loop() -> None:
@@ -534,56 +576,18 @@ async def _run_real_loop() -> None:
             "detection_frame_seconds": detection_seconds,
             "detection_hop_seconds": detection_hop_seconds,
             "capture_seconds": capture_seconds,
-            "microphone_label": microphone_label,
             "microphone_device_index": microphone_device_index,
             "wakeword_backend": getattr(active_settings, "wakeword_backend", None),
             "wakeword_threshold": wakeword_threshold,
-            "wakeword_keyword": getattr(active_settings, "wakeword_keyword", None)
-            or getattr(active_settings, "wakeword", None),
-            "wakeword_model_path": getattr(active_settings, "wakeword_model_path", None),
-            "wakeword_embedding_path": getattr(active_settings, "wakeword_embedding_path", None),
+            "wakeword_model_configured": bool(
+                getattr(active_settings, "wakeword_model_path", None)
+            ),
+            "wakeword_embedding_configured": bool(
+                getattr(active_settings, "wakeword_embedding_path", None)
+            ),
             "wakeword_fallback_to_builtin": getattr(
                 active_settings, "wakeword_fallback_to_builtin", True
             ),
-            "wakeword_fallback_keyword": getattr(
-                active_settings, "wakeword_fallback_keyword", "hey jarvis"
-            ),
-            "stt_model": whisper_model,
-            "stt_device": device,
-            "stt_language": language,
-            "tts_provider": getattr(active_settings, "tts_provider", None),
-            "tts_voice": getattr(active_settings, "tts_voice", None),
-        },
-    )
-    emit_log(
-        "INFO",
-        "GUI voice bridge runtime configuration resolved",
-        {
-            "event": "voice_bridge_config",
-            "voice_bridge_session_id": _VOICE_BRIDGE_SESSION_ID,
-            "sample_rate": sample_rate,
-            "detection_frame_seconds": detection_seconds,
-            "detection_hop_seconds": detection_hop_seconds,
-            "capture_seconds": capture_seconds,
-            "microphone_label": microphone_label,
-            "microphone_device_index": microphone_device_index,
-            "wakeword_backend": getattr(active_settings, "wakeword_backend", None),
-            "wakeword_threshold": wakeword_threshold,
-            "wakeword_keyword": getattr(active_settings, "wakeword_keyword", None)
-            or getattr(active_settings, "wakeword", None),
-            "wakeword_model_path": getattr(active_settings, "wakeword_model_path", None),
-            "wakeword_embedding_path": getattr(active_settings, "wakeword_embedding_path", None),
-            "wakeword_fallback_to_builtin": getattr(
-                active_settings, "wakeword_fallback_to_builtin", True
-            ),
-            "wakeword_fallback_keyword": getattr(
-                active_settings, "wakeword_fallback_keyword", "hey jarvis"
-            ),
-            "stt_model": whisper_model,
-            "stt_device": device,
-            "stt_language": language,
-            "tts_provider": getattr(active_settings, "tts_provider", None),
-            "tts_voice": getattr(active_settings, "tts_voice", None),
         },
     )
 
@@ -620,6 +624,52 @@ async def _run_real_loop() -> None:
     )
 
     emit({"type": "status", "status": "loading_wakeword_detector"})
+    wake_ready = asyncio.Event()
+    announced_cycle: int | None = None
+
+    def emit_wakeword_event(payload: dict[str, object]) -> None:
+        nonlocal announced_cycle
+        extra = payload.get("extra")
+        if not isinstance(extra, dict):
+            extra = {"event": "wakeword_event"}
+        emit_log(
+            str(payload.get("level", "INFO")), str(payload.get("message", "Wake-word event")), extra
+        )
+        cycle = extra.get("listening_cycle")
+        if (
+            stop_event.is_set()
+            or extra.get("event") != "wakeword_attempt"
+            or extra.get("detector_ready") is not True
+            or not isinstance(cycle, int)
+            or cycle == announced_cycle
+        ):
+            return
+
+        # The listener has received and evaluated audio for this cycle.
+        announced_cycle = cycle
+        emit_log(
+            "INFO",
+            "Wake listener armed",
+            {"event": "wake_listen_armed", "voice_bridge_session_id": _VOICE_BRIDGE_SESSION_ID},
+        )
+        emit({"type": "state", "state": "wake_listening"})
+        if not wake_ready.is_set():
+            fields = {
+                "event": "voice_bridge_wake_listen_acknowledged",
+                "voice_bridge_session_id": _VOICE_BRIDGE_SESSION_ID,
+            }
+            logger.info("GUI voice bridge wake listen acknowledged", extra=fields)
+            emit_log("INFO", "GUI voice bridge wake listen acknowledged", fields)
+            emit({"type": "ready", "mode": "wake_word"})
+            wake_ready.set()
+            logger.info(
+                "GUI voice bridge ready for wake-word mode",
+                extra={
+                    "event": "voice_bridge_ready",
+                    "voice_bridge_session_id": _VOICE_BRIDGE_SESSION_ID,
+                },
+            )
+
     wake_listener = build_default_detector(
         sample_rate=sample_rate,
         chunk_duration=detection_seconds,
@@ -632,15 +682,7 @@ async def _run_real_loop() -> None:
         backend=getattr(active_settings, "wakeword_backend", None),
         fallback_to_builtin=getattr(active_settings, "wakeword_fallback_to_builtin", True),
         fallback_keyword=getattr(active_settings, "wakeword_fallback_keyword", "hey jarvis"),
-        event_callback=lambda payload: emit_log(
-            str(payload.get("level", "INFO")),
-            str(payload.get("message", "Wake-word event")),
-            (
-                payload.get("extra", {})
-                if isinstance(payload.get("extra"), dict)
-                else {"event": "wakeword_event"}
-            ),
-        ),
+        event_callback=emit_wakeword_event,
     )
 
     emit({"type": "status", "status": "initializing_stt"})
@@ -785,22 +827,9 @@ async def _run_real_loop() -> None:
         )
         emit({"type": "status", "status": "voice_playback_complete"})
 
-    wake_listening_event = asyncio.Event()
-
     def emit_voice_loop_state(status: str) -> None:
         if status in {"idle", "done"}:
             emit({"type": "state", "state": "idle"})
-        elif status == "wake_listening":
-            wake_listening_event.set()
-            emit_log(
-                "INFO",
-                "Wake listener armed",
-                {
-                    "event": "wake_listen_armed",
-                    "voice_bridge_session_id": _VOICE_BRIDGE_SESSION_ID,
-                },
-            )
-            emit({"type": "state", "state": "wake_listening"})
         elif status == "cooldown":
             emit({"type": "state", "state": "cooldown"})
         elif status == "listening":
@@ -819,7 +848,7 @@ async def _run_real_loop() -> None:
             emit(
                 {
                     "type": "error",
-                    "error": "Voice pipeline error; see logs for details.",
+                    "code": "voice_pipeline_error",
                 }
             )
             emit({"type": "state", "state": "idle"})
@@ -838,18 +867,12 @@ async def _run_real_loop() -> None:
         foreground=foreground,
     )
 
-    # Start stdin watcher after startup. On Windows, reading a live stdin pipe
-    # in a background thread during heavy imports can stall bridge readiness.
-    watcher = threading.Thread(target=_stdin_watcher, daemon=True)
-    watcher.start()
-
     # Launch optional warmups before wake-listening is announced so the first
     # user-visible listening window does not also trigger lazy initialization.
     assistant.start_warmup()
     tts.start_warmup()
 
-    # Run the voice loop as a cancellable task and only report bridge readiness
-    # after it has reached the actual wake-listening state.
+    # Keep stdin polling after the heavy imports on Windows.
     emit({"type": "status", "status": "arming_wake_listener"})
     emit_log(
         "INFO",
@@ -866,71 +889,7 @@ async def _run_real_loop() -> None:
             "voice_bridge_session_id": _VOICE_BRIDGE_SESSION_ID,
         },
     )
-    loop_task = asyncio.create_task(voice_loop.run())
-    try:
-        await asyncio.wait_for(wake_listening_event.wait(), timeout=10.0)
-    except TimeoutError:
-        logger.error(
-            "GUI voice bridge wake listener failed to arm",
-            extra={
-                "event": "voice_bridge_wake_listen_failed",
-                "voice_bridge_session_id": _VOICE_BRIDGE_SESSION_ID,
-                "timeout_s": 10.0,
-            },
-        )
-        emit(
-            {
-                "type": "error",
-                "error": "Wake-word listener did not arm within 10 seconds.",
-            }
-        )
-        loop_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await loop_task
-        return
-
-    logger.info(
-        "GUI voice bridge wake listen acknowledged",
-        extra={
-            "event": "voice_bridge_wake_listen_acknowledged",
-            "voice_bridge_session_id": _VOICE_BRIDGE_SESSION_ID,
-        },
-    )
-    emit_log(
-        "INFO",
-        "GUI voice bridge wake listen acknowledged",
-        {
-            "event": "voice_bridge_wake_listen_acknowledged",
-            "voice_bridge_session_id": _VOICE_BRIDGE_SESSION_ID,
-        },
-    )
-    emit({"type": "ready", "mode": "wake_word"})
-    logger.info(
-        "GUI voice bridge ready for wake-word mode",
-        extra={
-            "event": "voice_bridge_ready",
-            "voice_bridge_session_id": _VOICE_BRIDGE_SESSION_ID,
-        },
-    )
-
-    # Cancel the voice loop task when stop_event fires
-    async def _wait_for_stop() -> None:
-        event_loop = asyncio.get_running_loop()
-        await event_loop.run_in_executor(None, stop_event.wait)
-        loop_task.cancel()
-
-    stop_watcher = asyncio.create_task(_wait_for_stop())
-
-    try:
-        await loop_task
-    except asyncio.CancelledError:
-        pass
-    finally:
-        stop_watcher.cancel()
-        with suppress(asyncio.CancelledError):
-            await stop_watcher
-
-    emit({"type": "state", "state": "idle"})
+    await _run_wake_loop(voice_loop.run(), wake_ready)
 
 
 def main() -> None:
@@ -943,6 +902,7 @@ def main() -> None:
         help="Selected Chromium microphone label to map to the wake-word audio backend",
     )
     args = parser.parse_args()
+    from rex.assistant_errors import WakeWordAssetAccessError, WakeWordError, WakeWordInferenceError
     from rex.identity import validate_user_id
 
     _SESSION_USER_ID = validate_user_id(args.user)
@@ -951,12 +911,21 @@ def main() -> None:
     # simulate listening because that hides microphone/dependency failures.
     try:
         asyncio.run(_run_real_loop())
-    except ImportError as exc:
+    except ImportError:
         # Voice dependencies (whisper, sounddevice, openWakeWord, etc.) missing
-        emit({"type": "error", "error": f"Voice dependencies unavailable: {exc}"})
+        emit({"type": "error", "code": "dependencies_unavailable"})
         sys.exit(1)
-    except Exception as exc:
-        emit({"type": "error", "error": str(exc), "traceback": _traceback.format_exc()})
+    except WakeWordAssetAccessError:
+        emit({"type": "error", "code": "wake_model_inaccessible"})
+        sys.exit(1)
+    except WakeWordInferenceError:
+        emit({"type": "error", "code": "wake_detector_inference_failed"})
+        sys.exit(1)
+    except WakeWordError:
+        emit({"type": "error", "code": "wake_model_unavailable"})
+        sys.exit(1)
+    except Exception:
+        emit({"type": "error", "code": "voice_pipeline_error"})
         sys.exit(1)
 
 

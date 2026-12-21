@@ -38,6 +38,12 @@
 > quality and resource tradeoffs plus separate approval is required before
 > adding an AskRex provider. See the Model Layer in the unified build spec.
 
+> **Release readiness reference - 2026-12-12**
+> Apply the owner-approved engineering reference through the existing security,
+> Doctor and physical release requirements. See the unified build spec and
+> active checklist for the mapped work. Preserve signed release acceptance
+> and defer standalone digital sovereignty implementation until Rex is ready.
+
 ### Integrated execution order - 2026-08-08
 
 Use this order for task selection after the reconciliation above. Select the first story below that still has any unchecked acceptance criterion:
@@ -4138,7 +4144,9 @@ that could shadow standard-library imports. Forge also checks
 the exact input and output schemas against a bounded, self-contained object
 schema subset without resolving references. Both checks produce static
 evidence. A passing offline static review also binds the exact quarantined files,
-publisher review and wheel bytes. Version 2 of the pin covers each candidate
+publisher review and wheel bytes. Literal absolute imports from external
+dependencies must match the module or package named in the reviewed wheel layout,
+including the path below the top-level package. Version 2 of the pin covers each candidate
 file directly so the receiver can verify the exact inputs without reading the
 owner's quarantine store. The static status report carries the version and pin.
 The trusted coordinator can prepare a fresh one-use key and review pin for a

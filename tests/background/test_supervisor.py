@@ -22,6 +22,8 @@ from rex.background.supervisor import (
 )
 from rex.background.types import HealthState
 
+pytestmark = pytest.mark.usefixtures("background_voice_opt_in")
+
 
 @dataclass
 class _FakeChild:
@@ -143,6 +145,68 @@ def test_core_starts_before_voice_and_waits_for_endpoint(tmp_path: Path) -> None
     supervisor.tick()
     assert supervisor.health().voice_agent.state is HealthState.READY
     supervisor.stop()
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        None,
+        "{",
+        "{}",
+        '{"runtime":{"background_voice_enabled":1}}',
+        '{"runtime":{"background_voice_enabled":false}}',
+    ],
+)
+def test_saved_listening_opt_out_blocks_old_startup_and_recovery(
+    tmp_path: Path, settings: str | None, background_voice_opt_in: Path
+) -> None:
+    if settings is None:
+        background_voice_opt_in.unlink()
+    else:
+        background_voice_opt_in.write_text(settings, encoding="utf-8")
+    factory = _FakeProcessFactory()
+    supervisor = _supervisor(tmp_path, factory)
+    supervisor.start()
+    try:
+        _write_core_endpoint(supervisor.paths, factory.children["core"][0].pid)
+        supervisor.tick()
+        supervisor.paths.voice_recovery_file.touch()
+        supervisor.tick()
+
+        assert factory.children["voice_agent"] == []
+        assert supervisor.health().core.state is HealthState.READY
+        assert supervisor.health().voice_agent.state is HealthState.PAUSED
+        assert not supervisor.paths.voice_recovery_file.exists()
+    finally:
+        supervisor.stop()
+
+
+def test_saved_listening_opt_out_stops_only_voice_before_recovery(
+    tmp_path: Path, background_voice_opt_in: Path
+) -> None:
+    factory = _FakeProcessFactory()
+    supervisor = _supervisor(tmp_path, factory)
+    supervisor.start()
+    try:
+        core = factory.children["core"][0]
+        _write_core_endpoint(supervisor.paths, core.pid)
+        supervisor.tick()
+        voice = factory.children["voice_agent"][0]
+        background_voice_opt_in.write_text(
+            '{"runtime":{"background_voice_enabled":false}}', encoding="utf-8"
+        )
+
+        supervisor.paths.voice_recovery_file.touch()
+        supervisor.tick()
+        supervisor.tick()
+
+        assert factory.children["voice_agent"] == [voice]
+        assert voice.poll() is not None
+        assert core.poll() is None
+        assert supervisor.health().voice_agent.state is HealthState.PAUSED
+        assert not supervisor.paths.voice_recovery_file.exists()
+    finally:
+        supervisor.stop()
 
 
 def test_voice_crash_restarts_without_restarting_core(tmp_path: Path) -> None:
@@ -446,6 +510,8 @@ def _write_voice_health(
     pid: int,
     state: HealthState,
     detail_code: str | None = None,
+    *,
+    observed_at: float = 100.0,
 ) -> None:
     paths.state_dir.mkdir(parents=True, exist_ok=True)
     paths.voice_agent_health_file.write_text(
@@ -454,7 +520,7 @@ def _write_voice_health(
                 "component": "voice_agent",
                 "state": state.value,
                 "detail_code": detail_code,
-                "observed_at": 100.0,
+                "observed_at": observed_at,
                 "pid": pid,
             }
         )
@@ -477,6 +543,194 @@ def test_voice_waits_for_child_readiness_signal(tmp_path: Path) -> None:
 
     _write_voice_health(supervisor.paths, voice.pid, HealthState.READY)
     supervisor.tick()
+    assert supervisor.health().voice_agent.state is HealthState.READY
+    supervisor.stop()
+
+
+@pytest.mark.parametrize("publishes_starting", [False, True])
+def test_stalled_voice_start_stops_only_voice_and_can_be_retried(
+    tmp_path: Path, publishes_starting: bool
+) -> None:
+    now = [100.0]
+    factory = _FakeProcessFactory()
+    supervisor = _supervisor(tmp_path, factory, now=now)
+    supervisor.start()
+    core = factory.children["core"][0]
+    _write_core_endpoint(supervisor.paths, core.pid)
+    supervisor.tick()
+    voice = factory.children["voice_agent"][0]
+
+    for timestamp in (189.0, 190.0):
+        now[0] = timestamp
+        if publishes_starting:
+            _write_voice_health(
+                supervisor.paths, voice.pid, HealthState.STARTING, observed_at=timestamp
+            )
+        supervisor.tick()
+        if timestamp == 189.0:
+            assert supervisor.health().voice_agent.state is HealthState.STARTING
+            assert voice.poll() is None
+
+    assert voice.poll() is not None
+    assert core.poll() is None
+    assert supervisor.health().core.state is HealthState.READY
+    assert supervisor.health().voice_agent.state is HealthState.FAILED
+    assert supervisor.health().voice_agent.detail_code == "voice_start_timeout"
+    assert not supervisor.paths.voice_agent_health_file.exists()
+
+    now[0] += 120
+    supervisor.tick()
+    assert factory.children["voice_agent"] == [voice]
+
+    supervisor.paths.voice_recovery_file.touch()
+    supervisor.tick()
+    replacement = factory.children["voice_agent"][1]
+    now[0] += 89
+    _write_voice_health(supervisor.paths, replacement.pid, HealthState.READY, observed_at=now[0])
+    supervisor.tick()
+    now[0] += 1
+    supervisor.tick()
+    assert supervisor.health().voice_agent.state is HealthState.READY
+    assert replacement.poll() is None
+    supervisor.stop()
+
+
+def test_voice_start_timeout_retains_unstoppable_child_without_trusting_late_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [100.0]
+    factory = _FakeProcessFactory()
+    supervisor = _supervisor(tmp_path, factory, now=now)
+    supervisor.start()
+    core = factory.children["core"][0]
+    _write_core_endpoint(supervisor.paths, core.pid)
+    supervisor.tick()
+    voice = factory.children["voice_agent"][0]
+
+    def refuse_stop(child: _FakeChild) -> None:
+        assert child is voice
+        raise PermissionError("synthetic access denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_FakeChild, "terminate", refuse_stop)
+        now[0] += 90
+        supervisor.tick()
+        assert supervisor.health().voice_agent.detail_code == "stop_failed"
+        _write_voice_health(supervisor.paths, voice.pid, HealthState.READY, observed_at=now[0])
+        supervisor.tick()
+        assert supervisor.health().voice_agent.state is HealthState.FAILED
+        assert supervisor.health().voice_agent.detail_code == "stop_failed"
+
+    voice.returncode = 1
+    supervisor.tick()
+    now[0] += 5
+    supervisor.tick()
+    assert factory.children["voice_agent"] == [voice]
+    assert core.poll() is None
+    assert supervisor.health().voice_agent.detail_code == "stop_failed"
+    supervisor.stop()
+
+
+@pytest.mark.parametrize("already_exited", [False, True])
+def test_wake_stall_retires_only_current_voice_and_waits_for_recovery(
+    tmp_path: Path, already_exited: bool
+) -> None:
+    now = [100.0]
+    factory = _FakeProcessFactory()
+    supervisor = _supervisor(tmp_path, factory, now=now)
+    supervisor.start()
+    core = factory.children["core"][0]
+    _write_core_endpoint(supervisor.paths, core.pid)
+    supervisor.tick()
+    voice = factory.children["voice_agent"][0]
+    _write_voice_health(supervisor.paths, voice.pid, HealthState.READY, observed_at=now[0])
+    supervisor.tick()
+    assert supervisor.health().voice_agent.state is HealthState.READY
+
+    _write_voice_health(
+        supervisor.paths, voice.pid, HealthState.FAILED, "wakeword_unavailable", observed_at=now[0]
+    )
+    if already_exited:
+        voice.returncode = 1
+    supervisor.tick()
+    assert voice.poll() is not None
+    assert core.poll() is None
+    assert supervisor.health().voice_agent.state is HealthState.FAILED
+    assert supervisor.health().voice_agent.detail_code == "wakeword_unavailable"
+    assert not supervisor.paths.voice_agent_health_file.exists()
+
+    now[0] += 60
+    supervisor.tick()
+    assert factory.children["voice_agent"] == [voice]
+    supervisor.paths.voice_recovery_file.touch()
+    supervisor.tick()
+    assert len(factory.children["voice_agent"]) == 2
+    assert factory.children["core"] == [core]
+    supervisor.stop()
+
+
+@pytest.mark.parametrize("record", ["stale", "missing", "wrong_pid"])
+def test_voice_heartbeat_timeout_stops_only_voice_and_waits_for_recovery(
+    tmp_path: Path, record: str
+) -> None:
+    now = [100.0]
+    factory = _FakeProcessFactory()
+    supervisor = _supervisor(tmp_path, factory, now=now)
+    supervisor.start()
+    core = factory.children["core"][0]
+    _write_core_endpoint(supervisor.paths, core.pid)
+    supervisor.tick()
+    voice = factory.children["voice_agent"][0]
+    _write_voice_health(supervisor.paths, voice.pid, HealthState.READY)
+    supervisor.tick()
+
+    now[0] = 104.9
+    if record == "missing":
+        supervisor.paths.voice_agent_health_file.unlink()
+    elif record == "wrong_pid":
+        _write_voice_health(supervisor.paths, core.pid, HealthState.READY, observed_at=now[0])
+    supervisor.tick()
+    assert voice.poll() is None
+
+    now[0] = 105.1
+    supervisor.tick()
+    assert voice.poll() is not None
+    assert core.poll() is None
+    assert supervisor.health().core.state is HealthState.READY
+    assert supervisor.health().voice_agent.state is HealthState.FAILED
+    assert supervisor.health().voice_agent.detail_code == "voice_heartbeat_timeout"
+    assert not supervisor.paths.voice_agent_health_file.exists()
+
+    now[0] += 60
+    supervisor.tick()
+    assert factory.children["voice_agent"] == [voice]
+    supervisor.paths.voice_recovery_file.touch()
+    supervisor.tick()
+    replacement = factory.children["voice_agent"][1]
+    _write_voice_health(supervisor.paths, replacement.pid, HealthState.READY, observed_at=now[0])
+    supervisor.tick()
+    assert supervisor.health().voice_agent.state is HealthState.READY
+    assert factory.children["core"] == [core]
+    supervisor.stop()
+
+
+def test_new_voice_heartbeat_extends_health_after_readiness(tmp_path: Path) -> None:
+    now = [100.0]
+    factory = _FakeProcessFactory()
+    supervisor = _supervisor(tmp_path, factory, now=now)
+    supervisor.start()
+    _write_core_endpoint(supervisor.paths, factory.children["core"][0].pid)
+    supervisor.tick()
+    voice = factory.children["voice_agent"][0]
+    _write_voice_health(supervisor.paths, voice.pid, HealthState.READY)
+    supervisor.tick()
+
+    now[0] = 104.0
+    _write_voice_health(supervisor.paths, voice.pid, HealthState.READY, observed_at=now[0])
+    supervisor.tick()
+    now[0] = 106.0
+    supervisor.tick()
+    assert voice.poll() is None
     assert supervisor.health().voice_agent.state is HealthState.READY
     supervisor.stop()
 
@@ -1245,7 +1499,13 @@ def test_core_startup_timeout_terminate_failure_is_contained_without_duplicate(
     assert supervisor.health().voice_agent.detail_code == "core_unavailable"
 
 
-def test_nan_voice_child_health_is_not_treated_as_ready(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "invalid_fields",
+    [{"observed_at": float("nan")}, {"observed_at": 2**2048}, {"detail_code": []}],
+)
+def test_invalid_voice_health_is_ignored_until_a_current_valid_record(
+    tmp_path: Path, invalid_fields: dict[str, object]
+) -> None:
     factory = _FakeProcessFactory()
     now = [100.0]
     supervisor = _supervisor(tmp_path, factory, now=now)
@@ -1255,7 +1515,7 @@ def test_nan_voice_child_health_is_not_treated_as_ready(tmp_path: Path) -> None:
     voice = factory.children["voice_agent"][0]
     _write_voice_health(supervisor.paths, voice.pid, HealthState.READY)
     payload = json.loads(supervisor.paths.voice_agent_health_file.read_text(encoding="utf-8"))
-    payload["observed_at"] = float("nan")
+    payload.update(invalid_fields)
     supervisor.paths.voice_agent_health_file.write_text(
         json.dumps(payload) + "\n", encoding="utf-8"
     )
@@ -1263,6 +1523,16 @@ def test_nan_voice_child_health_is_not_treated_as_ready(tmp_path: Path) -> None:
     supervisor.tick()
 
     assert supervisor.health().voice_agent.state is HealthState.STARTING
+    assert supervisor.health().core.state is HealthState.READY
+
+    supervisor.paths.voice_agent_health_file.write_bytes(b"\xff")
+    supervisor.tick()
+    assert supervisor.health().voice_agent.state is HealthState.STARTING
+
+    _write_voice_health(supervisor.paths, voice.pid, HealthState.READY)
+    supervisor.tick()
+    assert supervisor.health().voice_agent.state is HealthState.READY
+    supervisor.stop()
 
 
 def test_tick_keeps_runtime_alive_when_aggregate_health_write_temporarily_fails(

@@ -35,13 +35,10 @@ function WakeWordStatusPanel({ status }: { status: WakeWordStatus | null }): Rea
         {status.assetKind !== 'builtin' && (
           <>
             <div>
-              Expected asset path: <span className="break-all text-text-primary">{status.assetPath}</span>
+              Asset file: <span className="text-text-primary">{status.assetExists ? 'present' : 'unavailable'}</span>
             </div>
             <div>
-              Asset file: <span className="text-text-primary">{status.assetExists ? 'present' : 'missing'}</span>
-            </div>
-            <div>
-              Built-in fallback: <span className="text-text-primary">{status.fallbackActive ? `active (${status.fallbackKeyword})` : status.fallbackEnabled ? `configured (${status.fallbackKeyword})` : 'disabled'}</span>
+              Built-in fallback: <span className="text-text-primary">{status.fallbackEnabled ? `configured (${status.fallbackKeyword})` : 'disabled'}</span>
             </div>
           </>
         )}
@@ -57,7 +54,8 @@ export function VoiceSettingsSection(): React.ReactElement {
     form,
     setForm,
     loading,
-    runtimeAudioDevices,
+    runtimeAudio,
+    refreshRuntimeAudio,
     mics,
     savedField,
     testing,
@@ -142,7 +140,8 @@ export function VoiceSettingsSection(): React.ReactElement {
 
       <RuntimeAudioDeviceSelectors
         form={form}
-        devices={runtimeAudioDevices}
+        inventory={runtimeAudio}
+        onRefresh={refreshRuntimeAudio}
         savedField={savedField}
         onChange={handleFieldChange}
       />

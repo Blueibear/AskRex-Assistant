@@ -40,7 +40,7 @@ except ImportError:
 
 
 from rex.assistant_errors import ConfigurationError
-from rex.config_manager import get_legacy_env_warnings
+from rex.config_manager import get_legacy_env_warnings, runtime_transcripts_enabled
 from rex.log_paths import DEFAULT_ERROR_LOG_FILE, DEFAULT_RUNTIME_LOG_FILE
 from rex.logging_utils import get_logger, set_global_level
 from rex.runtime_paths import env_path as resolve_env_path
@@ -1447,7 +1447,7 @@ def build_app_config(json_config: dict) -> AppConfig:
         detection_frame_seconds=_coerce_float(json_config, "runtime.detection_frame_seconds", 1.0),
         capture_seconds=_coerce_float(json_config, "runtime.capture_seconds", 5.0),
         memory_max_turns=_coerce_int(json_config, "runtime.memory_max_turns", 50),
-        transcripts_enabled=bool(_get_nested(json_config, "runtime.transcripts_enabled", True)),
+        transcripts_enabled=runtime_transcripts_enabled(json_config),
         transcripts_dir=Path(_get_nested(json_config, "runtime.transcripts_dir", "transcripts")),
         session_ttl_hours=_coerce_int(json_config, "runtime.session_ttl_hours", 8),
         default_user=_get_nested(json_config, "runtime.active_user"),
@@ -1752,6 +1752,14 @@ def reload_settings(
 ) -> AppConfig:
     """Reload configuration, optionally with new JSON config."""
     return load_config(env_path=env_path, reload=True, json_config=json_config)
+
+
+def transcripts_permitted(settings_obj: object) -> bool:
+    """A reload can withdraw recording from assistants holding an older snapshot."""
+    return (
+        getattr(settings_obj, "transcripts_enabled", False) is True
+        and getattr(_cached_config, "transcripts_enabled", False) is True
+    )
 
 
 def _redact_config_credentials(value: Any) -> object:

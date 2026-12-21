@@ -53,9 +53,11 @@ before registration. The optional Craft adapter must dispatch only a
 separately consented synthetic build context.
 
 The offline review reports source syntax, input schema, output schema and
-approved wheel results for the same sealed candidate digest. It rereads a
-passing wheel handoff and confirms that the scoped quarantine record still
-matches before reporting verdicts. Later evaluation must verify the bytes
+approved wheel results for the same sealed candidate digest. Absolute and
+relative imports of an ordinary name from a bundled Python namespace package
+require the exact child in the sealed source tree. Before reporting verdicts,
+the reviewer rereads a passing wheel handoff and confirms the scoped
+quarantine record still matches. Later evaluation must verify the bytes
 it actually uses. The version 2 review input pin binds the sealed candidate
 digest, publisher evidence digest, and every candidate file and wheel name
 and content hash. The receiver can recompute it from the reviewed byte

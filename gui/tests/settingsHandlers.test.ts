@@ -45,11 +45,6 @@ const { mockBackgroundRuntime } = vi.hoisted(() => ({
 }))
 vi.mock('../src/main/backgroundRuntime', () => mockBackgroundRuntime)
 
-const { mockModelDiscovery } = vi.hoisted(() => ({
-  mockModelDiscovery: { discoverAiModelsAtEndpoint: vi.fn() }
-}))
-vi.mock('../src/main/modelDiscovery', () => mockModelDiscovery)
-
 const { mockVault } = vi.hoisted(() => ({
   mockVault: {
     vaultSetSecret: vi.fn(),
@@ -93,10 +88,6 @@ describe('settings vault routing (S4)', () => {
     mockIntegrationStatus.reconcileIntegrationStatuses.mockReset().mockResolvedValue(undefined)
     mockBackgroundRuntime.applyBackgroundVoicePreference.mockReset().mockReturnValue({ ok: true })
     mockBackgroundRuntime.recoverBackgroundVoice.mockReset().mockReturnValue({ ok: true })
-    mockModelDiscovery.discoverAiModelsAtEndpoint.mockReset().mockResolvedValue({
-      ok: true,
-      models: []
-    })
     mockVault.vaultSetSecret.mockReset().mockResolvedValue(ref)
     mockVault.vaultHasSecret.mockReset().mockResolvedValue(false)
     mockVault.vaultDeleteSecret.mockReset().mockResolvedValue(true)
@@ -560,36 +551,34 @@ describe('settings vault routing (S4)', () => {
 
   it('discovers Ollama models only from the configured runtime endpoint', async () => {
     rexConfig = { ollama: { base_url: 'http://ollama.local:11434' } }
-    mockModelDiscovery.discoverAiModelsAtEndpoint.mockResolvedValue({
-      ok: true,
-      models: ['llama3.2:3b']
-    })
-
-    await expect(invoke('rex:discoverAiModels', 'ollama')).resolves.toEqual({
-      ok: true,
-      models: ['llama3.2:3b']
-    })
-    expect(mockModelDiscovery.discoverAiModelsAtEndpoint).toHaveBeenCalledWith(
-      'ollama',
-      'http://ollama.local:11434'
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({ models: [{ name: 'llama3.2:3b' }] })
     )
+    try {
+      await expect(invoke('rex:discoverAiModels', 'ollama', 'https://ignored.invalid')).resolves.toEqual({
+        ok: true,
+        models: ['llama3.2:3b']
+      })
+      expect(fetchSpy).toHaveBeenCalledWith('http://ollama.local:11434/api/tags', expect.any(Object))
+    } finally {
+      fetchSpy.mockRestore()
+    }
   })
 
   it('discovers LM Studio models only from the configured OpenAI-compatible endpoint', async () => {
     rexConfig = { openai: { base_url: 'http://lmstudio.local:1234/v1' } }
-    mockModelDiscovery.discoverAiModelsAtEndpoint.mockResolvedValue({
-      ok: true,
-      models: ['qwen/qwen3-8b']
-    })
-
-    await expect(invoke('rex:discoverAiModels', 'lmstudio')).resolves.toEqual({
-      ok: true,
-      models: ['qwen/qwen3-8b']
-    })
-    expect(mockModelDiscovery.discoverAiModelsAtEndpoint).toHaveBeenCalledWith(
-      'lmstudio',
-      'http://lmstudio.local:1234/v1'
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({ data: [{ id: 'qwen/qwen3-8b' }] })
     )
+    try {
+      await expect(invoke('rex:discoverAiModels', 'lmstudio')).resolves.toEqual({
+        ok: true,
+        models: ['qwen/qwen3-8b']
+      })
+      expect(fetchSpy).toHaveBeenCalledWith('http://lmstudio.local:1234/v1/models', expect.any(Object))
+    } finally {
+      fetchSpy.mockRestore()
+    }
   })
 
   it('rejects unsupported model discovery kinds without accepting a renderer URL', async () => {
@@ -601,7 +590,7 @@ describe('settings vault routing (S4)', () => {
       models: [],
       error: 'Unsupported model discovery provider'
     })
-    expect(mockModelDiscovery.discoverAiModelsAtEndpoint).not.toHaveBeenCalled()
+    expect(mockConfigStore.readRexConfigStrict).not.toHaveBeenCalled()
   })
 
   it('returns a generic configuration error without leaking config read failures', async () => {
@@ -616,7 +605,6 @@ describe('settings vault routing (S4)', () => {
       error: 'Model discovery configuration could not be read'
     })
     expect(JSON.stringify(result)).not.toContain('marker-should-not-leak')
-    expect(mockModelDiscovery.discoverAiModelsAtEndpoint).not.toHaveBeenCalled()
   })
 
 })

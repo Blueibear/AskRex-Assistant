@@ -328,11 +328,11 @@ def export_transcript(
     *,
     transcripts_dir: Path | None = None,
 ) -> Path:
+    sanitized_key = _validate_user_key(user_key)
     cfg = load_config()
-    if not cfg.transcripts_enabled:
+    if cfg.transcripts_enabled is not True:
         raise ConfigurationError("Transcript export is disabled in configuration.")
 
-    sanitized_key = _validate_user_key(user_key)
     transcripts_base = Path(transcripts_dir or cfg.transcripts_dir)
     transcripts_root = transcripts_base / sanitized_key
     _validate_path_within(transcripts_root, transcripts_base)

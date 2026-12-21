@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from rex.identity import validate_user_id
+from rex.runtime.cancellation import current_turn_cancellation
 
 
 def _normalise_claim_text(text: str) -> str:
@@ -274,7 +275,7 @@ class EvidenceLedger:
     * Size is bounded so a misbehaving loop cannot grow it without limit.
     """
 
-    __slots__ = ("_entries", "_max_sources", "_requester_user_id")
+    __slots__ = ("_entries", "_max_sources", "_requester_user_id", "_turn")
 
     def __init__(
         self,
@@ -289,6 +290,11 @@ class EvidenceLedger:
         )
         self._max_sources = max_sources
         self._entries: dict[str, SourceEvidence] = {}
+        self._turn = current_turn_cancellation()
+
+    def belongs_to_current_turn(self) -> bool:
+        """Bind admission to the same runtime turn, including across worker threads."""
+        return self._turn is current_turn_cancellation()
 
     @property
     def requester_user_id(self) -> str | None:

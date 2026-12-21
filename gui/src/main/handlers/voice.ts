@@ -4,40 +4,65 @@ import type { ChildProcess } from 'child_process'
 import { bridgeSpawnOptions, resolveBridgePath, resolvePythonCommand } from '../bridgeResolver'
 import { appendElectronLog } from './logs'
 import { privateSessionPayload, type ElectronSessionIdentity } from '../sessionIdentity'
+import type { VoiceStateUpdate, WakeDetectorStatus } from '../../types/ipc'
 
 let voiceProcess: ChildProcess | null = null
+let voiceStartup: { result: Promise<VoiceStartResult>; cancellation: AbortController } | null = null
 let currentVoiceState = 'idle'
+let wakeDetector: WakeDetectorStatus | undefined
 
 type BridgeResult<T> = T & { ok: boolean; error?: string }
 type VoiceStartOptions = { microphoneLabel?: string }
+type VoiceStartResult = { ok: boolean; error?: string }
 type VoiceBridgeEvent = {
   type: string
   state?: string
   text?: string
   role?: string
   timestamp?: number
-  error?: string
   status?: string
   turn_id?: string
   sequence?: number
   terminal?: boolean
-  level?: string
-  message?: string
   extra?: Record<string, unknown>
-  traceback?: string
   code?: string
-  device_kind?: string
 }
 type VoiceBridgeEventContext = {
   process: ChildProcess
-  settleStartup: (result: { ok: boolean; error?: string }) => void
-  failStartup: (error: string) => void
+  settleStartup: (result: VoiceStartResult) => void
+  failStartup: (error: string, terminal?: boolean) => void
   setStartupStatus: (status: string) => void
 }
 type VoiceBridgeEventHandler = (
   event: VoiceBridgeEvent,
   context: VoiceBridgeEventContext
 ) => void
+
+const VOICE_STATES = new Set([
+  'idle', 'wake_listening', 'listening', 'followup_listening', 'processing', 'speaking',
+  'cooldown', 'thinking', 'executing', 'done', 'error'
+])
+const VOICE_STATUSES = new Set([
+  'importing_rex', 'importing_assistant', 'importing_voice_loop', 'importing_wakeword_detector',
+  'loading_config', 'initializing_services', 'loading_plugins', 'creating_assistant',
+  'initializing_microphone', 'loading_wakeword_detector', 'initializing_stt', 'initializing_tts',
+  'initializing_acknowledgement', 'arming_wake_listener', 'request_captured', 'preparing_voice',
+  'voice_playback_complete'
+])
+const VOICE_BRIDGE_LOG_EVENTS = new Set([
+  'wakeword_listener_configured', 'wakeword_detector_instance_ready', 'wakeword_detected',
+  'wakeword_backend_fallback_disabled', 'wakeword_backend_fallback_activated',
+  'wake_listen_armed', 'voice_bridge_tts_path_selected', 'voice_bridge_tts_path_result'
+])
+const VOICE_ERROR_MESSAGES = new Map([
+  ['microphone_unavailable', 'Microphone unavailable. Reconnect or select a microphone in Voice settings, then check your operating-system microphone permissions.'],
+  ['speaker_unavailable', 'Speaker output unavailable. Reconnect or select an output device in Voice settings, then check your operating-system sound output.'],
+  ['dependencies_unavailable', 'Voice dependencies are unavailable. Check Voice settings and repair the AskRex installation if the problem continues.'],
+  ['wake_model_unavailable', 'The wake-word model could not be loaded. Check the wake-word selection in Voice settings and try again.'],
+  ['wake_model_inaccessible', 'The wake-word file could not be accessed. Check file permissions or choose an accessible file in Voice settings.'],
+  ['wake_detector_inference_failed', 'The wake-word detector stopped processing audio. Check the wake-word selection in Voice settings, then start listening again.'],
+  ['wake_listener_timeout', 'The wake-word listener did not start. Check the microphone and wake-word selection in Voice settings.']
+])
 
 function normalizeMicrophoneLabel(options: VoiceStartOptions | undefined): string | undefined {
   const label = typeof options?.microphoneLabel === 'string' ? options.microphoneLabel.trim() : ''
@@ -69,7 +94,8 @@ function broadcastVoiceEvent(channel: string, data: unknown): void {
 
 function setVoiceState(state: string): void {
   currentVoiceState = state
-  broadcastVoiceEvent('rex:voiceState', { state })
+  if (state === 'error' || !voiceProcess) wakeDetector = undefined
+  broadcastVoiceEvent('rex:voiceState', getCurrentVoiceUpdate())
 }
 
 function parseVoiceBridgeEvent(line: string): VoiceBridgeEvent | null {
@@ -98,7 +124,7 @@ function handleVoiceStatusEvent(
   event: VoiceBridgeEvent,
   context: VoiceBridgeEventContext
 ): void {
-  if (!event.status) return
+  if (!event.status || !VOICE_STATUSES.has(event.status)) return
   context.setStartupStatus(event.status.replace(/_/g, ' '))
   appendElectronLog('DEBUG', 'GUI voice bridge status', {
     event: 'voice_bridge_status',
@@ -129,18 +155,36 @@ function handleVoiceTurnStatusEvent(event: VoiceBridgeEvent): void {
 }
 
 function handleVoiceLogEvent(event: VoiceBridgeEvent, context: VoiceBridgeEventContext): void {
-  appendElectronLog(event.level ?? 'INFO', event.message ?? 'GUI voice bridge log', {
-    ...(event.extra ?? {}),
-    source_logger: 'rex_voice_bridge',
-    pid: context.process.pid
-  })
+  const code = event.extra?.event
+  if (code === 'wakeword_detector_selected') {
+    const backend = event.extra?.backend
+    const fallbackReason = event.extra?.fallback_reason
+    if (backend !== 'openwakeword' && backend !== 'custom_onnx' && backend !== 'custom_embedding') return
+    if (fallbackReason !== null && (
+      backend !== 'openwakeword' || (
+        fallbackReason !== 'asset_missing_or_empty' && fallbackReason !== 'asset_load_failed' &&
+        fallbackReason !== 'asset_unreadable' && fallbackReason !== 'custom_model_unreliable' &&
+        fallbackReason !== 'builtin_keyword_unavailable'
+      )
+    )) return
+    if (wakeDetector?.backend === backend && wakeDetector.fallbackReason === fallbackReason) return
+    wakeDetector = { backend, fallbackReason }
+    appendElectronLog('INFO', 'GUI wake-word detector selected', {
+      event: code, backend, fallbackReason, pid: context.process.pid
+    })
+    broadcastVoiceEvent('rex:voiceState', getCurrentVoiceUpdate())
+    return
+  }
+  if (typeof code === 'string' && VOICE_BRIDGE_LOG_EVENTS.has(code)) {
+    appendElectronLog('INFO', 'GUI voice bridge milestone', { event: code, pid: context.process.pid })
+  }
 }
 
 function handleVoiceStateEvent(
   event: VoiceBridgeEvent,
   context: VoiceBridgeEventContext
 ): void {
-  if (!event.state) return
+  if (!event.state || !VOICE_STATES.has(event.state)) return
   const normalizedState = normalizeBridgeVoiceState(event.state)
   setVoiceState(normalizedState)
   appendElectronLog('DEBUG', 'GUI voice bridge state', {
@@ -176,38 +220,37 @@ function handleVoiceTranscriptEvent(
 }
 
 function handleVoiceErrorEvent(event: VoiceBridgeEvent, context: VoiceBridgeEventContext): void {
-  const error = event.error ?? 'Unknown voice error'
+  const guidance = event.code && VOICE_ERROR_MESSAGES.get(event.code)
+  const error = guidance || 'The voice session encountered a problem. Check your audio and wake-word selections in Voice settings.'
   appendElectronLog('ERROR', 'GUI voice bridge error event', {
     event: 'voice_bridge_error',
-    error,
-    code: event.code,
-    device_kind: event.device_kind,
-    traceback: event.traceback,
+    code: guidance ? event.code : 'voice_pipeline_error',
     pid: context.process.pid
   })
-  context.failStartup(error)
+  context.failStartup(error, event.code === 'wake_detector_inference_failed')
 }
 
-const VOICE_BRIDGE_EVENT_HANDLERS: Record<string, VoiceBridgeEventHandler> = {
-  ready: handleVoiceReadyEvent,
-  status: handleVoiceStatusEvent,
-  turn_status: handleVoiceTurnStatusEvent,
-  log: handleVoiceLogEvent,
-  state: handleVoiceStateEvent,
-  transcript: handleVoiceTranscriptEvent,
-  error: handleVoiceErrorEvent
-}
+const VOICE_BRIDGE_EVENT_HANDLERS = new Map<string, VoiceBridgeEventHandler>([
+  ['ready', handleVoiceReadyEvent],
+  ['status', handleVoiceStatusEvent],
+  ['turn_status', handleVoiceTurnStatusEvent],
+  ['log', handleVoiceLogEvent],
+  ['state', handleVoiceStateEvent],
+  ['transcript', handleVoiceTranscriptEvent],
+  ['error', handleVoiceErrorEvent]
+])
 
 function dispatchVoiceBridgeEvent(
   event: VoiceBridgeEvent,
   context: VoiceBridgeEventContext
 ): void {
-  VOICE_BRIDGE_EVENT_HANDLERS[event.type]?.(event, context)
+  VOICE_BRIDGE_EVENT_HANDLERS.get(event.type)?.(event, context)
 }
 
 function killVoiceProcess(): void {
   const py = voiceProcess
   voiceProcess = null
+  voiceStartup?.cancellation.abort()
   setVoiceState('idle')
   if (py) {
     appendElectronLog('INFO', 'Stopping GUI voice bridge process', {
@@ -226,7 +269,8 @@ function killVoiceProcess(): void {
 export function registerVoiceHandlers(session: ElectronSessionIdentity): void {
   ipcMain.handle(
     'rex:startVoice',
-    async (event, options?: VoiceStartOptions): Promise<{ ok: boolean; error?: string }> => {
+    async (event, options?: VoiceStartOptions): Promise<VoiceStartResult> => {
+    if (voiceStartup) return voiceStartup.result
     if (voiceProcess) {
       const existingState = getCurrentVoiceState()
       if (existingState !== 'idle' && existingState !== 'error') {
@@ -235,7 +279,7 @@ export function registerVoiceHandlers(session: ElectronSessionIdentity): void {
           pid: voiceProcess.pid,
           state: existingState
         })
-        event.sender.send('rex:voiceState', { state: existingState })
+        event.sender.send('rex:voiceState', getCurrentVoiceUpdate())
         return { ok: true }
       }
       appendElectronLog('WARNING', 'Restarting unarmed GUI voice bridge process', {
@@ -248,19 +292,9 @@ export function registerVoiceHandlers(session: ElectronSessionIdentity): void {
 
     const scriptPath = resolveBridgeScript('rex_voice_bridge.py')
     const voiceBridgeOptions = bridgeSpawnOptions()
-    const bridgeCwd = voiceBridgeOptions.cwd
     const microphoneLabel = normalizeMicrophoneLabel(options)
-    appendElectronLog('INFO', 'Starting GUI voice bridge process', {
-      event: 'voice_bridge_start_requested',
-      script_path: scriptPath,
-      cwd: bridgeCwd,
-      microphone_label: microphoneLabel ?? null
-    })
     appendElectronLog('INFO', 'GUI wake listen requested by renderer', {
-      event: 'voice_listen_requested',
-      script_path: scriptPath,
-      cwd: bridgeCwd,
-      microphone_label: microphoneLabel ?? null
+      event: 'voice_listen_requested'
     })
 
     // A packaged bridge must not inherit arbitrary user-site modules.  The
@@ -274,47 +308,43 @@ export function registerVoiceHandlers(session: ElectronSessionIdentity): void {
     }
     const py = spawn(resolvePythonCommand(), bridgeArgs, {
       ...voiceBridgeOptions,
-      stdio: ['pipe', 'pipe', 'pipe']
+      stdio: ['pipe', 'pipe', 'ignore']
     })
 
     voiceProcess = py
     setVoiceState('starting')
     appendElectronLog('INFO', 'GUI voice bridge process spawned', {
       event: 'voice_bridge_spawned',
-      pid: py.pid,
-      script_path: scriptPath,
-      cwd: bridgeCwd
+      pid: py.pid
     })
 
-    return new Promise((resolve) => {
+    const cancellation = new AbortController()
+    const result = new Promise<VoiceStartResult>((resolve) => {
       let startupSettled = false
-      let stderr = ''
       let startupStatus = 'starting bridge process'
 
-      function settleStartup(result: { ok: boolean; error?: string }): void {
+      function settleStartup(result: VoiceStartResult): void {
         if (startupSettled) return
         startupSettled = true
         clearTimeout(startupTimer)
+        if (voiceStartup?.cancellation === cancellation) voiceStartup = null
         appendElectronLog(result.ok ? 'INFO' : 'ERROR', 'GUI voice bridge startup settled', {
           event: 'voice_bridge_startup_settled',
           ok: result.ok,
-          error: result.error,
+          stage: startupStatus,
           pid: py.pid
         })
         resolve(result)
       }
 
-      function failStartup(error: string): void {
+      function failStartup(error: string, terminal = false): void {
+        if (voiceProcess !== py) {
+          settleStartup({ ok: false, error })
+          return
+        }
         broadcastVoiceEvent('rex:voiceError', { error })
-        if (!startupSettled) {
-          appendElectronLog('ERROR', 'GUI voice bridge startup failed', {
-            event: 'voice_bridge_startup_failed',
-            error,
-            pid: py.pid
-          })
-          if (voiceProcess === py) {
-            voiceProcess = null
-          }
+        if (!startupSettled || terminal) {
+          voiceProcess = null
           setVoiceState('error')
           try {
             py.kill()
@@ -326,9 +356,11 @@ export function registerVoiceHandlers(session: ElectronSessionIdentity): void {
       }
 
       const startupTimer = setTimeout(() => {
-        const detail = stderr.trim() ? ` Last stderr: ${stderr.trim().slice(-500)}` : ''
-        failStartup(`Voice bridge did not become ready within 90 seconds while ${startupStatus}.${detail}`)
+        failStartup(`Voice bridge did not become ready within 90 seconds while ${startupStatus}. Check Voice settings and try again.`)
       }, 90_000)
+      cancellation.signal.addEventListener('abort', () => {
+        settleStartup({ ok: false, error: 'Voice startup was cancelled.' })
+      }, { once: true })
 
       let lineBuffer = ''
 
@@ -342,17 +374,15 @@ export function registerVoiceHandlers(session: ElectronSessionIdentity): void {
       }
 
       py.stdout.on('data', (chunk: Buffer) => {
+        if (voiceProcess !== py) return
         lineBuffer += chunk.toString()
         const lines = lineBuffer.split('\n')
         lineBuffer = lines.pop() ?? ''
         for (const line of lines) {
+          if (voiceProcess !== py) break
           const event = parseVoiceBridgeEvent(line.trim())
           if (event) dispatchVoiceBridgeEvent(event, bridgeEventContext)
         }
-      })
-
-      py.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString()
       })
 
       py.on('close', (code) => {
@@ -363,30 +393,31 @@ export function registerVoiceHandlers(session: ElectronSessionIdentity): void {
         })
         if (voiceProcess === py) {
           voiceProcess = null
-          setVoiceState('idle')
+          if (startupSettled && code !== 0) {
+            broadcastVoiceEvent('rex:voiceError', {
+              error: 'Wake listening stopped unexpectedly. Check Voice settings and start listening again.'
+            })
+          }
+          setVoiceState(startupSettled && code === 0 ? 'idle' : 'error')
         }
         if (!startupSettled) {
-          const detail = stderr.trim() ? `: ${stderr.trim().slice(-500)}` : ''
           settleStartup({
             ok: false,
-            error: `Voice bridge exited before wake-word mode was ready (code ${code ?? 'unknown'})${detail}`
+            error: 'Voice bridge exited before wake-word mode was ready. Check Voice settings and try again.'
           })
         }
       })
 
-      py.on('error', (err) => {
+      py.on('error', () => {
         appendElectronLog('ERROR', 'GUI voice bridge process failed to spawn', {
           event: 'voice_bridge_spawn_error',
-          error: err.message,
           pid: py.pid
         })
-        if (voiceProcess === py) {
-          voiceProcess = null
-        }
-        setVoiceState('error')
-        failStartup(`Failed to start voice bridge: ${err.message}`)
+        failStartup('Failed to start the voice bridge. Check Voice settings or repair the AskRex installation.')
       })
     })
+    voiceStartup = { result, cancellation }
+    return result
   })
 
   ipcMain.handle('rex:stopVoice', async (): Promise<{ ok: boolean }> => {
@@ -843,6 +874,13 @@ export function getCurrentVoiceState(): string {
     return 'idle'
   }
   return currentVoiceState
+}
+
+export function getCurrentVoiceUpdate(): VoiceStateUpdate {
+  const state = getCurrentVoiceState()
+  return wakeDetector && state !== 'idle' && state !== 'error'
+    ? { state, wakeDetector }
+    : { state }
 }
 
 function callEnrollmentBridge(payload: Record<string, unknown>): Promise<BridgeResult<Record<string, unknown>>> {

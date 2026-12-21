@@ -28,13 +28,7 @@ from rex.mobile_api.pairing import PairingAuthority
 from rex.mobile_api.presence import PresenceKeyAuthority
 from rex.mobile_api.sessions import MobileSessionStore
 from rex.mobile_api.strong_auth import StrongAuthAuthority
-from rex.mobile_api.tls import (
-    MobileTlsConfigurationError,
-    TlsMaterial,
-    TransportBinding,
-    host_is_wildcard,
-    resolve_mobile_tls,
-)
+from rex.mobile_api.tls import TlsMaterial, TransportBinding, resolve_gateway_transport
 from rex.mobile_api.voice import (
     MobileSpeechToTextService,
     MobileTextToSpeechService,
@@ -144,25 +138,7 @@ class MobileApiServices:
         # cfg.host is non-loopback and usable TLS material cannot be
         # provisioned (S7). Loopback binds stay plain HTTP unless cfg
         # explicitly opts into TLS.
-        advertised_host = cfg.advertised_host or cfg.host
-        if host_is_wildcard(cfg.host) and cfg.advertised_host is None:
-            raise MobileTlsConfigurationError(
-                "Wildcard mobile binds require a concrete advertised_host."
-            )
-        tls_material = resolve_mobile_tls(
-            host=cfg.host,
-            require_tls=cfg.require_tls,
-            data_dir=resolved_db_path.parent,
-            advertised_host=advertised_host,
-        )
-        transport_binding = (
-            tls_material.binding(
-                advertised_host=advertised_host,
-                advertised_port=cfg.advertised_port or cfg.port,
-            )
-            if tls_material is not None
-            else None
-        )
+        tls_material, transport_binding = resolve_gateway_transport(cfg, resolved_db_path.parent)
         store = MobileSessionStore(
             resolved_db_path,
             refresh_ttl_seconds=cfg.refresh_token_ttl_days * 86400,

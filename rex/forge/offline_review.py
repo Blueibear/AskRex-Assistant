@@ -19,6 +19,7 @@ from .source_review import (
     _MAX_ARTIFACT_REVIEW_BYTES,
     _MAX_PUBLISHER_REVIEW_BYTES,
     _MAX_WHEEL_REVIEW_BYTES,
+    _MAX_WHEEL_SET_PATHS,
     ForgeDependencyReview,
     ForgeSourceReview,
     PinnedPublisherReview,
@@ -37,9 +38,13 @@ def _same_input(left: os.stat_result, right: os.stat_result) -> bool:
     )
 
 
+def _current_input(path: Path, reviewed: os.stat_result) -> bool:
+    return _same_input(reviewed, path.lstat()) and not is_redirected_path(path)
+
+
 def _read_input(
     path: Path, limit: int, *, require_current_parent: Callable[[], None] | None = None
-) -> bytes:
+) -> tuple[bytes, os.stat_result]:
     original = path.lstat()
     if is_redirected_path(path) or not stat.S_ISREG(original.st_mode):
         raise ForgeCandidateError("Forge review requires a direct regular input file")
@@ -54,13 +59,9 @@ def _read_input(
         data = handle.read(limit + 1)
     if not 0 < len(data) <= limit:
         raise ForgeCandidateError("Forge review input is empty or exceeds its size limit")
-    if (
-        not _same_input(opened, path.lstat())
-        or is_redirected_path(path)
-        or len(data) != opened.st_size
-    ):
+    if not _current_input(path, opened) or len(data) != opened.st_size:
         raise ForgeCandidateError("Forge review input changed while being read")
-    return data
+    return data, opened
 
 
 def _review(
@@ -72,7 +73,7 @@ def _review(
     if candidate is None:
         raise ForgeCandidateError("Forge candidate is unavailable in this owner and workspace")
 
-    publisher_bytes = _read_input(args.publisher_review, _MAX_PUBLISHER_REVIEW_BYTES)
+    publisher_bytes, _ = _read_input(args.publisher_review, _MAX_PUBLISHER_REVIEW_BYTES)
     review = PinnedPublisherReview(publisher_bytes, args.publisher_pin)
     approved = review.for_candidate(candidate.digest)
     source = review_source(candidate)
@@ -89,12 +90,13 @@ def _review(
     if not stat.S_ISDIR(original_directory.st_mode) or is_redirected_path(args.wheel_dir):
         raise ForgeCandidateError("Forge review requires a direct wheel directory")
 
-    def require_current_wheel_directory() -> None:
+    def require_current_wheel_directory(*, membership: os.stat_result | None = None) -> None:
         current = args.wheel_dir.lstat()
         if (
             not stat.S_ISDIR(current.st_mode)
             or not os.path.samestat(original_directory, current)
             or is_redirected_path(args.wheel_dir)
+            or (membership is not None and current.st_mtime_ns != membership.st_mtime_ns)
         ):
             raise ForgeCandidateError("Forge review wheel directory changed during intake")
 
@@ -107,7 +109,11 @@ def _review(
         paths = {}
         unexpected_wheel = False
         with os.scandir(args.wheel_dir) as entries:
-            for entry in entries:
+            for count, entry in enumerate(entries, 1):
+                if count > _MAX_WHEEL_SET_PATHS:
+                    raise ForgeCandidateError(
+                        "Forge review wheel directory exceeds its entry limit"
+                    )
                 if entry.name in expected:
                     paths[entry.name] = Path(entry.path)
                 elif entry.name.casefold().endswith(".whl"):
@@ -123,11 +129,15 @@ def _review(
     wheels = {}
     remaining = _MAX_ARTIFACT_REVIEW_BYTES
     for name, filename in filenames.items():
-        data = _read_input(
+        data, _ = _read_input(
             paths[filename],
             min(remaining, _MAX_WHEEL_REVIEW_BYTES),
             require_current_parent=require_current_wheel_directory,
         )
+        if hashlib.sha256(data).hexdigest() != approved[name].sha256:
+            raise ForgeCandidateError(
+                "Forge review wheel does not match the independent publisher pin"
+            )
         remaining -= len(data)
         wheels[name] = data
     require_current_wheel_directory()
@@ -137,31 +147,48 @@ def _review(
     )
     # A pinned empty wheel set is meaningful only for an explicit empty declaration.
     dependency_free = (
-        result.manifest_status == "empty_manifest" and not source.external_import_roots
+        result.manifest_status == "empty_manifest" and not source.external_import_modules
     )
     dependency_reviewed = dependency_free or result.approved_publishers_closed
+    publisher_readback = None
+    wheel_readbacks = {}
     if dependency_reviewed:
         # Confirm that the reviewed wheel handoff is still current.
-        if _read_input(args.publisher_review, _MAX_PUBLISHER_REVIEW_BYTES) != publisher_bytes:
+        current_publisher, publisher_readback = _read_input(
+            args.publisher_review, _MAX_PUBLISHER_REVIEW_BYTES
+        )
+        if current_publisher != publisher_bytes:
             raise ForgeCandidateError("Forge publisher evidence changed during intake")
         for name, filename in filenames.items():
             reviewed = wheels[name]
-            current = _read_input(
+            current, wheel_readbacks[filename] = _read_input(
                 paths[filename],
                 len(reviewed),
                 require_current_parent=require_current_wheel_directory,
             )
             if current != reviewed:
                 raise ForgeCandidateError("Forge review wheel bytes changed during intake")
-        read_wheel_paths()
     # Even an incomplete review reports observations about this exact candidate.
     if store.get(candidate.digest, **scope) != candidate:
         raise ForgeCandidateError("Forge quarantine changed during intake")
+    if publisher_readback is not None:
+        # The quarantine read can outlast the previously observed wheel set.
+        final_scan_start = args.wheel_dir.lstat()
+        paths = read_wheel_paths()
+        for filename, verified in wheel_readbacks.items():
+            if not _current_input(paths[filename], verified):
+                raise ForgeCandidateError("Forge review wheel changed after readback")
+        if not _current_input(args.publisher_review, publisher_readback):
+            raise ForgeCandidateError("Forge publisher evidence changed during intake")
+        # Detect membership changes while scanning and checking the individual files.
+        require_current_wheel_directory(membership=final_scan_start)
     reviewed_inputs = None
     if (
         source.status == "parsed"
         and schemas.input_status == schemas.output_status == "supported"
         and dependency_reviewed
+        and not source.missing_bundled_import_modules
+        and not source.unmatched_wheel_imports(result)
     ):
         reviewed_inputs = _ReviewedInputs(
             candidate.digest,
@@ -233,8 +260,14 @@ def main(argv: list[str] | None = None) -> int:
                 "output_schema_status": schemas.output_status,
                 "wheel_layout_status": result.wheel_layout_status,
                 "wheel_metadata_closed": result.wheel_metadata_closed,
+                "invalid_wheel_source_count": sum(
+                    artifact.metadata_status == "invalid_wheel_source"
+                    for artifact in result.artifacts
+                ),
                 "wheel_filenames_closed": result.wheel_filenames_closed,
                 "approved_publishers_closed": result.approved_publishers_closed,
+                "unmatched_source_import_count": len(source.unmatched_wheel_imports(result)),
+                "unmatched_bundled_import_count": len(source.missing_bundled_import_modules),
                 "dependency_free_reviewed": (
                     reviewed_inputs is not None and not reviewed_inputs.wheel_files
                 ),

@@ -65,6 +65,22 @@ def test_owner_and_workspace_must_match(tmp_path: Path, draft: McpServerDefiniti
     assert list(tmp_path.rglob("*.json")) == []
 
 
+def test_review_cannot_confirm_a_draft_while_a_writer_holds_its_lock(tmp_path, draft):
+    store = McpServerDefinitionStore(users_data_dir=tmp_path)
+    store.save(draft, actor_user_id="owner", workspace_scope="Desk")
+    record = next(tmp_path.rglob("*.json"))
+
+    def confirm() -> bool:
+        return store.confirms_reviewed_draft(
+            draft, actor_user_id="owner", is_current_visit=lambda: True
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with file_transactions.file_transaction(record):
+            assert pool.submit(confirm).result(timeout=5) is False
+        assert pool.submit(confirm).result(timeout=5) is True
+
+
 @pytest.mark.parametrize("endpoint", ["http://127.0.0.1:8123/mcp", "https://[::1]/mcp"])
 def test_streamable_http_draft_round_trip(tmp_path: Path, endpoint: str) -> None:
     store = McpServerDefinitionStore(users_data_dir=tmp_path)
@@ -337,6 +353,40 @@ def test_mcp_save_rechecks_paths_after_flushing_temp_file(tmp_path, draft, monke
     with pytest.raises(McpStoreError, match="path is redirected"):
         store.save(replace(draft, max_message_bytes=2048), **scope)
     assert record.read_bytes() == previous
+
+
+def test_mcp_save_rechecks_access_after_final_path_validation(tmp_path, draft, monkeypatch):
+    store = McpServerDefinitionStore(users_data_dir=tmp_path)
+    scope = {"actor_user_id": "owner", "workspace_scope": "Desk"}
+    store.save(draft, **scope)
+    (record,) = tmp_path.rglob("*.json")
+    flushed = False
+    allowed = True
+    fsync = file_transactions.os.fsync
+    is_redirected = mcp_store.is_redirected_path
+
+    def flush(fd):
+        nonlocal flushed
+        fsync(fd)
+        flushed = True
+
+    def validate_path(path):
+        nonlocal allowed
+        if flushed and path == record:
+            allowed = False
+        return is_redirected(path)
+
+    monkeypatch.setattr(file_transactions.os, "fsync", flush)
+    monkeypatch.setattr(mcp_store, "is_redirected_path", validate_path)
+    with pytest.raises(PermissionError, match="workspace access"):
+        store.save(
+            replace(draft, max_message_bytes=2048),
+            expected=draft,
+            may_write=lambda: allowed,
+            **scope,
+        )
+    assert flushed and not allowed
+    assert store.get("owner", "example", **scope) == draft
 
 
 def test_missing_mcp_draft_read_rechecks_private_path(tmp_path, monkeypatch):

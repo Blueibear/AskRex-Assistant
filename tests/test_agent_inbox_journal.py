@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -53,15 +55,25 @@ def test_inbox_position_survives_restart_and_compares_the_previous_position(tmp_
 
 
 def test_inbox_position_rolls_back_when_permission_retires_before_commit(tmp_path):
-    store = AgentRunStore(root=tmp_path)
-    checks = 0
+    current = True
 
     def require_current() -> None:
-        nonlocal checks
-        checks += 1
-        if checks == 3:
+        if not current:
             raise PermissionError("approval retired")
 
+    def retire_during_write(statement: str) -> None:
+        nonlocal current
+        if statement.startswith("INSERT INTO agent_inbox_position"):
+            current = False
+
+    class RetiringStore(AgentRunStore):
+        @contextmanager
+        def _connect(self, owner, **kwargs):
+            with super()._connect(owner, **kwargs) as connection:
+                connection.set_trace_callback(retire_during_write)
+                yield connection
+
+    store = RetiringStore(root=tmp_path)
     scope = {"actor_user_id": OWNER, "grant_id": "first-grant"}
     with pytest.raises(PermissionError, match="approval retired"):
         store.save_inbox_position(CURSOR, expected=None, require_current=require_current, **scope)
@@ -69,6 +81,58 @@ def test_inbox_position_rolls_back_when_permission_retires_before_commit(tmp_pat
         store.read_inbox_position(account_key=ACCOUNT, require_current=still_current, **scope)
         is None
     )
+
+
+@pytest.mark.parametrize("operation", ["read", "advance", "claimed", "reconcile"])
+def test_monitor_journal_does_not_open_after_path_validation_retires_consent(
+    tmp_path, monkeypatch, operation
+):
+    current = True
+    opens = []
+    connect = sqlite3.connect
+
+    class RetiringStore(AgentRunStore):
+        def _check_storage(self, path, **kwargs):
+            nonlocal current
+            super()._check_storage(path, **kwargs)
+            if path.suffix == ".sqlite3":
+                current = False
+
+    def require_current() -> None:
+        if not current:
+            raise PermissionError("approval retired")
+
+    def track_open(path, *args, **kwargs):
+        opens.append(path)
+        return connect(path, *args, **kwargs)
+
+    scope = {"actor_user_id": OWNER, "grant_id": "first-grant"}
+    with closing(AgentRunStore(root=tmp_path)) as store:
+        assert store.save_inbox_position(
+            CURSOR, expected=None, require_current=still_current, **scope
+        )
+
+    monkeypatch.setattr(sqlite3, "connect", track_open)
+    with closing(RetiringStore(root=tmp_path)) as store:
+        with pytest.raises(PermissionError, match="approval retired"):
+            if operation == "read":
+                store.read_inbox_position(
+                    account_key=ACCOUNT, require_current=require_current, **scope
+                )
+            elif operation == "advance":
+                store.save_inbox_position(
+                    CURSOR, expected=CURSOR, require_current=require_current, **scope
+                )
+            elif operation == "claimed":
+                store.has_monitor_occurrence(
+                    MonitorOccurrence(INBOX_AGENT_SOURCE, "c" * 64, OBSERVED),
+                    actor_user_id=OWNER,
+                    workspace_scope="private-workspace",
+                    require_current=require_current,
+                )
+            else:
+                store.reconcile_interrupted(actor_user_id=OWNER, require_current=require_current)
+    assert opens == []
 
 
 def test_inbox_claim_is_stable_per_owner_across_timestamps_and_workspaces(tmp_path):

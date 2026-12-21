@@ -6,11 +6,12 @@ import http.client
 import io
 import json
 import math
+import re
 import socket
 import ssl
 import time
 from collections.abc import Callable
-from typing import cast
+from typing import BinaryIO, cast
 from urllib.parse import SplitResult, urlsplit
 
 from typing_extensions import Buffer
@@ -23,6 +24,18 @@ from .store import McpServerDefinitionStore
 
 _HTTP_OVERHEAD_BYTES = 64 * 1024
 _CANCEL_POLL_SECONDS = 0.1
+_HTTP_TOKEN = rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+_HTTP_QUOTED = rb'"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"'
+_CHUNK_HEADER = re.compile(
+    rb"([0-9A-Fa-f]+)(?:[ \t]*;[ \t]*"
+    + _HTTP_TOKEN
+    + rb"(?:[ \t]*=[ \t]*(?:"
+    + _HTTP_TOKEN
+    + rb"|"
+    + _HTTP_QUOTED
+    + rb"))?)*\r\n"
+)
+_TRAILER_LINE = re.compile(_HTTP_TOKEN + rb":[\t \x21-\x7e\x80-\xff]*\r\n")
 
 
 def _remaining(deadline: float, cancelled: Callable[[], bool] | None) -> float:
@@ -81,6 +94,33 @@ def _unique_header(response: http.client.HTTPResponse, name: str) -> str | None:
     return values[0] if values else None
 
 
+def _read_chunked_body(stream: BinaryIO, limit: int) -> tuple[bytes, bool]:
+    """Read bounded chunks and distinguish clean EOF from a finished body."""
+    data = bytearray()
+    while True:
+        line = stream.readline(_HTTP_OVERHEAD_BYTES)
+        if line == b"":
+            return bytes(data), False
+        match = _CHUNK_HEADER.fullmatch(line)
+        if match is None:
+            raise McpProtocolError("MCP HTTP chunk header was invalid")
+        size_hex = match[1].lstrip(b"0")
+        if not size_hex:
+            # Trailers cannot supply framing, session identity, or cursor data.
+            while (trailer := stream.readline(_HTTP_OVERHEAD_BYTES)) != b"\r\n":
+                if not _TRAILER_LINE.fullmatch(trailer):
+                    raise McpProtocolError("MCP HTTP chunk trailers were incomplete or invalid")
+            return bytes(data), True
+
+        remaining = limit - len(data)
+        if len(size_hex) > len(f"{remaining:x}") or (size := int(size_hex, 16)) > remaining:
+            raise McpProtocolError("MCP HTTP catalog exceeds its byte limit")
+        chunk = stream.read(size)
+        if len(chunk) != size or stream.read(2) != b"\r\n":
+            raise McpProtocolError("MCP HTTP chunk was incomplete or invalid")
+        data.extend(chunk)
+
+
 def _send(
     transport: socket.socket,
     host: str,
@@ -93,10 +133,7 @@ def _send(
     cancelled: Callable[[], bool] | None,
     *,
     settle_response: bool,
-    require_current_draft: Callable[[], None] | None,
 ) -> HttpReply:
-    if require_current_draft is not None:
-        require_current_draft()
     timeout = _remaining(deadline, cancelled)
     transport.settimeout(timeout)
     connection = http.client.HTTPConnection(host, endpoint.port, timeout=timeout)
@@ -105,7 +142,10 @@ def _send(
     )
     try:
         connection.request(
-            method, endpoint.path, body=body, headers={**headers, "Connection": "close"}
+            method,
+            endpoint.path,
+            body=body if method == "POST" else None,
+            headers={**headers, "Connection": "close"},
         )
         read_socket = _DeadlineReader(
             transport,
@@ -143,12 +183,21 @@ def _send(
                 raise McpProtocolError("Unsupported MCP HTTP body framing")
             if response.length is not None and response.length > limit:
                 raise McpProtocolError("MCP HTTP catalog exceeds its byte limit")
-            data = response.read(limit + 1)
-            if len(data) > limit:
-                raise McpProtocolError("MCP HTTP catalog exceeds its byte limit")
-            if response.length not in {None, 0}:
+            is_sse = (
+                response.status == 200
+                and content_type.partition(";")[0].strip().lower() == "text/event-stream"
+            )
+            if response.chunked:
+                assert response.fp is not None
+                data, complete = _read_chunked_body(response.fp, limit)
+            else:
+                data = response.read(limit + 1)
+                if len(data) > limit:
+                    raise McpProtocolError("MCP HTTP catalog exceeds its byte limit")
+                complete = response.length in {None, 0}
+            if not complete and not is_sse:
                 raise McpProtocolError("MCP HTTP catalog body ended prematurely")
-            return HttpReply(response.status, content_type, data, session_id)
+            return HttpReply(response.status, content_type, data, session_id, complete=complete)
     except http.client.HTTPException:
         raise McpProtocolError("MCP HTTP response framing was invalid") from None
     finally:
@@ -165,16 +214,12 @@ def _exchange(
     cancelled: Callable[[], bool] | None,
     *,
     settle_response: bool = False,
-    require_current_draft: Callable[[], None] | None = None,
 ) -> HttpReply:
     endpoint = urlsplit(url)
     host = endpoint.hostname
     if host is None or host not in {"127.0.0.1", "::1"}:
         raise ValueError("MCP catalog requires a numeric loopback address")
     deadline = time.monotonic() + timeout
-    if require_current_draft is not None:
-        _remaining(deadline, cancelled)
-        require_current_draft()
     connect_timeout = _remaining(deadline, cancelled)
     family = socket.AF_INET6 if host == "::1" else socket.AF_INET
     with socket.socket(family, socket.SOCK_STREAM) as raw:
@@ -196,7 +241,6 @@ def _exchange(
                     limit,
                     cancelled,
                     settle_response=settle_response,
-                    require_current_draft=require_current_draft,
                 )
         return _send(
             raw,
@@ -209,7 +253,6 @@ def _exchange(
             limit,
             cancelled,
             settle_response=settle_response,
-            require_current_draft=require_current_draft,
         )
 
 
@@ -223,6 +266,16 @@ def discover_loopback_catalog(
 ) -> McpSnapshot:
     """Read a disabled draft's catalog without launching a server or enabling a tool."""
 
+    def access_ended() -> bool:
+        if cancelled is not None and cancelled():
+            return True
+        if require_current_draft is not None:
+            require_current_draft()
+        return False
+
+    # Check the saved draft during bounded reads and resume waits as well as sends.
+    check_cancelled = access_ended if require_current_draft is not None else cancelled
+
     def post(
         endpoint: str, headers: dict[str, str], body: bytes, timeout: float, limit: int
     ) -> HttpReply:
@@ -235,20 +288,31 @@ def discover_loopback_catalog(
             body,
             timeout,
             limit,
-            cancelled,
+            check_cancelled,
             settle_response=json.loads(body)["method"] == "initialize",
-            require_current_draft=require_current_draft,
         )
 
     def close(endpoint: str, headers: dict[str, str], timeout: float) -> None:
         _exchange(endpoint, "DELETE", headers, b"", timeout, 0, None)
 
+    def resume(endpoint: str, headers: dict[str, str], timeout: float, limit: int) -> HttpReply:
+        return _exchange(
+            endpoint,
+            "GET",
+            headers,
+            b"",
+            timeout,
+            limit,
+            check_cancelled,
+        )
+
     return discover_http_catalog(
         definition,
         post,
-        cancelled=cancelled,
+        cancelled=check_cancelled,
         legacy=legacy,
         close_session=close,
+        resume_exchange=resume,
         deadline_monotonic=deadline_monotonic,
     )
 

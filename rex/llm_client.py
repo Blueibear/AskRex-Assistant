@@ -8,20 +8,40 @@ import re
 import sys
 import threading
 import types as _types
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from importlib import import_module
 from importlib.util import find_spec
-from typing import Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from rex.agents.invocation import current_agent_invocation
 from rex.assistant_errors import ConfigurationError
 from rex.config import OPENROUTER_DEFAULT_BASE_URL, AppConfig, load_config
-from rex.context.budget import ContextBudgetExceeded
+from rex.context.budget import ContextBudgetExceeded, ModelContextBudget, tokenizer_counter
 from rex.logging_utils import get_logger
+from rex.model_router import ModelRouter
+from rex.ollama_local import is_ollama_cloud_model, local_ollama_url, require_ollama_cloud_disabled
 from rex.retry import RetryConfig, with_retry
 
+if TYPE_CHECKING:
+    from rex.context.builder import ContextPackage
+
 logger = get_logger(__name__)
+_ContextRefresh = Callable[[ModelContextBudget | None], "ContextPackage"]
+_context_refresh: contextvars.ContextVar[_ContextRefresh | None] = contextvars.ContextVar(
+    "model_context_refresh", default=None
+)
+
+
+@contextmanager
+def model_context_refresh(refresh: _ContextRefresh) -> Iterator[None]:
+    """Bind the current turn's private prompt refresh through local generation."""
+    token = _context_refresh.set(refresh)
+    try:
+        yield
+    finally:
+        _context_refresh.reset(token)
 
 
 def _module_available(name: str) -> bool:
@@ -196,9 +216,19 @@ class TransformersStrategy:
             options = (
                 {"local_files_only": True, "trust_remote_code": False} if local_files_only else {}
             )
-            tokenizer = transformers.AutoTokenizer.from_pretrained(model_name, **options)
             model_options = {**options, "use_safetensors": True} if local_files_only else options
-            model = transformers.AutoModelForCausalLM.from_pretrained(model_name, **model_options)
+            try:
+                tokenizer = transformers.AutoTokenizer.from_pretrained(model_name, **options)
+                model = transformers.AutoModelForCausalLM.from_pretrained(
+                    model_name, **model_options
+                )
+            except (OSError, ValueError):
+                if not local_files_only:
+                    raise
+                raise ConfigurationError(
+                    "Could not load the local Transformers model. Check that its tokenizer and "
+                    "safetensors weights are installed and readable."
+                ) from None
             pipeline = transformers.pipeline(
                 "text-generation",
                 model=model,
@@ -260,12 +290,17 @@ class TransformersStrategy:
         config: GenerationConfig,
         *,
         messages: list[dict[str, Any]] | None = None,
+        refresh_prompt: Callable[[], str] | None = None,
+        prepare_context: Callable[[Any, int | None], int] | None = None,
         **kwargs: Any,
     ) -> str:
         agent = current_agent_invocation()
         if agent is None:
             lease = self._warm_manager.acquire(self._warm_component_name)
         else:
+            # Agent context is bound to its own admitted memory and live authority.
+            refresh_prompt = None
+            prepare_context = None
             agent.require_model(self.name, self._model_name)
             resident = self._warm_manager.try_acquire_resident(self._warm_component_name)
             if resident is None:
@@ -278,45 +313,64 @@ class TransformersStrategy:
             window = _transformers_context_window(runtime)
             if window is None and agent is not None:
                 raise PermissionError("agent model context window is unavailable")
-            if window is not None:
-                input_tokens = len(runtime.tokenizer.encode(prompt, add_special_tokens=True))
-                remaining = window - input_tokens
-                max_new_tokens = min(config.max_new_tokens, remaining)
-                if agent is not None:
-                    max_new_tokens = agent.reserve_model_tokens(input_tokens, max_new_tokens)
-                elif remaining <= 0:
-                    # Context assembly cannot observe the limits of a cold model.
-                    raise ContextBudgetExceeded(
-                        required_tokens=input_tokens,
-                        limit_tokens=window - 1,
-                        model=self._model_name,
+            reserve = max(1, prepare_context(runtime.tokenizer, window)) if prepare_context else 1
+            if refresh_prompt is not None:
+                prompt = refresh_prompt()
+            while True:
+                max_new_tokens = config.max_new_tokens
+                if window is not None:
+                    input_tokens = len(runtime.tokenizer.encode(prompt, add_special_tokens=True))
+                    refreshed = refresh_prompt() if refresh_prompt is not None else prompt
+                    if refreshed != prompt:
+                        # Recount if consent ended while tokenizing the previous input.
+                        prompt = refreshed
+                        continue
+                    remaining = window - input_tokens
+                    max_new_tokens = min(config.max_new_tokens, remaining)
+                    if agent is not None:
+                        max_new_tokens = agent.reserve_model_tokens(input_tokens, max_new_tokens)
+                    elif remaining < reserve:
+                        raise ContextBudgetExceeded(
+                            required_tokens=input_tokens,
+                            limit_tokens=max(0, window - reserve),
+                            model=self._model_name,
+                        )
+                torch = runtime.torch
+                torch.manual_seed(config.seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(config.seed)
+
+                do_sample = config.temperature > 0 or config.top_p < 1.0
+                generate_kwargs = {
+                    "max_new_tokens": max_new_tokens,
+                    "do_sample": do_sample,
+                    "pad_token_id": runtime.tokenizer.pad_token_id,
+                }
+                if do_sample:
+                    generate_kwargs.update(
+                        {
+                            "temperature": max(config.temperature, 1e-4),
+                            "top_p": config.top_p,
+                            "top_k": config.top_k,
+                        }
                     )
-                config = replace(config, max_new_tokens=max_new_tokens)
-            torch = runtime.torch
-            torch.manual_seed(config.seed)
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(config.seed)
+                refreshed = refresh_prompt() if refresh_prompt is not None else prompt
+                if refreshed != prompt:
+                    prompt = refreshed
+                    continue
 
-            do_sample = config.temperature > 0 or config.top_p < 1.0
-            generate_kwargs = {
-                "max_new_tokens": config.max_new_tokens,
-                "do_sample": do_sample,
-                "pad_token_id": runtime.tokenizer.pad_token_id,
-            }
-            if do_sample:
-                generate_kwargs.update(
-                    {
-                        "temperature": max(config.temperature, 1e-4),
-                        "top_p": config.top_p,
-                        "top_k": config.top_k,
-                    }
-                )
-
-            outputs = runtime.pipeline(prompt, **generate_kwargs)
-            text = outputs[0]["generated_text"]
-            if agent is not None:
-                agent.check_current()
-            return text[len(prompt) :].strip() or "(silence)"
+                if agent is not None:
+                    agent.check_current()
+                outputs = runtime.pipeline(prompt, **generate_kwargs)
+                if agent is not None:
+                    agent.check_current()
+                if refresh_prompt is not None:
+                    # The model can finish after a saved record or its consent expires.
+                    refreshed = refresh_prompt()
+                    if refreshed != prompt:
+                        prompt = refreshed
+                        continue
+                return outputs[0]["generated_text"][len(prompt) :].strip() or "(silence)"
 
 
 class OpenAIStrategy:
@@ -446,8 +500,14 @@ class OpenAIStrategy:
                         yield str(text)
 
 
+def _remove_ollama_authorization(request: Any) -> None:
+    # The SDK can add an environment-derived cloud token even to a loopback client.
+    request.headers.pop("Authorization", None)
+
+
 class OllamaStrategy:
     name = "ollama"
+    _local_only = False
 
     def __init__(
         self,
@@ -456,7 +516,14 @@ class OllamaStrategy:
         base_url: str = "http://localhost:11434",
         use_cloud: bool = False,
         retry_config: RetryConfig | None = None,
+        *,
+        local_only: bool = False,
     ) -> None:
+        self._local_only = local_only
+        if local_only:
+            base_url = local_ollama_url(base_url, use_cloud=use_cloud)
+            if is_ollama_cloud_model(model_name):
+                raise ConfigurationError("Local Only requires an installed Ollama model.")
         if not OLLAMA_AVAILABLE:
             raise ConfigurationError("Ollama backend requires the `ollama` package.")
         try:
@@ -478,11 +545,28 @@ class OllamaStrategy:
         try:
             if use_cloud:
                 self._client = None  # cloud handled via ollama.chat
+            elif local_only:
+                self._client = self._client_cls(
+                    host=self.base_url,
+                    follow_redirects=False,
+                    trust_env=False,
+                    timeout=120.0,
+                    event_hooks={"request": [_remove_ollama_authorization]},
+                )
             else:
                 self._client = self._client_cls(host=self.base_url)
                 logger.info("Ollama local client initialized at %s", self.base_url)
         except Exception as exc:
+            if local_only:
+                raise ConfigurationError("Local Only could not initialize Ollama.") from None
             raise ConfigurationError(f"Failed to initialize Ollama client: {exc}") from exc
+
+    def _raise_local_failure(self, error: Exception) -> None:
+        if isinstance(error, ConfigurationError):
+            raise error
+        if getattr(error, "status_code", None) == 404:
+            raise ConfigurationError("The requested Ollama model is missing locally.") from None
+        raise ConfigurationError("Local Only Ollama inference is unavailable.") from None
 
     def generate(
         self,
@@ -501,6 +585,8 @@ class OllamaStrategy:
         }
 
         def _call() -> str:
+            if self._local_only:
+                require_ollama_cloud_disabled(self.base_url)
             if self.use_cloud:
                 response = self._ollama.chat(
                     model=self.model_name,
@@ -540,8 +626,12 @@ class OllamaStrategy:
             return content.strip() or "(silence)"
 
         try:
+            if self._local_only:
+                return _call()
             return with_retry(_call, config=self._retry_config)
         except Exception as exc:
+            if self._local_only:
+                self._raise_local_failure(exc)
             # Connection errors: server not running or unreachable
             if isinstance(exc, ConnectionRefusedError):
                 logger.error("Ollama connection failed: %s", exc)
@@ -579,6 +669,8 @@ class OllamaStrategy:
         }
 
         try:
+            if self._local_only:
+                require_ollama_cloud_disabled(self.base_url)
             if self.use_cloud:
                 stream = self._ollama.chat(
                     model=self.model_name,
@@ -605,6 +697,8 @@ class OllamaStrategy:
                 if content:
                     yield content
         except Exception as exc:
+            if self._local_only:
+                self._raise_local_failure(exc)
             logger.warning("Ollama stream interrupted (model=%s): %s", self.model_name, exc)
             return
 
@@ -706,9 +800,12 @@ class LanguageModel:
         if llm_config is None:
             raise ConfigurationError("LLM configuration is unavailable.")
         self.provider = str(overrides.get("provider") or llm_config.llm_provider).lower()
+        self._local_only = llm_config.llm_routing_mode == "local_only"
         self._local_files_only = overrides.get("local_files_only") is True
         if self._local_files_only and self.provider != "transformers":
             raise ConfigurationError("Local model files require the Transformers provider.")
+        if self.provider == "transformers" and self._local_only:
+            self._local_files_only = True
         if self.provider == "openai":
             self.model_name = (
                 overrides.get("model") or self.config.openai_model or self.config.llm_model
@@ -786,6 +883,7 @@ class LanguageModel:
                     api_key=self.config.ollama_api_key,
                     base_url=self.config.ollama_base_url,
                     use_cloud=self.config.ollama_use_cloud,
+                    local_only=self._local_only,
                 ),
             )
 
@@ -813,6 +911,8 @@ class LanguageModel:
                 return TransformersStrategy(model_name, local_files_only=True)
             return cast(LLMStrategy, strategy_cls(model_name))
         except Exception as exc:
+            if self._local_files_only and isinstance(exc, ConfigurationError):
+                raise
             raise ConfigurationError(
                 f"Failed to initialize LLM provider '{self.provider}'."
             ) from exc
@@ -892,6 +992,8 @@ class LanguageModel:
         return tools
 
     def _strategy_for_request(self) -> LLMStrategy:
+        if self._local_only and ModelRouter.routing_policy_conflict("local_only", self.provider):
+            raise ConfigurationError("Local Only requires a local LLM provider.")
         model_name = self.active_model_name()
         strategy_cache = getattr(self, "_strategy_cache", None)
         strategy_lock = getattr(self, "_strategy_lock", None)
@@ -1031,6 +1133,40 @@ class LanguageModel:
             return local.generate(prompt_text, config or self.generation)
 
         strategy = self._strategy_for_request()
+        refresh = _context_refresh.get()
+        if refresh is not None and isinstance(strategy, TransformersStrategy):
+
+            def prepare_context(tokenizer: Any, window: int | None) -> int:
+                budget = refresh(None).budget
+                if budget is None or budget.provider != "transformers":
+                    return 1
+                count_tokens = tokenizer_counter(tokenizer)
+                leased_window = min(budget.context_window, window or budget.context_window)
+                narrower = leased_window < budget.context_window
+                if narrower or (count_tokens is not None and budget.tokenizer == "conservative"):
+                    refresh(
+                        replace(
+                            budget,
+                            context_window=leased_window,
+                            window_source="resident" if narrower else budget.window_source,
+                            count_tokens=count_tokens or budget.count_tokens,
+                            tokenizer=f"model:{budget.model}" if count_tokens else budget.tokenizer,
+                        )
+                    )
+                return budget.output_reserve
+
+            def refresh_prompt() -> str:
+                context = refresh(None)
+                if messages is not None:
+                    return self._format_messages(context.messages)
+                return context.prompt
+
+            return strategy.generate(
+                prompt_text,
+                config or self.generation,
+                refresh_prompt=refresh_prompt,
+                prepare_context=prepare_context,
+            )
 
         # Derive a stable user key for OpenAI/OpenClaw session persistence.
         _user_key: str | None = None

@@ -18,7 +18,7 @@ import pytest
 
 from rex.agents.definition import AgentDefinition
 from rex.agents.run import AgentRunStatus
-from rex.agents.store import AgentDefinitionStore, definition_revision
+from rex.agents.store import AgentDefinitionStore, activation_review_digest, definition_revision
 from rex.assistant import Assistant
 from rex.background.core_client import CoreClient
 from rex.background.core_server import CoreServer
@@ -265,8 +265,11 @@ def test_resident_motion_queues_only_after_review_and_returns_one_reading(tmp_pa
                 state_dir, owner=owner, agent=agent, workspace=workspace, choose=choose
             )
 
+        # These fixture deadlines include SQLite writes and Core startup on the test host.
+        observation_timeout = 15
+
         async def observe_request():
-            async with asyncio.timeout(3):
+            async with asyncio.timeout(observation_timeout):
                 while not (requests := pending_for_device(db, binding)):
                     await asyncio.sleep(0.02)
             [row] = requests
@@ -301,6 +304,21 @@ def test_resident_motion_queues_only_after_review_and_returns_one_reading(tmp_pa
             assert pending_for_device(db, binding) == []
             assert pending_for_device(db, other) == []
 
+            def replace_workspace_grant():
+                set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=False)
+                set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=True)
+
+            async def replace_workspace_during_review(preview):
+                await approve(preview)
+                replace_workspace_grant()
+                return 1
+
+            with pytest.raises(PermissionError):
+                await asyncio.wait_for(
+                    request(replace_workspace_during_review), observation_timeout
+                )
+            assert pending_for_device(db, binding) == []
+
             work = asyncio.create_task(request(approve))
             request_id = await observe_request()
             assert not work.done()
@@ -319,7 +337,8 @@ def test_resident_motion_queues_only_after_review_and_returns_one_reading(tmp_pa
                     "interval_ms": 100,
                 },
             )
-            assert await asyncio.wait_for(work, 3) == "Gyroscope reading (rad/s): x 1, y 2, z 3."
+            reply = await asyncio.wait_for(work, observation_timeout)
+            assert reply == "Gyroscope reading (rad/s): x 1, y 2, z 3."
             assert pending_for_device(db, binding) == []
             with closing(connect(db)) as conn, conn:
                 conn.execute(
@@ -329,15 +348,23 @@ def test_resident_motion_queues_only_after_review_and_returns_one_reading(tmp_pa
 
             original_review = assistant.review_desktop_agent_motion
             review_calls = 0
+            delivery_rejected = False
 
-            def withdraw_at_delivery(*args, **kwargs):
-                nonlocal review_calls
+            def replace_workspace_at_delivery(*args, **kwargs):
+                nonlocal review_calls, delivery_rejected
                 review_calls += 1
-                if review_calls == 2:
-                    set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=False)
-                return original_review(*args, **kwargs)
+                if review_calls != 2:
+                    return original_review(*args, **kwargs)
+                replace_workspace_grant()
+                try:
+                    return original_review(*args, **kwargs)
+                except PermissionError:
+                    delivery_rejected = True
+                    raise
 
-            monkeypatch.setattr(assistant, "review_desktop_agent_motion", withdraw_at_delivery)
+            monkeypatch.setattr(
+                assistant, "review_desktop_agent_motion", replace_workspace_at_delivery
+            )
             work = asyncio.create_task(request(approve))
             request_id = await observe_request()
             submit_result(
@@ -351,10 +378,9 @@ def test_resident_motion_queues_only_after_review_and_returns_one_reading(tmp_pa
                 },
             )
             with pytest.raises(PermissionError):
-                await asyncio.wait_for(work, 3)
-            assert review_calls == 2
+                await asyncio.wait_for(work, observation_timeout)
+            assert review_calls == 2 and delivery_rejected
             monkeypatch.setattr(assistant, "review_desktop_agent_motion", original_review)
-            set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=True)
 
             async def retire_pairing(preview):
                 await approve(preview)
@@ -366,7 +392,7 @@ def test_resident_motion_queues_only_after_review_and_returns_one_reading(tmp_pa
                 return 1
 
             with pytest.raises(PermissionError):
-                await asyncio.wait_for(request(retire_pairing), 3)
+                await asyncio.wait_for(request(retire_pairing), observation_timeout)
             assert pending_for_device(db, other) == []
 
             with closing(connect(db)) as conn, conn:
@@ -388,7 +414,7 @@ def test_resident_motion_queues_only_after_review_and_returns_one_reading(tmp_pa
                 return 1
 
             with pytest.raises(PermissionError):
-                await asyncio.wait_for(request(replace_pairing), 3)
+                await asyncio.wait_for(request(replace_pairing), observation_timeout)
             replacement = DeviceBinding(owner, binding.device_id, "replacement", binding.desktop_id)
             assert pending_for_device(db, replacement) == []
             with closing(connect(db)) as conn:
@@ -737,18 +763,31 @@ def test_current_owner_can_read_deferred_advice_without_dispatch(tmp_path, monke
         "missing-reference",
         "retired",
         "grant-revoked",
+        "grant-replaced",
+        "retired-during-model-name",
         "procedure-allowance-missing",
+        "procedure-current",
         "procedure-grant-revoked",
+        "procedure-revalidated",
+        "replaced-during-audit",
         "stale",
         "unapproved",
     ],
 )
-@pytest.mark.parametrize("source", ["approved", "paused"])
+@pytest.mark.parametrize(
+    "source,preview",
+    [("approved", False), ("paused", False), ("approved", True), ("paused", True)],
+)
 def test_resident_activation_requires_exact_revision_and_live_readiness(
-    tmp_path, monkeypatch, case, source
+    tmp_path, monkeypatch, case, source, preview
 ):
     from rex.agents.lifecycle import AgentLifecycle
-    from rex.permissions import grant_permission, revoke_permission, set_agent_workspace_grant
+    from rex.permissions import (
+        grant_permission,
+        read_agent_workspace_grant_revision,
+        revoke_permission,
+        set_agent_workspace_grant,
+    )
 
     owner = "owner"
     workspace = "private-scope"
@@ -782,7 +821,7 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
             "allowed_models": ["local-a", "local-b"],
         },
     )
-    if case in {"procedure-allowance-missing", "procedure-grant-revoked"}:
+    if case.startswith("procedure-"):
         from rex.actions.lifecycle import lifecycle_from_legacy_status
         from rex.capabilities.registry import procedure_dependency_fingerprint
         from rex.procedural_memory import ProceduralMemory, ProcedureDefinition, ProcedureScope
@@ -792,8 +831,9 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
         card = get_default_registry().capability_registry.procedure_read_dependencies()["time_now"]
         fingerprint = procedure_dependency_fingerprint([card])
         assert fingerprint is not None
+        memory = ProceduralMemory()
         procedure = seed_verified_procedure(
-            ProceduralMemory(),
+            memory,
             lifecycle_from_legacy_status("verified", action_id="fixture-read"),
             ProcedureDefinition(
                 name="Private fixture procedure",
@@ -820,10 +860,21 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
         probes += 1
         if case == "retired":
             visit_open = False
-        elif case == "grant-revoked":
+        elif case in {"grant-revoked", "grant-replaced"}:
             set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=False)
+            if case == "grant-replaced":
+                set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=True)
         elif case == "procedure-grant-revoked":
             revoke_permission(owner, "ha_control")
+        elif case == "procedure-revalidated":
+            refreshed = memory.revalidate(
+                procedure.procedure_id,
+                requester_user_id=owner,
+                outcome=lifecycle_from_legacy_status("verified", action_id="fresh-fixture-read"),
+                dependency_fingerprint=fingerprint,
+            )
+            assert refreshed.version == procedure.version
+            assert refreshed != procedure
         return case if case in {"cold", "busy"} else "ready"
 
     def get_config(*, reload=False):
@@ -834,24 +885,49 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
             llm_routing_mode="local_only",
         )
 
+    def active_model_name():
+        nonlocal visit_open
+        if case == "retired-during-model-name":
+            visit_open = False
+        return "local-a"
+
     monkeypatch.setattr("rex.config.load_config", get_config)
     assistant = Assistant.__new__(Assistant)
     assistant._settings = SimpleNamespace(llm_routing_mode="local_only")
     assistant._llm = SimpleNamespace(
         provider="transformers",
-        active_model_name=lambda: "local-a",
+        active_model_name=active_model_name,
         agent_model_resident_state=resident_state,
     )
+    if case == "replaced-during-audit":
+
+        def revoke_after_activation(_logger, _entry):
+            current = definitions.get(owner, definition.agent_id, actor_user_id=owner)
+            assert current.lifecycle_status is AgentLifecycle.ACTIVE
+            definitions.restrict_definition(
+                current,
+                actor_user_id=owner,
+                confirmed_revision=definition_revision(current),
+                target_status=AgentLifecycle.REVOKED,
+                authorize=lambda: True,
+            )
+
+        monkeypatch.setattr("rex.audit.AuditLogger.log", revoke_after_activation)
+    revision = "0" * 64 if case == "stale" else definition_revision(definition)
+    workspace_revision = read_agent_workspace_grant_revision(owner, workspace)
+    assert workspace_revision is not None
+    digest = activation_review_digest(revision, workspace_revision)
     args = {
         "owner": owner,
         "agent_id": definition.agent_id,
         "workspace_scope": workspace,
-        "confirmed_revision": "0" * 64 if case == "stale" else definition_revision(definition),
         "is_current_visit": lambda: visit_open,
     }
     with pytest.raises(PermissionError):
-        assistant.activate_confirmed_agent_draft(**(args | {"owner": "other"}))
-    if case == "ready":
+        assistant.activate_confirmed_agent_draft(
+            **(args | {"owner": "other"}), confirmed_activation=digest
+        )
+    if case in {"ready", "replaced-during-audit"}:
         from rex.background import desktop_agent
 
         vault = InMemoryCredentialVault()
@@ -869,12 +945,38 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
             )
             await server.start()
             try:
+                if preview:
+                    return await desktop_agent.inspect_resident_agent_model(
+                        paths.state_dir,
+                        owner=owner,
+                        agent=definition.agent_id,
+                        workspace=workspace,
+                        revision=revision,
+                    )
+                if case == "ready":
+                    set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=False)
+                    set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=True)
+                    assert (
+                        await desktop_agent.activate_resident_agent_draft(
+                            paths.state_dir,
+                            owner=owner,
+                            agent=definition.agent_id,
+                            workspace=workspace,
+                            confirmed_activation=digest,
+                        )
+                        == "draft_conflict"
+                    )
+                    new_revision = read_agent_workspace_grant_revision(owner, workspace)
+                    assert new_revision is not None and new_revision != workspace_revision
+                    current_digest = activation_review_digest(revision, new_revision)
+                else:
+                    current_digest = digest
                 first = await desktop_agent.activate_resident_agent_draft(
                     paths.state_dir,
                     owner=owner,
                     agent=definition.agent_id,
                     workspace=workspace,
-                    confirmed_revision=args["confirmed_revision"],
+                    confirmed_activation=current_digest,
                 )
                 assert (
                     await desktop_agent.activate_resident_agent_draft(
@@ -882,7 +984,7 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
                         owner=owner,
                         agent=definition.agent_id,
                         workspace=workspace,
-                        confirmed_revision=args["confirmed_revision"],
+                        confirmed_activation=current_digest,
                     )
                     == "draft_conflict"
                 )
@@ -891,27 +993,149 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
                 await server.close()
 
         actual = asyncio.run(activate_through_core())
+    elif preview:
+        actual = assistant.inspect_agent_draft_model(**args, revision=revision)
     else:
-        actual = assistant.activate_confirmed_agent_draft(**args)
+        actual = assistant.activate_confirmed_agent_draft(**args, confirmed_activation=digest)
     saved = definitions.get(owner, definition.agent_id, actor_user_id=owner)
-    if case == "ready":
+    if preview:
+        assert saved == definition
+        assert actual == (
+            "ready"
+            if case in {"ready", "procedure-current", "replaced-during-audit"}
+            else (
+                "draft_conflict"
+                if case
+                in {
+                    "retired",
+                    "grant-revoked",
+                    "grant-replaced",
+                    "retired-during-model-name",
+                    "stale",
+                    "unapproved",
+                }
+                else "route_unavailable"
+            )
+        )
+    elif case in {"ready", "procedure-current"}:
         assert actual == "activated"
         assert saved == replace(
             definition, lifecycle_status=AgentLifecycle.ACTIVE, updated_at=saved.updated_at
         )
-        assert assistant.activate_confirmed_agent_draft(**args) == "draft_conflict"
+        assert (
+            assistant.activate_confirmed_agent_draft(**args, confirmed_activation=digest)
+            == "draft_conflict"
+        )
+    elif case == "replaced-during-audit":
+        assert actual == "draft_conflict"
+        assert saved.lifecycle_status is AgentLifecycle.REVOKED
     else:
         assert saved == definition
         assert actual == (
             "draft_conflict"
-            if case in {"retired", "grant-revoked", "stale", "unapproved"}
+            if case
+            in {
+                "retired",
+                "grant-revoked",
+                "grant-replaced",
+                "retired-during-model-name",
+                "stale",
+                "unapproved",
+            }
             else "activation_blocked"
         )
     assert probes == (
         1
-        if case in {"ready", "cold", "busy", "retired", "grant-revoked", "procedure-grant-revoked"}
+        if case
+        in {
+            "ready",
+            "cold",
+            "busy",
+            "retired",
+            "grant-revoked",
+            "grant-replaced",
+            "procedure-current",
+            "procedure-grant-revoked",
+            "procedure-revalidated",
+            "replaced-during-audit",
+        }
         else 0
     )
+
+
+@pytest.mark.parametrize("source", ["approved", "paused"])
+@pytest.mark.parametrize("replace_during", ["configured route", "resident route"])
+def test_resident_activation_preview_stops_observing_replaced_definition(
+    tmp_path, monkeypatch, source, replace_during
+):
+    from rex.agents.lifecycle import AgentLifecycle
+    from rex.permissions import set_agent_workspace_grant
+
+    owner, workspace = "owner", "private-scope"
+    monkeypatch.setenv("ASKREX_USERS_DATA_DIR", str(tmp_path / "users"))
+    monkeypatch.setattr("rex.permissions._get_db_path", lambda: tmp_path / "users.db")
+    definitions = AgentDefinitionStore()
+    definition = AgentDefinition(
+        agent_id="activation-fixture",
+        name="Synthetic activation",
+        description="Synthetic description",
+        purpose="Synthetic purpose",
+        instructions="Synthetic instructions",
+        owner_user_id=owner,
+        workspace_scope=workspace,
+        lifecycle_status=AgentLifecycle(source),
+        model_policy={"allowed_providers": ["transformers"], "allowed_models": ["local-a"]},
+    )
+    definitions.save(definition, actor_user_id=owner)
+    set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=True)
+    replacement = replace(definition, name="Changed")
+    reads = []
+
+    def get_config(*, reload=False):
+        assert reload
+        reads.append("configured route")
+        if replace_during == "configured route":
+            definitions.save(replacement, actor_user_id=owner)
+        return SimpleNamespace(
+            llm=SimpleNamespace(llm_provider="transformers"),
+            llm_model="local-a",
+            llm_routing_mode="local_only",
+        )
+
+    def active_model_name():
+        reads.append("resident route")
+        if replace_during == "resident route":
+            definitions.save(replacement, actor_user_id=owner)
+        return "local-a"
+
+    def resident_state():
+        reads.append("resident state")
+        return "ready"
+
+    monkeypatch.setattr("rex.config.load_config", get_config)
+    assistant = Assistant.__new__(Assistant)
+    assistant._settings = SimpleNamespace(llm_routing_mode="local_only")
+    assistant._llm = SimpleNamespace(
+        provider="transformers",
+        active_model_name=active_model_name,
+        agent_model_resident_state=resident_state,
+    )
+    assert (
+        assistant.inspect_agent_draft_model(
+            owner=owner,
+            agent_id=definition.agent_id,
+            workspace_scope=workspace,
+            revision=definition_revision(definition),
+            is_current_visit=lambda: True,
+        )
+        == "draft_conflict"
+    )
+    assert reads == (
+        ["configured route"]
+        if replace_during == "configured route"
+        else ["configured route", "resident route"]
+    )
+    assert definitions.get(owner, definition.agent_id, actor_user_id=owner) == replacement
 
 
 @pytest.mark.parametrize("operation", ["inspect", "activate"])
@@ -974,7 +1198,7 @@ def test_resident_draft_reads_require_live_authority(tmp_path, monkeypatch, oper
         if operation == "inspect":
             assistant.inspect_agent_draft_model(**selection, revision=revision)
         else:
-            assistant.activate_confirmed_agent_draft(**selection, confirmed_revision=revision)
+            assistant.activate_confirmed_agent_draft(**selection, confirmed_activation="a" * 64)
 
     assert opens == ([True] if retire_at == "read" else [])
     assert target.read_bytes() == original
@@ -1047,6 +1271,69 @@ def test_activation_channel_rejects_unbound_or_retired_visits(tmp_path, monkeypa
                 assert await asyncio.to_thread(stopped.wait, 2)
                 assert survived == [False]
         finally:
+            writer.close()
+            await writer.wait_closed()
+            await server.close()
+
+    asyncio.run(run())
+
+
+def test_model_observation_retires_worker_before_timeout_reply(tmp_path, monkeypatch):
+    from rex.background import core_server, desktop_agent
+
+    monkeypatch.setattr(core_server, "DESKTOP_PROOF_TIMEOUT", 0.5)
+    original_error = core_server._send_core_error
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        sending_error = asyncio.Event()
+        release_reply = asyncio.Event()
+        release_worker = threading.Event()
+        observation = loop.create_future()
+
+        def inspect(**request):
+            initially_current = request["is_current_visit"]()
+            if release_worker.wait(2):
+                still_current = request["is_current_visit"]()
+                loop.call_soon_threadsafe(
+                    observation.set_result, (initially_current, still_current)
+                )
+            return "ready"
+
+        async def hold_error(writer):
+            sending_error.set()
+            await release_reply.wait()
+            await original_error(writer)
+
+        monkeypatch.setattr(core_server, "_send_core_error", hold_error)
+        server = _server(
+            tmp_path,
+            SimpleNamespace(inspect_agent_draft_model=inspect),
+            lambda: ("owner", "visit-1"),
+        )
+        endpoint = await server.start()
+        reader, writer = await asyncio.open_connection(endpoint.host, endpoint.port)
+        try:
+            channel = desktop_agent.DESKTOP_AGENT_MODEL_TYPE
+            await _send(writer, {"type": channel, "nonce": _CLIENT_NONCE})
+            challenge = await _receive(reader)
+            nonce = challenge["nonce"]
+            request = [*_REQUEST[:-1], "a" * 64]
+            await _send(
+                writer,
+                {
+                    "request": request,
+                    "proof": _proof("desktop", channel, _CLIENT_NONCE, nonce, request),
+                },
+            )
+            await asyncio.wait_for(sending_error.wait(), 2)
+            release_worker.set()
+            assert await asyncio.wait_for(asyncio.shield(observation), 2) == (True, False)
+            release_reply.set()
+            assert await _receive(reader) == {"ok": False, "error": "core_error"}
+        finally:
+            release_worker.set()
+            release_reply.set()
             writer.close()
             await writer.wait_closed()
             await server.close()

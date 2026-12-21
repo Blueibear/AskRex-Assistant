@@ -7,6 +7,7 @@ import type { PendingPresenceEnrollment } from '../../types/ipc'
 interface PairingBridgeResponse {
   ok: boolean
   error?: string
+  error_code?: string
   challenge?: Record<string, unknown>
   requests?: Array<Record<string, unknown>>
   devices?: Array<Record<string, unknown>>
@@ -41,7 +42,14 @@ function callPairingBridge(
       return { ok: false, error: 'Pairing service could not complete the request.' }
     }
     const parsed = JSON.parse((result.stdout || '').trim()) as PairingBridgeResponse
-    if (!parsed.ok) return { ok: false, error: 'Pairing operation failed.' }
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        error: parsed.error_code === 'gateway_setup_required'
+          ? 'Set up and start the private mobile gateway on this desktop, then try again.'
+          : 'Pairing operation failed.'
+      }
+    }
     return parsed
   } catch {
     return { ok: false, error: 'Pairing service is unavailable.' }

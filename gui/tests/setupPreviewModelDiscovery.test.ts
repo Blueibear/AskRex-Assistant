@@ -10,7 +10,7 @@ const { registeredHandlers, mockHandle } = vi.hoisted(() => {
 vi.mock('electron', () => ({ ipcMain: { handle: mockHandle, removeHandler: vi.fn() } }))
 
 const { mockModelDiscovery } = vi.hoisted(() => ({
-  mockModelDiscovery: { discoverAiModelsAtEndpoint: vi.fn() }
+  mockModelDiscovery: { discoverAiModelsWithPolicy: vi.fn() }
 }))
 vi.mock('../src/main/modelDiscovery', () => mockModelDiscovery)
 
@@ -25,7 +25,7 @@ async function invoke(channel: string, ...args: unknown[]): Promise<unknown> {
 describe('pre-auth setup-safe LM Studio model discovery (TEST-001)', () => {
   beforeEach(() => {
     registeredHandlers.clear()
-    mockModelDiscovery.discoverAiModelsAtEndpoint.mockReset().mockResolvedValue({
+    mockModelDiscovery.discoverAiModelsWithPolicy.mockReset().mockResolvedValue({
       ok: true,
       models: ['openai/gpt-oss-20b']
     })
@@ -36,10 +36,10 @@ describe('pre-auth setup-safe LM Studio model discovery (TEST-001)', () => {
     expect(registeredHandlers.has('rex:discoverSetupAiModels')).toBe(true)
   })
 
-  it('discovers models using the exact renderer-supplied endpoint, not stored config', async () => {
+  it('sends the renderer-supplied endpoint through shared discovery policy', async () => {
     const result = await invoke('rex:discoverSetupAiModels', 'lmstudio', 'http://127.0.0.1:1234/v1')
 
-    expect(mockModelDiscovery.discoverAiModelsAtEndpoint).toHaveBeenCalledWith(
+    expect(mockModelDiscovery.discoverAiModelsWithPolicy).toHaveBeenCalledWith(
       'lmstudio',
       'http://127.0.0.1:1234/v1'
     )
@@ -49,7 +49,7 @@ describe('pre-auth setup-safe LM Studio model discovery (TEST-001)', () => {
   it('rejects an unsupported discovery kind without calling the discovery implementation', async () => {
     const result = await invoke('rex:discoverSetupAiModels', 'anthropic', 'https://api.anthropic.com')
 
-    expect(mockModelDiscovery.discoverAiModelsAtEndpoint).not.toHaveBeenCalled()
+    expect(mockModelDiscovery.discoverAiModelsWithPolicy).not.toHaveBeenCalled()
     expect(result).toEqual({
       ok: false,
       models: [],
@@ -58,7 +58,7 @@ describe('pre-auth setup-safe LM Studio model discovery (TEST-001)', () => {
   })
 
   it('propagates a discovery failure without overwriting it as success', async () => {
-    mockModelDiscovery.discoverAiModelsAtEndpoint.mockResolvedValue({
+    mockModelDiscovery.discoverAiModelsWithPolicy.mockResolvedValue({
       ok: false,
       models: [],
       error: 'Unable to reach configured LM Studio endpoint'

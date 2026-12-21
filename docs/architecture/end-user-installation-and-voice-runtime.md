@@ -94,6 +94,8 @@ The system must never hide an audio failure behind a healthy-looking status. A m
 
 Each runtime root owns one Windows logon task named `AskRex Background Runtime <12 hex>`, where the suffix is derived from the normalized runtime root (`python -m rex.background.cli startup-task-name --runtime-root <root>` prints it). Callers cannot choose a task name, so a review build, test profile or artifact smoke cannot overwrite or delete an installed runtime's task. Enabling and disabling background voice only touches the current root's task. The pre-scoping shared name `AskRex Background Runtime` is retired only when its registered supervisor action targets the same runtime root; the uninstaller removes only tasks whose action launches its own installed `pythonw.exe` and fails closed when it cannot confirm removal. Tasks with unparseable or foreign actions are never touched. Artifacts built before this change still use the shared name, so review launchers keep refusing to start while it exists.
 
+The supervisor and Voice Agent read the current runtime's saved background listening choice before starting voice. Only a literal enabled choice permits listening, and Pause Listening still takes precedence. A leftover sign-in task can start Core with listening off. Resume and recovery requests require the saved opt-in, and withdrawing it stops the Voice Agent while Core stays available.
+
 ## Multi-room discovery and pairing
 
 Additional room endpoints must pair to one authoritative Rex Core through an authenticated, revocable local trust relationship. Pairing must not grant broader user or household permissions than the authenticated user already has.
@@ -161,6 +163,10 @@ Examples:
 - Model/provider failure: use only configured, permitted fallback providers and report failure honestly if no valid fallback exists.
 
 Watchdog/restart behavior must not create restart loops that hide an underlying configuration or hardware problem.
+
+If the local Voice Agent gives no startup result within 90 seconds, the supervisor stops that agent and keeps Rex Core available. A Starting heartbeat does not extend the deadline. The tray shows the timeout and offers Voice settings. The user can review the voice configuration and pause and resume listening to retry.
+
+After startup, the supervisor stops the local Voice Agent if its last valid heartbeat is older than five seconds and no fresh record is available. Rex Core stays available. The tray reports that background voice stopped responding and offers the same recovery controls.
 
 ## Final consumer acceptance gate
 

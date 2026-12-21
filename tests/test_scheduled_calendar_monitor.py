@@ -513,13 +513,24 @@ def test_resident_calendar_runs_only_the_preset_poll_and_preserves_its_schedule(
 
 
 @pytest.mark.parametrize(
-    "retire", [None, "feed", "registration", "resume", "recovery", "claim_lookup"]
+    "retire",
+    [
+        None,
+        "feed",
+        "registration",
+        "resume",
+        "recovery",
+        "recovery_lock",
+        "definition_during_recovery",
+        "claim_lookup",
+    ],
 )
 def test_resident_calendar_dispatch_replay_and_retirement(
     calendar_monitor_setup, tmp_path, monkeypatch, retire
 ):
     from pathlib import Path
 
+    from rex.agents.lifecycle import AgentLifecycle
     from rex.agents.run import AgentRunStore
     from rex.agents.runtime import AgentRuntime
     from rex.agents.store import AgentDefinitionStore, definition_revision
@@ -563,11 +574,32 @@ def test_resident_calendar_dispatch_replay_and_retirement(
     jobs = tmp_path / "jobs.json"
     executed = []
     lookups = []
+    recovery_reads = []
+    pause_during_workspace_check = False
 
     def revoke_monitor():
         assert authority.revoke(
             owner_user_id="alice", actor_user_id="alice", grant_id=read_ticket.grant_id
         )
+
+    class Runs(AgentRunStore):
+        @contextmanager
+        def _connect(self, owner, **kwargs):
+            with super()._connect(owner, **kwargs) as db:
+                if retire in {"recovery_lock", "definition_during_recovery"}:
+
+                    def trace(statement):
+                        nonlocal pause_during_workspace_check
+                        if statement == "BEGIN IMMEDIATE":
+                            if retire == "recovery_lock":
+                                revoke_monitor()
+                            else:
+                                pause_during_workspace_check = True
+                        if "SELECT run_id, holder_id FROM agent_runs" in statement:
+                            recovery_reads.append(statement)
+
+                    db.set_trace_callback(trace)
+                yield db
 
     async def run():
         async def pipeline(events, active, _authorize):
@@ -578,6 +610,16 @@ def test_resident_calendar_dispatch_replay_and_retirement(
             scheduler = Scheduler(jobs, now_func=lambda: now)
 
             def read_workspaces(_owner):
+                nonlocal pause_during_workspace_check
+                if pause_during_workspace_check:
+                    pause_during_workspace_check = False
+                    definitions.restrict_definition(
+                        definition,
+                        actor_user_id="alice",
+                        confirmed_revision=target.definition_digest,
+                        target_status=AgentLifecycle.PAUSED,
+                        authorize=lambda: True,
+                    )
                 return frozenset({target.workspace_scope})
 
             runtime = AgentRuntime(
@@ -593,8 +635,11 @@ def test_resident_calendar_dispatch_replay_and_retirement(
             if retire == "recovery":
                 reconcile = runtime.reconcile_interrupted
 
-                def reconcile_then_revoke(owner):
-                    reconcile(owner)
+                def reconcile_then_revoke(owner, *, workspace_scope, require_current):
+                    assert workspace_scope == definition.workspace_scope
+                    reconcile(
+                        owner, workspace_scope=workspace_scope, require_current=require_current
+                    )
                     revoke_monitor()
 
                 monkeypatch.setattr(runtime, "reconcile_interrupted", reconcile_then_revoke)
@@ -625,7 +670,7 @@ def test_resident_calendar_dispatch_replay_and_retirement(
             return scheduler
 
         nonlocal now
-        with closing(AgentRunStore(root=paths)) as runs:
+        with closing(Runs(root=paths)) as runs:
             scheduler = open_poll(runs)
             now += timedelta(minutes=5)
             await asyncio.to_thread(scheduler.run_due_jobs, owner_automation_only=True)
@@ -647,6 +692,8 @@ def test_resident_calendar_dispatch_replay_and_retirement(
     asyncio.run(run())
     assert executed == ([("alice", target.agent_id)] if retire in {None, "resume"} else [])
     assert len(lookups) == (1 if retire == "claim_lookup" else 0)
+    if retire in {"recovery_lock", "definition_during_recovery"}:
+        assert not recovery_reads
     assert inbox("alice").get_unread() == []
 
 

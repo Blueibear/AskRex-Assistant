@@ -70,6 +70,39 @@ class _FakeTlsMaterial:
 
 
 class TestMobileApiCommand:
+    def test_gateway_runtime_check_loads_imports_without_starting(
+        self, monkeypatch, capsys
+    ) -> None:
+        import rex.config as rex_config
+        import rex.mobile_api.app as mobile_app
+        from rex.cli import create_parser
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("Import check loaded gateway settings or built an app")
+
+        monkeypatch.setattr(rex_config, "load_config", unexpected)
+        monkeypatch.setattr(mobile_app, "create_mobile_app", unexpected)
+        args = create_parser().parse_args(["mobile-api", "--check-runtime"])
+        assert args.func(args) == 0
+        assert "Mobile gateway imports passed" in capsys.readouterr().out
+
+    def test_gateway_runtime_check_reports_missing_dependency_safely(
+        self, monkeypatch, capsys
+    ) -> None:
+        from rex.commands import mobile
+
+        def import_package(name):
+            if name == "flask":
+                raise ModuleNotFoundError("private-path-canary", name="flask")
+            pytest.fail("Check proceeded after required dependency failed")
+
+        monkeypatch.setattr(mobile, "import_module", import_package)
+        assert mobile.cmd_mobile_api(argparse.Namespace(check_runtime=True)) == 1
+        output = capsys.readouterr().out
+        assert "failed at flask" in output
+        assert "separate gateway Python environment" in output
+        assert "private-path-canary" not in output
+
     def _run(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -78,6 +111,9 @@ class TestMobileApiCommand:
         cli_port: int | None,
         config_host: str = "127.0.0.1",
         config_port: int = 8765,
+        enabled: bool = False,
+        require_tls: bool = False,
+        managed: bool = False,
         tls_material=None,
         create_error: BaseException | None = None,
     ) -> tuple[dict, _FakeApp | None]:
@@ -99,15 +135,85 @@ class TestMobileApiCommand:
             return app
 
         fake_settings = SimpleNamespace(
-            mobile_api=MobileApiConfig(host=config_host, port=config_port)
+            mobile_api=MobileApiConfig(
+                host=config_host, port=config_port, enabled=enabled, require_tls=require_tls
+            )
         )
         monkeypatch.setattr(rex_config, "load_config", lambda: fake_settings)
         monkeypatch.setattr(mobile_app, "create_mobile_app", _fake_create)
+        monkeypatch.delenv("REX_ALLOW_PLAINTEXT_CREDENTIAL_FALLBACK", raising=False)
 
-        args = argparse.Namespace(host=cli_host, port=cli_port)
+        args = argparse.Namespace(host=cli_host, port=cli_port, managed=managed)
         result = cmd_mobile_api(args)
         captured["result"] = result
         return captured, holder.get("app")
+
+    @pytest.mark.parametrize(
+        ("enabled", "config_host", "require_tls", "cli_port"),
+        [
+            (False, "192.168.1.50", True, None),
+            (True, "0.0.0.0", True, None),  # nosec B104
+            (True, "8.8.8.8", True, None),
+            (True, "127.0.0.1", False, None),
+            (True, "192.168.1.50", True, 9100),
+        ],
+    )
+    def test_managed_gateway_refuses_unsafe_launch(
+        self, monkeypatch, enabled, config_host, require_tls, cli_port
+    ) -> None:
+        captured, app = self._run(
+            monkeypatch,
+            cli_host=None,
+            cli_port=cli_port,
+            config_host=config_host,
+            enabled=enabled,
+            require_tls=require_tls,
+            managed=True,
+        )
+        assert captured == {"result": 1}
+        assert app is None
+
+    @pytest.mark.parametrize("supply_tls", [True, False])
+    def test_managed_gateway_never_serves_without_tls(self, monkeypatch, supply_tls) -> None:
+        captured, app = self._run(
+            monkeypatch,
+            cli_host=None,
+            cli_port=None,
+            config_host="192.168.1.50",
+            enabled=True,
+            managed=True,
+            tls_material=_FakeTlsMaterial() if supply_tls else None,
+        )
+        assert app is not None
+        if supply_tls:
+            assert captured["result"] == 0
+            assert app.run_kwargs == {
+                "host": "192.168.1.50",
+                "port": 8765,
+                "ssl_context": "fake-ssl-context",
+                "debug": False,
+                "load_dotenv": False,
+                "use_reloader": False,
+            }
+        else:
+            assert captured["result"] == 1
+            assert app.run_kwargs is None
+
+    def test_managed_gateway_refuses_plaintext_credential_mode(self, monkeypatch, capsys) -> None:
+        import sys
+
+        import rex.config as rex_config
+        from rex.cli import create_parser
+
+        monkeypatch.setitem(sys.modules, "rex.mobile_api.app", None)
+        monkeypatch.setenv("REX_ALLOW_PLAINTEXT_CREDENTIAL_FALLBACK", "1")
+        monkeypatch.delenv("ASKREX_PACKAGED", raising=False)
+        monkeypatch.setattr(
+            rex_config, "load_config", lambda: pytest.fail("Unsafe settings must stay unread")
+        )
+        args = create_parser().parse_args(["mobile-api", "--managed"])
+        assert args.func(args) == 1
+        assert "requires vault-only credentials" in capsys.readouterr().out
 
     def test_flags_override_config(self, monkeypatch, capsys) -> None:
         # "0.0.0.0" here only exercises CLI flag precedence against a fake

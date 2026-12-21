@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 from rex.background.lock import AlreadyRunningError, SingleInstanceLock
 from rex.background.paths import BackgroundPaths
-from rex.background.types import ComponentHealth, HealthState, RuntimeHealth
+from rex.background.types import ComponentHealth, HealthState, RuntimeHealth, parse_health_timestamp
 from rex.background.windows_startup import (
     StartupTaskError,
     install_scoped_startup,
@@ -30,7 +30,6 @@ from rex.background.windows_startup import (
 
 _CONTENT_FREE_DETAIL_CODES = frozenset(
     {
-        None,
         "health_unavailable",
         "core_starting",
         "core_unavailable",
@@ -40,6 +39,8 @@ _CONTENT_FREE_DETAIL_CODES = frozenset(
         "microphone_unavailable",
         "speaker_unavailable",
         "wakeword_unavailable",
+        "voice_start_timeout",
+        "voice_heartbeat_timeout",
         "listening_paused",
     }
 )
@@ -72,7 +73,7 @@ def _configure_runtime_environment(
     root = paths.runtime_root
     values = {
         "ASKREX_RUNTIME_DIR": root,
-        "ASKREX_CONFIG_PATH": root / "config" / "rex_config.json",
+        "ASKREX_CONFIG_PATH": paths.config_file,
         "ASKREX_ENV_PATH": root / ".env",
         "ASKREX_PROFILES_DIR": root / "profiles",
         "REX_DATA_DIR": root / "data",
@@ -182,14 +183,13 @@ def _parse_component_health(payload: object, expected_component: str) -> Compone
     if set(payload) != allowed or payload.get("component") != expected_component:
         return None
     detail_code = payload.get("detail_code")
-    observed_at = payload.get("observed_at")
+    observed_at = parse_health_timestamp(payload.get("observed_at"))
     pid = payload.get("pid")
-    if detail_code not in _CONTENT_FREE_DETAIL_CODES:
+    if detail_code is not None and (
+        not isinstance(detail_code, str) or detail_code not in _CONTENT_FREE_DETAIL_CODES
+    ):
         return None
-    if isinstance(observed_at, bool) or not isinstance(observed_at, (int, float)):
-        return None
-    observed_at_float = float(observed_at)
-    if not math.isfinite(observed_at_float):
+    if observed_at is None:
         return None
     if pid is not None and (
         isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > 0xFFFFFFFF
@@ -202,7 +202,7 @@ def _parse_component_health(payload: object, expected_component: str) -> Compone
         state = HealthState(state_value)
     except (TypeError, ValueError):
         return None
-    return ComponentHealth(expected_component, state, detail_code, observed_at_float, pid)
+    return ComponentHealth(expected_component, state, detail_code, observed_at, pid)
 
 
 def _read_status(paths: BackgroundPaths) -> tuple[dict[str, object], int]:
@@ -210,7 +210,7 @@ def _read_status(paths: BackgroundPaths) -> tuple[dict[str, object], int]:
 
     try:
         payload = json.loads(paths.health_file.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return _unavailable_health().to_dict(), 1
     allowed = {"core", "voice_agent", "supervisor_pid", "observed_at"}
     if not isinstance(payload, dict) or set(payload) != allowed:
@@ -218,7 +218,7 @@ def _read_status(paths: BackgroundPaths) -> tuple[dict[str, object], int]:
     core = _parse_component_health(payload.get("core"), "core")
     voice = _parse_component_health(payload.get("voice_agent"), "voice_agent")
     supervisor_pid = payload.get("supervisor_pid")
-    observed_at = payload.get("observed_at")
+    observed_at = parse_health_timestamp(payload.get("observed_at"))
     if (
         core is None
         or voice is None
@@ -227,17 +227,13 @@ def _read_status(paths: BackgroundPaths) -> tuple[dict[str, object], int]:
         or supervisor_pid <= 0
         or supervisor_pid > 0xFFFFFFFF
         or not _pid_is_alive(supervisor_pid)
-        or isinstance(observed_at, bool)
-        or not isinstance(observed_at, (int, float))
+        or observed_at is None
     ):
         return _unavailable_health().to_dict(), 1
-    observed_at_float = float(observed_at)
-    if not math.isfinite(observed_at_float):
-        return _unavailable_health().to_dict(), 1
-    age = time.time() - observed_at_float
+    age = time.time() - observed_at
     if age < -_STATUS_MAX_AGE_SECONDS or age > _STATUS_MAX_AGE_SECONDS:
         return _unavailable_health().to_dict(), 1
-    health = RuntimeHealth(core, voice, supervisor_pid, observed_at_float)
+    health = RuntimeHealth(core, voice, supervisor_pid, observed_at)
     return health.to_dict(), 0
 
 
@@ -427,6 +423,12 @@ def _dispatch_control_command(args: argparse.Namespace, paths: BackgroundPaths) 
         _request_pause(paths)
         print(json.dumps({"ok": True, "requested": True}, separators=(",", ":")))
         return 0
+    if args.command in {"resume", "recover-voice"}:
+        from rex.background.listening import background_voice_enabled
+
+        if not background_voice_enabled(paths):
+            print(json.dumps({"ok": False, "detail_code": "background_listening_disabled"}))
+            return 1
     if args.command == "resume":
         _request_resume(paths)
         print(json.dumps({"ok": True, "requested": True}, separators=(",", ":")))

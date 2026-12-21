@@ -2251,8 +2251,9 @@ class UnattendedAuthority:
         owner_user_id: str,
         actor_user_id: str,
         require_current: Callable[[], None],
+        expected_grant: UnattendedGrant | None = None,
     ) -> tuple[str, WebhookAgentRegistration] | None:
-        """Read private enrollment during a trusted owner visit, including for cleanup."""
+        """Read enrollment for cleanup or confirm an exact current grant after a save."""
         owner = self._require_owner(owner_user_id, actor_user_id)
         require_current()
         state = self._store.load(owner)
@@ -2261,6 +2262,10 @@ class UnattendedAuthority:
         if len(matching) != 1:
             return None
         (grant,) = matching
+        if expected_grant is not None and (
+            grant != expected_grant or state.paused or not grant.active(self._now())
+        ):
+            return None
         registration = grant.webhook_registration
         return (grant.grant_id, registration) if registration is not None else None
 

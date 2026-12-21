@@ -12,6 +12,7 @@ import {
   readBackgroundListeningStatus,
   requestBackgroundListeningPaused,
   type BackgroundListeningState,
+  type BackgroundListeningStatus,
 } from './backgroundListening'
 import { readRexConfig } from './configStore'
 import { appendElectronLog } from './handlers/logs'
@@ -51,6 +52,23 @@ const LISTENING_LABELS: Record<BackgroundListeningState, string> = {
   starting: 'Starting / Recovering',
 }
 
+function voiceRecoveryReason(status: BackgroundListeningStatus): string | undefined {
+  if (status.state !== 'degraded') return undefined
+  switch (status.detailCode) {
+    case 'microphone_unavailable':
+      return 'Microphone unavailable'
+    case 'speaker_unavailable':
+      return 'Speaker unavailable'
+    case 'wakeword_unavailable':
+      return 'Wake-word detection unavailable'
+    case 'voice_start_timeout':
+      return 'Voice startup timed out'
+    case 'voice_heartbeat_timeout':
+      return 'Background voice stopped responding'
+  }
+  return undefined
+}
+
 function requestListeningState(paused: boolean, refresh: () => void): void {
   const accepted = requestBackgroundListeningPaused(paused)
   const action = paused ? 'pause' : 'resume'
@@ -75,6 +93,7 @@ function buildContextMenu(
 ): Menu {
   const enabled = backgroundVoiceEnabled()
   const listening = readBackgroundListeningStatus()
+  const recoveryReason = enabled ? voiceRecoveryReason(listening) : undefined
   const statusLabel = enabled
     ? LISTENING_LABELS[listening.state]
     : listening.state === 'offline'
@@ -83,7 +102,12 @@ function buildContextMenu(
         ? 'Paused'
         : 'Degraded'
   const template: MenuItemConstructorOptions[] = [
-    { label: `Listening status: ${statusLabel}`, enabled: false },
+    {
+      label: recoveryReason
+        ? `Listening status: ${statusLabel} (${recoveryReason})`
+        : `Listening status: ${statusLabel}`,
+      enabled: false,
+    },
   ]
 
   if (enabled) {
@@ -96,6 +120,21 @@ function buildContextMenu(
     template.push({
       label: 'Pause Listening',
       click: () => requestListeningState(true, refresh),
+    })
+  }
+
+  if (recoveryReason) {
+    template.push({
+      label: 'Open Voice Settings',
+      click: () => {
+        if (!backgroundVoiceEnabled() || !voiceRecoveryReason(readBackgroundListeningStatus())) {
+          refresh()
+          return
+        }
+        mainWindow.show()
+        mainWindow.focus()
+        mainWindow.webContents.send('rex:openVoiceSettings')
+      },
     })
   }
 

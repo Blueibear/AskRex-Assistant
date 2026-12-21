@@ -14,6 +14,32 @@ Heavy imports (Flask, the mobile package) happen inside the handlers so
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
+
+
+def _check_gateway_runtime() -> int:
+    """Check the dedicated gateway's import surface without building an app."""
+    for module_name, exports in (
+        ("flask", ("Flask",)),
+        ("flask_cors", ("CORS",)),
+        ("flask_limiter", ("Limiter", "RequestLimit")),
+        ("flask_limiter.util", ("get_remote_address",)),
+        ("flask_sock", ("Sock",)),
+        ("simple_websocket", ("Server",)),
+        ("rex.mobile_api.app", ("create_mobile_app",)),
+    ):
+        try:
+            module = import_module(module_name)
+            for name in exports:
+                getattr(module, name)
+        except (ImportError, AttributeError, OSError):
+            print(f"Mobile gateway runtime check failed at {module_name}.")
+            print(
+                "Use the separate gateway Python environment, with its full dependencies installed."
+            )
+            return 1
+    print("Mobile gateway imports passed. Gateway startup, TLS, and pairing were not checked.")
+    return 0
 
 
 def cmd_mobile_api(args: argparse.Namespace) -> int:
@@ -24,10 +50,31 @@ def cmd_mobile_api(args: argparse.Namespace) -> int:
     opened if TLS material cannot be provisioned. Loopback binds stay plain
     HTTP for local development unless ``mobile_api.require_tls`` opts in.
     """
+    if getattr(args, "check_runtime", False):
+        return _check_gateway_runtime()
+
+    from rex.credentials import legacy_plaintext_fallback_enabled
+
+    # Reject unsafe launches before loading configuration or the gateway stack.
+    managed = getattr(args, "managed", False)
+    if managed and any(
+        getattr(args, name, None) is not None
+        for name in ("host", "port", "advertised_host", "advertised_port")
+    ):
+        print("Error: use the shared mobile_api configuration for a managed gateway.")
+        return 1
+    if managed and legacy_plaintext_fallback_enabled():
+        print("Error: the managed gateway requires vault-only credentials.")
+        return 1
+
     from rex.config import load_config
     from rex.mobile_api.app import create_mobile_app
     from rex.mobile_api.auth import MobileAuthConfigurationError
-    from rex.mobile_api.tls import MobileTlsConfigurationError, host_is_loopback
+    from rex.mobile_api.tls import (
+        MobileTlsConfigurationError,
+        host_is_loopback,
+        validate_managed_gateway,
+    )
 
     settings = load_config()
     config = settings.mobile_api
@@ -57,6 +104,8 @@ def cmd_mobile_api(args: argparse.Namespace) -> int:
     )
 
     try:
+        if managed:
+            validate_managed_gateway(effective)
         app = create_mobile_app(config=effective)
     except MobileAuthConfigurationError as exc:
         print(f"Error: {exc}")
@@ -74,6 +123,14 @@ def cmd_mobile_api(args: argparse.Namespace) -> int:
 
     tls_material = app.extensions.get("mobile_api_tls")
     scheme = "https" if tls_material else "http"
+    try:
+        ssl_context = tls_material.build_ssl_context() if tls_material is not None else None
+    except MobileTlsConfigurationError as exc:
+        print(f"Error: {exc}")
+        return 1
+    if managed and ssl_context is None:
+        print("Error: the managed gateway requires TLS.")
+        return 1
     print("AskRex mobile API gateway")
     print(f"  Bind:       {host}:{port}")
     services = app.extensions.get("mobile_api_services")
@@ -94,8 +151,10 @@ def cmd_mobile_api(args: argparse.Namespace) -> int:
     print("  Press Ctrl+C to stop.")
 
     run_kwargs: dict = {"host": host, "port": port}
-    if tls_material is not None:
-        run_kwargs["ssl_context"] = tls_material.build_ssl_context()
+    if ssl_context is not None:
+        run_kwargs["ssl_context"] = ssl_context
+    if managed:
+        run_kwargs.update(debug=False, load_dotenv=False, use_reloader=False)
     app.run(**run_kwargs)
     return 0
 
@@ -184,6 +243,16 @@ def register(subparsers: argparse._SubParsersAction) -> None:
             "Requires vault entry REX_JWT_SECRET (at least 32 characters)."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    api_parser.add_argument(
+        "--check-runtime",
+        action="store_true",
+        help="Check gateway imports without starting the server",
+    )
+    api_parser.add_argument(
+        "--managed",
+        action="store_true",
+        help="Run an owner-enabled private gateway using the shared config and TLS",
     )
     api_parser.add_argument(
         "--host",

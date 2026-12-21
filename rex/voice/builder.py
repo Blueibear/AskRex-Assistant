@@ -166,6 +166,7 @@ def build_voice_loop(
     *,
     activation_mode: str = "wake-word",
     diagnostic_callback: Callable[[dict[str, object]], None] | None = None,
+    wake_event_callback: Callable[[dict[str, object]], None] | None = None,
     foreground: ForegroundActivity | None = None,
     sample_rate: int = 16000,
     detection_seconds: float = 1.0,
@@ -297,6 +298,7 @@ def build_voice_loop(
                 backend=getattr(_vl().settings, "wakeword_backend", None),
                 fallback_to_builtin=getattr(_vl().settings, "wakeword_fallback_to_builtin", True),
                 fallback_keyword=getattr(_vl().settings, "wakeword_fallback_keyword", "hey jarvis"),
+                event_callback=wake_event_callback,
             )
         except Exception as exc:
             _vl().logger.error(

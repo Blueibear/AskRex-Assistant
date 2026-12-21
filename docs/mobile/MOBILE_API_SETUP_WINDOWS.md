@@ -18,8 +18,9 @@ scopes and user permissions. The authenticated inventory reports an empty
 successful result only when the current provider read is empty or all entities
 are filtered. A provider outage returns a retryable error. The public Home
 Assistant flag remains false while full mobile availability is gated.
-Notifications, approvals, tasks, workflows, audit log, and settings remain
-HTTP 501 scaffolds. `live_voice` stays false. Voice and TTS capabilities
+The paired management routes expose notifications, pending approvals,
+scheduled tasks, workflow drafts, Home command history, and assistance
+preferences under separate grants. `live_voice` stays false. Voice and TTS capabilities
 report `true` only when their runtime dependencies are available. Voice
 upload requires Whisper, FFmpeg and a cached model. TTS requires the
 configured engine.
@@ -29,6 +30,18 @@ configured engine.
 - Python 3.11 virtual environment with the project installed (`pip install .`).
 - The repository checked out (non-secret config lives in
   `config/rex_config.json`; secrets live in the credential vault).
+
+Use the separate gateway environment's Python for this check before starting
+the gateway:
+
+```powershell
+python -m rex mobile-api --check-runtime
+```
+
+The managed Electron Voice runtime excludes the Flask gateway dependencies.
+This check loads the gateway and its HTTP, rate limit, and WebSocket dependencies
+without building the app or opening a listener. Gateway startup, vault access,
+private LAN TLS, and iPhone pairing are separate checks.
 
 ## 2. Generate the JWT secret
 
@@ -110,17 +123,61 @@ Notes:
 
 ## 5. Start the server
 
+### Owner-enabled private gateway
+
+Install the reviewed AskRex wheel and its dependencies in a separate Python
+3.11 environment. Run the gateway as the same Windows user as AskRex Desktop
+so the OS-backed vault can unlock the household JWT signing key. Use the
+desktop's runtime root and canonical household/user stores. In a PowerShell
+session dedicated to the gateway, set the following paths to the same runtime
+root used by the desktop. For a packaged desktop, use its Electron user data
+directory. Use a disposable directory for rehearsal.
+
+```powershell
+$env:ASKREX_RUNTIME_DIR = $DesktopRuntimeRoot
+$env:ASKREX_CONFIG_PATH = Join-Path $DesktopRuntimeRoot 'config\rex_config.json'
+$env:ASKREX_HOUSEHOLD_DATA_DIR = Join-Path $DesktopRuntimeRoot 'data\household'
+$env:ASKREX_USERS_DATA_DIR = Join-Path $DesktopRuntimeRoot 'data\users'
+```
+
+The owner reviews and saves the `mobile_api` settings in that configuration.
+Set `enabled` to `true`, set `host` to the desktop's concrete private IPv4
+address, and choose the port. Leave both advertised overrides unset. Use
+`127.0.0.1` and `require_tls: true` for an isolated TLS rehearsal.
+
+```powershell
+& $GatewayPython -I -m rex mobile-api --check-runtime
+& $GatewayPython -I -m rex mobile-api --managed
+```
+
+`$GatewayPython` is the absolute path to the separate gateway interpreter.
+The managed command uses vault-only credentials and refuses wildcard and
+public addresses, mismatched advertised endpoints, and CLI address overrides.
+It applies TLS and runs in the foreground until the operator presses Ctrl+C.
+After changing the endpoint, stop the gateway and review its configuration
+and certificate before restarting. A certificate reset requires re-pairing.
+
+With the gateway running, open Mobile Pairing in AskRex Desktop and select
+Generate pairing code. The desktop uses the gateway configuration and the
+existing certificate to produce the signed-in owner's pairing payload. Compare
+the address with the gateway startup banner. Use the signed iPhone app on
+the same private network, review the destination, and approve the request
+on the desktop before entering the Rex account password on the phone.
+
+### Development commands
+
 Localhost (default, recommended; plain HTTP):
 
 ```powershell
 python -m rex mobile-api --host 127.0.0.1 --port 8765
 ```
 
-LAN bind (the supported paired-device topology; S7 requires TLS and cannot
-be started without it):
+For a paired-device LAN test, bind to the desktop's private LAN address.
+Replace the example address with the one assigned to the desktop. This bind
+requires TLS.
 
 ```powershell
-python -m rex mobile-api --host 0.0.0.0 --port 8765
+python -m rex mobile-api --host 192.168.1.50 --port 8765
 ```
 
 CLI flags override the `mobile_api` config values; otherwise the config is
@@ -267,7 +324,7 @@ curl.exe -X POST http://127.0.0.1:8765/mobile/voice/upload `
 | `503 BACKEND_UNAVAILABLE` on `/mobile/voice/upload` | Whisper, ffmpeg, or the configured Whisper model is not available locally. Models are never downloaded during a request — install/download them first (`pip install -r requirements-cpu.txt`, ffmpeg on PATH, then run any local STT once to fetch the model). |
 | `503 BACKEND_UNAVAILABLE` on `/mobile/tts/playback` | The configured TTS engine (`config.voice.tts_engine`) is not installed or failed/timed out. `/mobile/capabilities` reports the current truth. |
 | `415 INVALID_MEDIA` on voice upload | The uploaded bytes are not a supported container (M4A/MP4, AAC, MP3, WAV) or could not be decoded. The filename and declared MIME type are ignored — only real content counts. |
-| Phone cannot reach the server | Confirm the server is bound to `0.0.0.0`, the firewall rule targets the Private profile and correct port, both devices share the same network, and the phone uses `https://<PC-LAN-IP>:8765` (LAN binds are TLS-only; see S7 below). |
+| Phone cannot reach the server | Confirm the managed gateway is running on the desktop's configured private address and port and both devices are on the same private network. Generate a fresh pairing code after reviewing any endpoint change. |
 | `port ... in use` | Another process owns the port. Pick another port with `--port`. |
 | `Error: Desktop TLS certificate material could not be provisioned.` (LAN bind) | The self-signed certificate/key under `<household_data_dir>/mobile_tls/` could not be generated or loaded (corrupted key file, unwritable data directory, or the `cryptography` package is missing). The command exits without opening a socket. Fix the underlying filesystem/dependency issue, or delete `mobile_tls/` to force regeneration (this invalidates the fingerprint every paired device pinned — they must re-pair). |
 | `403 PAIRING_INVALID` from `/mobile/auth/activate-device` on a LAN bind | The device's pinned certificate fingerprint no longer matches the desktop's current certificate (rotated/reset since pairing), or the device was paired before S7 and has no pinned fingerprint. Re-pair the device. |

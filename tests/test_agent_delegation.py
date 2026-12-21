@@ -349,8 +349,13 @@ async def test_parent_revocation_stops_live_child_definition_read(tmp_path, monk
         assert revoked
         assert reads_after_revocation == []
         if boundary == "revoked_before_result":
-            # The parent checks membership before entering the store and again at the
-            # guarded open. Discovering the parent's revocation stops the child lookup.
-            assert authority_reads_after_revocation == ["workspace", parent.agent_id, "workspace"]
+            # The parent's definition read checks membership on both sides of the
+            # open. Discovering the parent's revocation stops the child lookup.
+            assert authority_reads_after_revocation == [
+                "workspace",
+                parent.agent_id,
+                "workspace",
+                "workspace",
+            ]
     finally:
         runs.close()

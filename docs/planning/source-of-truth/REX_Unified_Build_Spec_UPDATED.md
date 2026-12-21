@@ -1253,6 +1253,20 @@ PERF-01, PERF-02, and PERF-03 are the owner's priorities in that order after the
 
 Retain local-only fail-closed routing, owner privacy, explicit confirmation, independent verification, and content-free auditing. Compare fixed revisions and matched workloads on the existing desktop under cold, warm and contended conditions. Record accuracy, p50/p95 stage latency, model calls, CPU/RAM/VRAM, disk I/O, missed deadlines and cancellation. Warm routine voice below 1.5 seconds p95 to first meaningful audible output is a proposed target. Synthetic, installed, physical and live-provider results have separate evidence. Feature rollout retains the existing review and release gates.
 
+### December 11 digital sovereignty requirements
+
+AskRex must start, operate, be maintained, repaired and rebuilt from owner-controlled local resources. The local path must work without third-party service availability, authorization, authentication, telemetry, licensing checks or downloads. Optional online providers degrade independently. In local-only mode the model router must refuse cloud fallback.
+
+- Inventory runtime, build, test, update and recovery inputs by version, platform, hash, provenance and license. Cover transitive dependencies, native binaries and firmware, local services, models and custom code, tokenizers, speech assets, drivers, compilers and applicable containers. Identify required local inputs and optional online integrations. Track packaging and audit evidence under PACKAGING and IR-07.
+- Reuse existing model routing, capability and health checks for local-only preflight. Report missing or corrupt assets explicitly. Exercise network denial, missing assets, provider failure, timeout and recovery. Preserve the independent sign-in and consent gates for optional online providers under MODEL-SUB-01.
+- Build and recover using verified local artifacts and package sources. Retain signed-release trust, vulnerability checks, updates and rollback. The local development and release path must work when GitHub, hosted coding agents or package registries are unavailable. Forge and optional Craft builds keep their existing isolation and approval requirements.
+- Test clean recovery from a verified archive at recorded source revisions. Cover startup, local reasoning, memory, local tools, wake word, STT and TTS. Record the commands and environment. Keep simulated voice, installed behavior, physical acceptance and iOS signing evidence separate.
+- The operator owns archive and retention verification. Preserve source history, applicable firmware, required upstream sources, submodules and LFS objects, artifacts, dependencies and documentation. Keep credentials, keys and personal data out. Use approved manifests and synthetic copies for development. Verify archive hashes and retention before any operator-approved retirement of redundant data.
+
+Clean offline recovery and signed release acceptance still require evidence.
+
+Local Only Ollama requires a loopback address and an operator-controlled server that reports `cloud.disabled: true` from `/api/status`. Core checks this before startup inventory, refreshes and inference. Use an installed local model and a server version that exposes this status. `localhost` uses IPv4 loopback. An IPv6-only listener can be selected explicitly with `[::1]`. Enabling Ollama Cloud or configuring an external URL blocks the Local Only route before contact. Missing or unverifiable server status prevents inference until the local server is restored. [Ollama cloud configuration](https://docs.ollama.com/faq#how-do-i-disable-ollamas-cloud-features) and [status handler](https://github.com/ollama/ollama/blob/main/server/routes.go).
+
 ---
 
 ## 24. Non-Negotiable Acceptance Standard
@@ -1295,6 +1309,30 @@ This standard should apply everywhere:
 Rex is not complete as a household voice assistant if normal wake-word use depends on the desktop GUI or mobile app being open. Final consumer release must independently verify the packaged clean-install, background runtime, reboot/sign-in recovery, screenless wake-word round trip, listening privacy controls, and at least one additional paired room endpoint defined in `docs/architecture/end-user-installation-and-voice-runtime.md`.
 
 ---
+
+### December 12 release readiness reference
+
+The owner-approved Mana engineering reference informs the existing personal pilot
+and release plan. Apply the work through existing Rex services and acceptance
+records. Imported code or assets require a separate license and provenance review.
+
+1. Prioritize bridge trust under US-001, US-029, US-034, SEC-REPO and IR-07. Verify
+   each alleged gap against current code. For confirmed gaps, use scoped credentials,
+   timing-safe checks, narrow child environments and fail-closed lifecycle handling.
+2. Prioritize Doctor and onboarding recovery under US-045, US-074, US-125 and
+   US-130. Use existing diagnostics and typed IPC. Distinguish configured
+   devices, automated checks and physically observed operation. Keep recovery
+   actionable without exposing raw errors or changing consent.
+3. Preserve the clean-install, reboot, screenless voice and signed release gates
+   under US-046, US-118, US-130, PHYSICAL-ACCEPTANCE and PACKAGING. A private
+   unsigned pilot requires the existing acceptance and explicit authorization.
+4. Evaluate local model placement under US-072, C5, PERF-07 and PERF-10 using
+   measured per-device resources. Sequence optional streaming, endpointing and
+   interruption work (US-100, US-102 and US-103) after baseline physical voice
+   acceptance. Two-stage wake detection (US-046, US-069 and US-074) is feasibility
+   work only. Memory review/export under US-085 requires independent need and
+   authorization. Standalone digital sovereignty work stays deferred until
+   the owner confirms Rex readiness.
 
 ## 25. Agent Runtime, MCP, Skills, and Controlled Self-Extension Amendment
 

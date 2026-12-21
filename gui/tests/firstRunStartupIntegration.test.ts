@@ -24,6 +24,20 @@ const appSource = readFileSync(
 )
 
 describe('US-125 packaged first-run bootstrap', () => {
+  it('shows install recovery before setup when packaged startup files are missing', () => {
+    expect(mainSource).toContain(
+      "const requiredStartupFilesMissing = managedPythonMissing || missingScripts.includes('rex_setup_bridge')"
+    )
+    const check = mainSource.indexOf('if (app.isPackaged && requiredStartupFilesMissing)')
+    const recovery = mainSource.indexOf('Reinstall AskRex to restore them.', check)
+    const stop = mainSource.indexOf('app.quit()', recovery)
+    const setup = mainSource.indexOf('await readSetupStatus()')
+    expect(check).toBeGreaterThan(-1)
+    expect(recovery).toBeGreaterThan(check)
+    expect(stop).toBeGreaterThan(recovery)
+    expect(stop).toBeLessThan(setup)
+  })
+
   it('checks setup state before requiring an authenticated Electron identity', () => {
     expect(mainSource).toContain('readSetupStatus')
     expect(mainSource).toContain('planElectronStartup')

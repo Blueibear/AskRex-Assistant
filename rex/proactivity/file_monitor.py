@@ -13,8 +13,18 @@ from typing import TypeVar
 
 from rex.agents.lifecycle import AgentLifecycle
 from rex.agents.run import AgentOccurrenceClaimed
-from rex.agents.runtime import AgentAdmissionDenied, AgentRuntime
-from rex.agents.store import AgentDefinitionStore, definition_revision
+from rex.agents.runtime import (
+    AgentAdmissionDenied,
+    AgentMonitorAdmissionCancelled,
+    AgentMonitorGrantDenied,
+    AgentRuntime,
+)
+from rex.agents.store import (
+    AgentDefinitionStore,
+    AgentDraftConflictError,
+    AgentStoreCorruptRecordError,
+    definition_revision,
+)
 from rex.proactivity.file_observation import (
     FILE_CHANGE_MAX_AGE,
     BoundedFileObserver,
@@ -180,7 +190,7 @@ def install_resident_file_monitor(
         ):
             change = retry
         if change is not None and not _settle_file_change(
-            core_loop, runtime, owner, approval, change, has_workspace
+            core_loop, runtime, definitions, owner, approval, change, has_workspace
         ):
             pending[owner] = change
 
@@ -190,22 +200,37 @@ def install_resident_file_monitor(
 def _settle_file_change(
     core_loop: asyncio.AbstractEventLoop,
     runtime: AgentRuntime[T],
+    definitions: AgentDefinitionStore,
     owner: str,
     approval: FileAgentApproval,
     observation: FileObservation,
     source_is_current: Callable[[], bool],
 ) -> bool:
-    def eligible() -> bool:
+    target = approval.source.target
+
+    def is_fresh() -> bool:
         age = monotonic() - observation.captured_monotonic
-        return 0 <= age <= FILE_CHANGE_MAX_AGE.total_seconds() and source_is_current()
+        return 0 <= age <= FILE_CHANGE_MAX_AGE.total_seconds()
+
+    def require_access() -> None:
+        definitions.require_active_revision(
+            target.agent_id,
+            actor_user_id=owner,
+            workspace_scope=target.workspace_scope,
+            expected_revision=target.definition_digest,
+            authorize=lambda: is_fresh() and source_is_current() and is_fresh(),
+        )
 
     try:
-        if not eligible():
-            return True
-        runtime.reconcile_interrupted(owner)
-        if not eligible():
-            return True
-    except (OSError, sqlite3.Error):
+        runtime.reconcile_interrupted(
+            owner,
+            workspace_scope=target.workspace_scope,
+            require_current=require_access,
+        )
+        require_access()
+    except (AgentDraftConflictError, AgentMonitorGrantDenied):
+        return True
+    except (AgentStoreCorruptRecordError, OSError, sqlite3.Error):
         return False
     context = TurnContext.create(
         user_id=owner,
@@ -225,12 +250,24 @@ def _settle_file_change(
         work.close()
         return False
     try:
-        future.result(timeout=35)
+        # Wait for settlement without raising a timeout reported by the worker.
+        future.exception(timeout=35)
     except TimeoutError:
-        context.cancellation.cancel("file_monitor_timeout")
+        retry = context.cancellation.cancel("file_monitor_timeout")
         future.cancel()
+        return not retry
+    except CancelledError:
+        return True
+
+    try:
+        future.result()
+    except TimeoutError:
+        logger.warning("Resident file agent worker timed out")
     except AgentAdmissionDenied:
         return False
+    except AgentMonitorAdmissionCancelled as exc:
+        # An expired admission can retry only if the next sample confirms it.
+        return exc.reason != "agent_deadline_exceeded"
     except (AgentOccurrenceClaimed, PermissionError, TurnCancelledError, CancelledError):
         pass
     return True

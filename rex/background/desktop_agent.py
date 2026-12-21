@@ -228,13 +228,13 @@ async def inspect_resident_agent_model(
 
 
 async def activate_resident_agent_draft(
-    state_dir: Path, *, owner: str, agent: str, workspace: str, confirmed_revision: str
+    state_dir: Path, *, owner: str, agent: str, workspace: str, confirmed_activation: str
 ) -> str:
-    """Submit an exact revision to Core after trusted desktop confirmation."""
+    """Submit the definition and workspace review digest to resident Core."""
     result = await _invoke_desktop_channel(
         state_dir,
         owner=owner,
-        fields=(agent, workspace, confirmed_revision),
+        fields=(agent, workspace, confirmed_activation),
         channel=DESKTOP_AGENT_ACTIVATE_TYPE,
     )
     if result not in DESKTOP_AGENT_ACTIVATE_STATES:

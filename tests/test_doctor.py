@@ -9,6 +9,8 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from rex.doctor import (
     CheckResult,
     DiagnosticsReport,
@@ -194,11 +196,17 @@ class TestConfigFileCheck:
 class TestEnvFileCheck:
     """Tests for .env file checking."""
 
-    def test_env_not_found(self):
-        """Test when .env file doesn't exist."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            result = check_env_file(Path(tmpdir))
-            assert result.status == Status.WARNING
+    @pytest.mark.parametrize("packaged", [False, True])
+    def test_missing_env_is_expected_with_vault_only_credentials(self, tmp_path, packaged):
+        (tmp_path / ".env.example").touch()
+        env = {}
+        if packaged:
+            env.update(ASKREX_PACKAGED="1", REX_ALLOW_PLAINTEXT_CREDENTIAL_FALLBACK="1")
+        with patch.dict(os.environ, env, clear=True):
+            result = check_env_file(tmp_path)
+        assert result.status == Status.INFO
+        assert "vault" in result.message
+        assert not result.release_blocking
 
     def test_env_found(self):
         """Test when .env file exists."""
@@ -215,9 +223,13 @@ class TestEnvFileCheck:
             example_file = Path(tmpdir) / ".env.example"
             example_file.write_text("EXAMPLE_VAR=value")
 
-            result = check_env_file(Path(tmpdir))
+            with patch.dict(
+                os.environ, {"REX_ALLOW_PLAINTEXT_CREDENTIAL_FALLBACK": "1"}, clear=True
+            ):
+                result = check_env_file(Path(tmpdir))
             assert result.status == Status.WARNING
             assert "example" in result.message.lower()
+            assert "vault" in result.details
 
 
 class TestCredentialVaultBackendCheck:
@@ -254,19 +266,21 @@ class TestEnvironmentVariablesCheck:
             assert result.status == Status.INFO
             assert "plaintext" in result.message.lower()
 
-    def test_some_api_keys(self):
-        """Test when some API keys are set."""
-        with patch.dict(
-            os.environ,
-            {"OPENAI_API_KEY": "sk-test123"},  # pragma: allowlist secret
-            clear=True,
-        ):
+    @pytest.mark.parametrize("packaged", [False, True])
+    def test_plaintext_api_key_is_ignored_in_vault_only_mode(self, packaged):
+        env = {"OPENAI_API_KEY": "synthetic-ignored-value"}  # pragma: allowlist secret
+        if packaged:
+            env.update(ASKREX_PACKAGED="1", REX_ALLOW_PLAINTEXT_CREDENTIAL_FALLBACK="1")
+        with patch.dict(os.environ, env, clear=True):
             result = check_environment_variables()
-            assert result.status in (Status.OK, Status.INFO)
+        assert result.status == Status.INFO
+        assert "disabled" in result.message.lower()
+        assert env["OPENAI_API_KEY"] not in (result.message + result.details)
 
     def test_all_api_keys(self):
         """Test when all common API keys are set."""
         env_vars = {
+            "REX_ALLOW_PLAINTEXT_CREDENTIAL_FALLBACK": "1",
             "OPENAI_API_KEY": "sk-test",  # pragma: allowlist secret
             "OLLAMA_API_KEY": "ollama-test",  # pragma: allowlist secret
             "BRAVE_API_KEY": "brave-test",  # pragma: allowlist secret

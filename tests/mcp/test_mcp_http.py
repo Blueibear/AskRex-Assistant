@@ -26,33 +26,57 @@ def _tool(name):
     return {"name": name, "inputSchema": {"type": "object"}}
 
 
+def _discovery(**capabilities):
+    return HttpReply(
+        200,
+        "application/json",
+        _result(
+            0, resultType="complete", supportedVersions=["2026-07-28"], capabilities=capabilities
+        ),
+    )
+
+
+def _reply_after_discovery(reply):
+    return lambda _endpoint, _headers, body, *_: (
+        _discovery(tools={}) if json.loads(body)["method"] == "server/discover" else reply
+    )
+
+
 def test_catalog_combines_json_and_sse_pages_with_matching_request_metadata():
     draft = _draft()
     requests = []
 
     def exchange(endpoint, headers, body, timeout, limit):
         assert endpoint == draft.endpoint
+        request = json.loads(body)
         assert headers == {
             "MCP-Protocol-Version": "2026-07-28",
-            "Mcp-Method": "tools/list",
+            "Mcp-Method": request["method"],
             "Accept": "application/json, text/event-stream",
             "Content-Type": "application/json",
         }
         assert 0 < timeout <= draft.request_timeout_seconds
         assert limit == 1024
-        request = json.loads(body)
         params = request["params"]
         assert request["method"] == headers["Mcp-Method"]
         assert params["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
         assert params["_meta"]["io.modelcontextprotocol/clientCapabilities"] == {}
         requests.append(request)
+        if request["id"] == 0:
+            assert request["method"] == "server/discover"
+            return _discovery(tools={})
+        assert request["method"] == "tools/list"
         if request["id"] == 1:
             assert "cursor" not in params
             return HttpReply(
-                200, "application/json", _result(1, tools=[_tool("alpha")], nextCursor="two")
+                200,
+                "application/json",
+                _result(1, resultType="complete", tools=[_tool("alpha")], nextCursor="two"),
             )
         assert request["id"] == 2 and params["cursor"] == "two"
-        payload = _result(2, tools=[_tool("beta")]).replace(b', "result"', b',\r\ndata: "result"')
+        payload = _result(2, resultType="complete", tools=[_tool("beta")]).replace(
+            b', "result"', b',\r\ndata: "result"'
+        )
         stream = (
             b": keep-alive\r\n\r\n"
             b'data: {"jsonrpc":"2.0","method":"notifications/progress"}\r\n\r\n'
@@ -62,7 +86,7 @@ def test_catalog_combines_json_and_sse_pages_with_matching_request_metadata():
         return HttpReply(200, "text/event-stream; charset=utf-8", stream)
 
     snapshot = discover_http_catalog(draft, exchange)
-    assert len(requests) == 2
+    assert len(requests) == 3
     assert snapshot.owner_user_id == "alice"
     assert snapshot.protocol_version == "2026-07-28"
     assert [tool.name for tool in snapshot.tools] == ["alpha", "beta"]
@@ -92,7 +116,7 @@ def test_catalog_combines_json_and_sse_pages_with_matching_request_metadata():
 )
 def test_catalog_rejects_invalid_responses(reply):
     with pytest.raises(McpProtocolError):
-        discover_http_catalog(_draft(), lambda *_: reply)
+        discover_http_catalog(_draft(), _reply_after_discovery(reply))
 
 
 @pytest.mark.parametrize(
@@ -105,16 +129,27 @@ def test_catalog_rejects_invalid_responses(reply):
     ],
 )
 def test_catalog_rejects_ambiguous_frames_after_a_valid_result(extra_frame):
-    stream = b"data: " + _result(1, tools=[]) + b"\n\ndata: " + extra_frame + b"\n\n"
+    stream = (
+        b"data: "
+        + _result(1, resultType="complete", tools=[])
+        + b"\n\ndata: "
+        + extra_frame
+        + b"\n\n"
+    )
     reply = HttpReply(200, "text/event-stream", stream)
     with pytest.raises(McpProtocolError):
-        discover_http_catalog(_draft(), lambda *_: reply)
+        discover_http_catalog(_draft(), _reply_after_discovery(reply))
 
 
 def test_catalog_rejects_a_cursor_cycle():
     def exchange(_endpoint, _headers, body, _timeout, _limit):
+        request = json.loads(body)
+        if request["method"] == "server/discover":
+            return _discovery(tools={})
         return HttpReply(
-            200, "application/json", _result(json.loads(body)["id"], tools=[], nextCursor="repeat")
+            200,
+            "application/json",
+            _result(request["id"], resultType="complete", tools=[], nextCursor="repeat"),
         )
 
     with pytest.raises(McpProtocolError, match="cursor"):
@@ -122,12 +157,17 @@ def test_catalog_rejects_a_cursor_cycle():
 
 
 def test_catalog_shares_the_byte_budget_across_pages(monkeypatch):
-    first = _result(1, tools=[], nextCursor="next")
-    second = _result(2, tools=[])
-    monkeypatch.setattr("rex.mcp.http.MAX_TOOL_CATALOG_BYTES", len(first) + len(second) - 1)
+    discovery = _discovery(tools={})
+    first = _result(1, resultType="complete", tools=[], nextCursor="next")
+    second = _result(2, resultType="complete", tools=[])
+    monkeypatch.setattr(
+        "rex.mcp.http.MAX_TOOL_CATALOG_BYTES", len(discovery.body) + len(first) + len(second) - 1
+    )
     pages = iter((first, second))
 
     def exchange(_endpoint, _headers, _body, _timeout, limit):
+        if json.loads(_body)["method"] == "server/discover":
+            return discovery
         body = next(pages)
         if body == second:
             assert limit == len(second) - 1
@@ -135,6 +175,35 @@ def test_catalog_shares_the_byte_budget_across_pages(monkeypatch):
 
     with pytest.raises(McpProtocolError, match="byte limit"):
         discover_http_catalog(_draft(), exchange)
+
+
+def test_legacy_catalog_shares_the_entry_limit_across_advertised_kinds(monkeypatch):
+    monkeypatch.setattr("rex.mcp.http.MAX_TOOLS", 1)
+    methods = []
+
+    def exchange(_endpoint, _headers, body, _timeout, _limit):
+        request = json.loads(body)
+        method = request["method"]
+        methods.append(method)
+        if method == "initialize":
+            result = _result(
+                0,
+                protocolVersion="2025-11-25",
+                capabilities={"tools": {}, "resources": {}, "prompts": {}},
+                serverInfo={"name": "fixture", "version": "1"},
+            )
+        elif method == "notifications/initialized":
+            return HttpReply(202, "", b"")
+        elif method == "tools/list":
+            result = _result(request["id"], tools=[_tool("alpha")])
+        else:
+            assert method == "resources/list"
+            result = _result(request["id"], resources=[{"uri": "test:item", "name": "Item"}])
+        return HttpReply(200, "application/json", result)
+
+    with pytest.raises(McpProtocolError, match="too many catalog entries"):
+        discover_http_catalog(_draft(), exchange, legacy=True, close_session=lambda *_: None)
+    assert methods == ["initialize", "notifications/initialized", "tools/list", "resources/list"]
 
 
 @pytest.mark.parametrize("cancel", [True, False])
@@ -158,10 +227,69 @@ def test_catalog_uses_the_shorter_caller_deadline(monkeypatch):
 
     def exchange(_endpoint, _headers, _body, timeout, _limit):
         assert timeout == pytest.approx(0.05)
-        return HttpReply(200, "application/json", _result(1, tools=[]))
+        return _discovery()
 
     snapshot = discover_http_catalog(_draft(), exchange, deadline_monotonic=8.0)
     assert snapshot.tools == ()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        {"supportedVersions": ["2025-11-25"]},
+        {"supportedVersions": ["2026-07-28", "2026-07-28"]},
+        {"supportedVersions": ["2026-07-28", None]},
+        {"capabilities": {"resources": True}},
+        {"resultType": "input_required"},
+    ],
+)
+def test_modern_discovery_refuses_invalid_negotiation_without_followup(fault):
+    methods = []
+
+    def exchange(_endpoint, _headers, body, _timeout, _limit):
+        methods.append(json.loads(body)["method"])
+        result = {
+            "resultType": "complete",
+            "supportedVersions": ["2026-07-28"],
+            "capabilities": {"resources": {}},
+            **fault,
+        }
+        return HttpReply(200, "application/json", _result(0, **result))
+
+    with pytest.raises(McpProtocolError):
+        discover_http_catalog(_draft(), exchange)
+    assert methods == ["server/discover"]
+
+
+@pytest.mark.parametrize(
+    ("result_type", "error"),
+    [("complete", "too many catalog entries"), ("input_required", "complete catalog result")],
+)
+def test_modern_optional_lists_share_capacity_and_require_complete_results(
+    monkeypatch, result_type, error
+):
+    monkeypatch.setattr("rex.mcp.http.MAX_TOOLS", 1)
+    methods = []
+
+    def exchange(_endpoint, headers, body, _timeout, _limit):
+        req = json.loads(body)
+        method = req["method"]
+        assert headers["Mcp-Method"] == method
+        methods.append(method)
+        if method == "server/discover":
+            return _discovery(resources={}, prompts={})
+        if method == "resources/list":
+            result = {"resources": [{"name": "Fixture", "uri": "test://local"}]}
+        else:
+            result = {"prompts": [{"name": "sample"}]}
+        result_type_for_page = "complete" if method == "resources/list" else result_type
+        return HttpReply(
+            200, "application/json", _result(req["id"], resultType=result_type_for_page, **result)
+        )
+
+    with pytest.raises(McpProtocolError, match=error):
+        discover_http_catalog(_draft(), exchange)
+    assert methods == ["server/discover", "resources/list", "prompts/list"]
 
 
 @pytest.mark.parametrize(

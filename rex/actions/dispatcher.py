@@ -16,7 +16,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rex.context.active import ActiveContextRef, ActiveContextStore
 from rex.evidence import (
@@ -38,6 +38,10 @@ from rex.runtime.cancellation import await_with_cancellation, current_turn_cance
 from rex.runtime.events import EventKind, TurnEventStream
 from rex.runtime.invocation import current_turn_invocation
 from rex.tools.result_handler import CANONICAL_CONTROL_MESSAGES, record_control_replacements
+
+if TYPE_CHECKING:
+    from rex.context.budget import ModelContextBudget
+    from rex.context.builder import ContextPackage
 
 logger = logging.getLogger(__name__)
 
@@ -948,8 +952,41 @@ class ActionDispatcher:
             else:
                 ctx = context
 
-            messages = ctx.messages
-            prompt = ctx.prompt
+            options: dict[str, bool] = {}
+            config = getattr(self._llm, "config", None) if voice_mode else None
+            if (
+                getattr(config, "voice_local_streaming", False) is True
+                and not mobile_action_context_active()
+                and not live_info_requested
+                and not _tool_candidates_found
+                and not _tool_context
+                and is_routine_voice_request(transcript)
+            ):
+                options["routine_voice"] = True
+
+            def generate() -> Any:
+                from rex.llm_client import model_context_refresh
+
+                current: ContextPackage = ctx
+
+                def refresh(budget: ModelContextBudget | None = None) -> ContextPackage:
+                    nonlocal current
+                    check_cancelled()
+                    current = (
+                        current.with_current_saved_memory()
+                        if budget is None
+                        else current.with_model_budget(budget)
+                    )
+                    check_cancelled()
+                    return current
+
+                refresh()
+                with model_context_refresh(refresh):
+                    try:
+                        return self._llm.generate(messages=current.messages, **options)
+                    except TypeError:
+                        return self._llm.generate(refresh().prompt)
+
             if latency_trace is not None:
                 latency_trace.start("llm")
             emit(
@@ -957,23 +994,7 @@ class ActionDispatcher:
                 {"stage": "generation", "status": "started"},
             )
             try:
-                try:
-                    options: dict[str, bool] = {}
-                    config = getattr(self._llm, "config", None) if voice_mode else None
-                    if (
-                        getattr(config, "voice_local_streaming", False) is True
-                        and not mobile_action_context_active()
-                        and not live_info_requested
-                        and not _tool_candidates_found
-                        and not _tool_context
-                        and is_routine_voice_request(transcript)
-                    ):
-                        options["routine_voice"] = True
-                    completion = await run_blocking(
-                        lambda: self._llm.generate(messages=messages, **options)
-                    )
-                except TypeError:
-                    completion = await run_blocking(lambda: self._llm.generate(prompt))
+                completion = await run_blocking(generate)
             finally:
                 if latency_trace is not None:
                     latency_trace.end("llm")

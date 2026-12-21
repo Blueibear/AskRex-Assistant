@@ -32,6 +32,7 @@ import logging
 import re
 import uuid
 from collections import defaultdict
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -40,10 +41,12 @@ from pydantic import BaseModel, Field
 
 from rex.context.source_policy import (
     AudienceScope,
+    ContextSourcePolicy,
     ContextSourcePolicyStore,
     ContextSourceType,
     DisclosurePolicy,
 )
+from rex.file_transactions import atomic_write_text, file_transaction
 from rex.identity import validate_user_id
 
 logger = logging.getLogger(__name__)
@@ -350,7 +353,8 @@ class KnowledgeBase:
         self._documents: dict[str, KnowledgeDocument] = {}
         self._index: dict[str, set[str]] = defaultdict(set)
 
-        self._load()
+        with file_transaction(self.docs_path, discard_abandoned_stages=True):
+            self._load()
 
     def _load(self) -> None:
         """Load documents/index and persist safe policy defaults for legacy rows."""
@@ -377,44 +381,64 @@ class KnowledgeBase:
                 logger.warning(f"Failed to load documents: {e}")
                 self._documents = {}
 
-        # Load index
-        if self.index_path.exists():
-            try:
-                with open(self.index_path, encoding="utf-8") as f:
-                    data = json.load(f)
-                    for word, doc_ids in data.get("index", {}).items():
-                        self._index[word] = set(doc_ids)
-                    logger.debug(f"Loaded index with {len(self._index)} terms")
-            except (json.JSONDecodeError, OSError) as e:
-                logger.warning(f"Failed to load index: {e}")
-                self._index = defaultdict(set)
-                # Rebuild index from documents
-                self._rebuild_index()
+        self._load_index()
 
         if migrated_legacy_policy:
             # Persist fail-closed legacy defaults so later runs do not have to
             # infer whether an unscoped row is safe for background context.
             self._save()
 
-    def _save(self) -> None:
-        """Save documents and index to disk."""
-        self.docs_path.parent.mkdir(parents=True, exist_ok=True)
-
-        # Save documents
+    def _load_index(self) -> None:
+        # Every index writer uses this lock, even across different document paths.
         try:
-            docs_data = [doc.model_dump(mode="json") for doc in self._documents.values()]
-            with open(self.docs_path, "w", encoding="utf-8") as f:
-                json.dump({"documents": docs_data}, f, indent=2, default=str)
-        except OSError as e:
-            logger.error(f"Failed to save documents: {e}")
+            with file_transaction(self.index_path, discard_abandoned_stages=True):
+                if self.index_path.exists() and (
+                    not self.docs_path.exists()
+                    or self.index_path.stat().st_mtime_ns > self.docs_path.stat().st_mtime_ns
+                ):
+                    with self.index_path.open(encoding="utf-8") as handle:
+                        data = json.load(handle)
+                    self._index.update(
+                        (word, set(doc_ids)) for word, doc_ids in data.get("index", {}).items()
+                    )
+                    logger.debug("Loaded index with %d terms", len(self._index))
+                    return
+        except (json.JSONDecodeError, OSError) as exc:
+            logger.warning("Failed to load index (%s)", type(exc).__name__)
+        # An interrupted write can leave an absent or older derived index.
+        self._rebuild_index()
 
-        # Save index
+    def _save(self) -> None:
+        """Persist the document snapshot and its derived search index."""
+        docs_data = [doc.model_dump(mode="json") for doc in self._documents.values()]
+        atomic_write_text(self.docs_path, json.dumps({"documents": docs_data}, indent=2))
+        self._save_index()
+
+    def _save_index(self) -> None:
         try:
             index_data = {word: list(doc_ids) for word, doc_ids in self._index.items()}
-            with open(self.index_path, "w", encoding="utf-8") as f:
-                json.dump({"index": index_data}, f, indent=2)
+            with file_transaction(self.index_path, discard_abandoned_stages=True):
+                atomic_write_text(self.index_path, json.dumps({"index": index_data}, indent=2))
         except OSError as e:
-            logger.error(f"Failed to save index: {e}")
+            logger.error("Failed to save knowledge search index (%s)", type(e).__name__)
+
+    def _reload_documents(self, *, read_only: bool = False) -> None:
+        """Refresh the durable document snapshot under the document lock."""
+        try:
+            rows = json.loads(self.docs_path.read_text(encoding="utf-8"))["documents"]
+            documents = {
+                doc.doc_id: doc for doc in (KnowledgeDocument.model_validate(row) for row in rows)
+            }
+        except FileNotFoundError:
+            documents = {}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            if not read_only:
+                raise
+            logger.warning("Unable to read knowledge documents (%s)", type(exc).__name__)
+            documents = {}
+        if documents != self._documents:
+            self._documents = documents
+            self._rebuild_index()
 
     @staticmethod
     def _upload_policy_fields(
@@ -457,35 +481,91 @@ class KnowledgeBase:
             "policy_revision": f"policy-{uuid.uuid4().hex}",
         }
 
-    def _sync_upload_source_policy(self, doc: KnowledgeDocument) -> KnowledgeDocument:
+    def _save_document_policy(
+        self,
+        doc: KnowledgeDocument,
+        payload: dict[str, Any],
+        position: int,
+        check_owner: Callable[[], None] | None = None,
+    ) -> KnowledgeDocument:
         store = self._source_policy_store
-        if store is None or doc.owner_user_id is None or doc.audience_scope == "legacy_unassigned":
-            return doc
-        saved = store.register_source(
-            doc.source_id,
-            ContextSourceType.UPLOAD,
-            owner_user_id=doc.owner_user_id,
-            audience_scope=AudienceScope(doc.audience_scope),
-            context_enabled=doc.context_enabled,
-            disclosure_policy=DisclosurePolicy(doc.disclosure_policy),
-        )
-        revision = f"{saved.audience_scope.value}:{saved.policy_revision}"
-        return doc.model_copy(update={"policy_revision": revision})
+
+        def document_text(source: ContextSourcePolicy | None = None) -> str:
+            nonlocal doc
+            if source is not None:
+                revision = f"{source.audience_scope.value}:{source.policy_revision}"
+                doc = doc.model_copy(update={"policy_revision": revision})
+            payload["documents"][position] = doc.model_dump(mode="json")
+            return json.dumps(payload, indent=2)
+
+        if store is None:
+            atomic_write_text(self.docs_path, document_text(), before_replace=check_owner)
+        else:
+            store.save_upload_policy(
+                ContextSourcePolicy(
+                    doc.source_id,
+                    ContextSourceType.UPLOAD,
+                    doc.owner_user_id,
+                    AudienceScope(doc.audience_scope),
+                    doc.context_enabled,
+                    DisclosurePolicy(doc.disclosure_policy),
+                ),
+                document_path=self.docs_path,
+                document_text=document_text,
+                check_owner=check_owner,
+            )
+        return doc
 
     @staticmethod
-    def _document_visible_to_user(
+    def _matches_source_policy(doc: KnowledgeDocument, source: ContextSourcePolicy | None) -> bool:
+        return (
+            source is not None
+            and source.source_type is ContextSourceType.UPLOAD
+            and source.owner_user_id == doc.owner_user_id
+            and source.audience_scope.value == doc.audience_scope
+            and source.context_enabled == doc.context_enabled
+            and source.disclosure_policy.value == doc.disclosure_policy
+            and doc.policy_revision == f"{source.audience_scope.value}:{source.policy_revision}"
+        )
+
+    def _document_for_user(
+        self,
         doc: KnowledgeDocument,
         requester_user_id: str,
         *,
         context_only: bool,
-    ) -> bool:
+        policies: Mapping[tuple[str, str], ContextSourcePolicy] | None,
+    ) -> KnowledgeDocument | None:
         if doc.audience_scope == "legacy_unassigned" or doc.owner_user_id is None:
-            return False
+            return None
         if context_only and not doc.context_enabled:
-            return False
-        if doc.audience_scope == AudienceScope.PRIVATE.value:
-            return doc.owner_user_id == requester_user_id
-        return doc.audience_scope == AudienceScope.HOUSEHOLD.value
+            return None
+        is_owner = doc.owner_user_id == requester_user_id
+        if not is_owner and doc.audience_scope == AudienceScope.PRIVATE.value:
+            return None
+        if policies is None or self._matches_source_policy(
+            doc, policies.get((doc.source_id, doc.audience_scope))
+        ):
+            return doc
+        if not is_owner or context_only:
+            return None
+        # The durable document establishes ownership. A missing or mismatched
+        # grant permits only direct owner access until an explicit policy save.
+        return doc.model_copy(
+            update={
+                "audience_scope": AudienceScope.PRIVATE.value,
+                "context_enabled": False,
+                "disclosure_policy": DisclosurePolicy.OWNER_ONLY.value,
+            }
+        )
+
+    def _policies_for_user(self, user_id: str) -> dict[tuple[str, str], ContextSourcePolicy] | None:
+        if self._source_policy_store is None:
+            return None
+        return {
+            (policy.source_id, policy.audience_scope.value): policy
+            for policy in self._source_policy_store.list_for_user(user_id)
+        }
 
     def _tokenize(self, text: str) -> list[str]:
         """Tokenize text into lowercase words, excluding stop words.
@@ -596,11 +676,7 @@ class KnowledgeBase:
             tags=tags or [],
             **policy_fields,
         )
-        doc = self._sync_upload_source_policy(doc)
-
-        self._documents[doc.doc_id] = doc
-        self._index_document(doc)
-        self._save()
+        doc = self._save_ingested_document(doc)
 
         logger.info(f"Ingested document: {doc.doc_id} - {doc.title}")
         return doc
@@ -641,21 +717,44 @@ class KnowledgeBase:
             tags=tags or [],
             **policy_fields,
         )
-        doc = self._sync_upload_source_policy(doc)
-
-        self._documents[doc.doc_id] = doc
-        self._index_document(doc)
-        self._save()
+        doc = self._save_ingested_document(doc)
 
         logger.info(f"Ingested text document: {doc.doc_id} - {doc.title}")
         return doc
 
+    def _save_ingested_document(self, doc: KnowledgeDocument) -> KnowledgeDocument:
+        with file_transaction(self.docs_path):
+            self._reload_documents()
+            if doc.doc_id in self._documents:
+                raise ValueError("Knowledge document already exists")
+            scoped = self._source_policy_store is not None and doc.owner_user_id is not None
+            if scoped:
+                rows = [existing.model_dump(mode="json") for existing in self._documents.values()]
+                rows.append({})
+                doc = self._save_document_policy(doc, {"documents": rows}, len(rows) - 1)
+            self._documents[doc.doc_id] = doc
+            self._index_document(doc)
+            if scoped:
+                self._save_index()
+            else:
+                self._save()
+        return doc
+
     def get_document(self, doc_id: str) -> KnowledgeDocument | None:
         """Compatibility read for legacy-unassigned explicit-query rows only."""
-        doc = self._documents.get(doc_id)
-        if doc is None or doc.audience_scope != "legacy_unassigned":
-            return None
-        return doc
+        with file_transaction(self.docs_path):
+            self._reload_documents(read_only=True)
+            doc = self._documents.get(doc_id)
+            return doc if doc is not None and doc.audience_scope == "legacy_unassigned" else None
+
+    def _legacy_documents(self) -> dict[str, KnowledgeDocument]:
+        with file_transaction(self.docs_path):
+            self._reload_documents(read_only=True)
+            return {
+                doc_id: doc
+                for doc_id, doc in self._documents.items()
+                if doc.audience_scope == "legacy_unassigned"
+            }
 
     def get_document_for_user(
         self,
@@ -666,12 +765,17 @@ class KnowledgeBase:
     ) -> KnowledgeDocument | None:
         """Return one document only after owner/audience/context authorization."""
         requester = validate_user_id(requester_user_id)
-        doc = self._documents.get(doc_id)
-        if doc is None or not self._document_visible_to_user(
-            doc, requester, context_only=context_only
-        ):
-            return None
-        return doc
+        with file_transaction(self.docs_path):
+            self._reload_documents(read_only=True)
+            doc = self._documents.get(doc_id)
+            if doc is None:
+                return None
+            return self._document_for_user(
+                doc,
+                requester,
+                context_only=context_only,
+                policies=self._policies_for_user(requester),
+            )
 
     def assign_document_policy(
         self,
@@ -679,31 +783,56 @@ class KnowledgeBase:
         *,
         owner_user_id: str,
         actor_user_id: str,
-        audience_scope: str | AudienceScope,
+        audience_scope: str | AudienceScope | None,
         context_enabled: bool,
         disclosure_policy: str | DisclosurePolicy | None = None,
+        check_owner: Callable[[], None] | None = None,
     ) -> KnowledgeDocument:
         """Assign or update policy; only the asserted owner may authorize it."""
         owner = validate_user_id(owner_user_id)
         actor = validate_user_id(actor_user_id)
         if actor != owner:
             raise PermissionError("owner authorization required")
-        doc = self._documents.get(doc_id)
-        if doc is None:
-            raise KeyError("Knowledge document was not found")
-        if doc.owner_user_id is not None and doc.owner_user_id != owner:
-            raise PermissionError("owner authorization required")
-        fields = self._upload_policy_fields(
-            owner_user_id=owner,
-            audience_scope=audience_scope,
-            context_enabled=context_enabled,
-            disclosure_policy=disclosure_policy,
-        )
-        updated = doc.model_copy(update=fields)
-        updated = self._sync_upload_source_policy(updated)
-        self._documents[doc_id] = updated
-        self._save()
-        return updated
+        with file_transaction(self.docs_path):
+            if check_owner is not None:
+                check_owner()
+            try:
+                payload = json.loads(self.docs_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                raise KeyError("Knowledge document was not found") from None
+            rows = payload["documents"]
+            for index, row in enumerate(rows):
+                if row["doc_id"] == doc_id:
+                    position = index
+                    doc = KnowledgeDocument.model_validate(row)
+                    break
+            else:
+                raise KeyError("Knowledge document was not found")
+            if doc.owner_user_id is not None and doc.owner_user_id != owner:
+                raise PermissionError("owner authorization required")
+
+            if audience_scope is None:
+                if doc.owner_user_id is None:
+                    raise PermissionError("owner authorization required")
+                policies = self._policies_for_user(owner)
+                if policies is not None and not self._matches_source_policy(
+                    doc, policies.get((doc.source_id, doc.audience_scope))
+                ):
+                    raise PermissionError(
+                        "An explicit upload audience is required to restore policy"
+                    )
+                audience_scope = doc.audience_scope
+                disclosure_policy = doc.disclosure_policy
+            fields = self._upload_policy_fields(
+                owner_user_id=owner,
+                audience_scope=audience_scope,
+                context_enabled=context_enabled,
+                disclosure_policy=disclosure_policy,
+            )
+            updated = doc.model_copy(update=fields)
+            updated = self._save_document_policy(updated, payload, position, check_owner)
+            self._documents[doc_id] = updated
+            return updated
 
     def delete_document(
         self,
@@ -712,6 +841,11 @@ class KnowledgeBase:
         requester_user_id: str | None = None,
     ) -> bool:
         """Delete legacy rows directly; scoped uploads require their owner."""
+        with file_transaction(self.docs_path):
+            self._reload_documents()
+            return self._delete_document(doc_id, requester_user_id=requester_user_id)
+
+    def _delete_document(self, doc_id: str, *, requester_user_id: str | None) -> bool:
         doc = self._documents.get(doc_id)
         if doc is None:
             return False
@@ -727,23 +861,7 @@ class KnowledgeBase:
             and doc.owner_user_id is not None
             and doc.audience_scope != "legacy_unassigned"
         ):
-            try:
-                self._source_policy_store.set_context_enabled(
-                    doc.owner_user_id,
-                    doc.source_id,
-                    False,
-                )
-            except KeyError:
-                # Repair a missing policy record as explicitly disabled so the
-                # relevant private/household cache revision still changes.
-                self._source_policy_store.register_source(
-                    doc.source_id,
-                    ContextSourceType.UPLOAD,
-                    owner_user_id=doc.owner_user_id,
-                    audience_scope=AudienceScope(doc.audience_scope),
-                    context_enabled=False,
-                    disclosure_policy=DisclosurePolicy(doc.disclosure_policy),
-                )
+            self._source_policy_store.remove_upload_policy(doc.source_id, doc.owner_user_id)
 
         self._unindex_document(doc_id)
         del self._documents[doc_id]
@@ -827,17 +945,13 @@ class KnowledgeBase:
         tags: list[str] | None = None,
     ) -> list[KnowledgeDocument]:
         """Compatibility search limited to legacy-unassigned explicit-query rows."""
-        allowed_ids = {
-            doc.doc_id
-            for doc in self._documents.values()
-            if doc.audience_scope == "legacy_unassigned"
-        }
-        return self._search_with_allowed_ids(
-            query,
-            allowed_ids=allowed_ids,
-            max_results=max_results,
-            tags=tags,
-        )
+        with file_transaction(self.docs_path):
+            return self._search_with_allowed_ids(
+                query,
+                allowed_ids=set(self._legacy_documents()),
+                max_results=max_results,
+                tags=tags,
+            )
 
     def search_for_user(
         self,
@@ -850,17 +964,13 @@ class KnowledgeBase:
     ) -> list[KnowledgeDocument]:
         """Search only documents authorized for one validated user."""
         requester = validate_user_id(requester_user_id)
-        allowed_ids = {
-            doc.doc_id
-            for doc in self._documents.values()
-            if self._document_visible_to_user(doc, requester, context_only=context_only)
-        }
-        return self._search_with_allowed_ids(
-            query,
-            allowed_ids=allowed_ids,
-            max_results=max_results,
-            tags=tags,
-        )
+        with file_transaction(self.docs_path):
+            self._reload_documents(read_only=True)
+            visible = self._documents_for_user(requester, context_only=context_only)
+            matches = self._search_with_allowed_ids(
+                query, allowed_ids=set(visible), max_results=max_results, tags=tags
+            )
+            return [visible[doc.doc_id] for doc in matches]
 
     def get_citations(self, query: str) -> list[str]:
         """Get document IDs that can be cited for a query.
@@ -878,9 +988,7 @@ class KnowledgeBase:
         query_lower = query.lower()
         citations = []
 
-        for doc_id, doc in self._documents.items():
-            if doc.audience_scope != "legacy_unassigned":
-                continue
+        for doc_id, doc in self._legacy_documents().items():
             if query_lower in doc.content.lower() or query_lower in doc.title.lower():
                 citations.append(doc_id)
 
@@ -895,13 +1003,26 @@ class KnowledgeBase:
     ) -> list[KnowledgeDocument]:
         """List only documents visible to one user before exposing metadata."""
         requester = validate_user_id(requester_user_id)
-        docs = [
-            doc
-            for doc in self._documents.values()
-            if self._document_visible_to_user(doc, requester, context_only=context_only)
-        ]
+        with file_transaction(self.docs_path):
+            self._reload_documents(read_only=True)
+            docs = list(self._documents_for_user(requester, context_only=context_only).values())
         docs.sort(key=lambda doc: doc.created_at, reverse=True)
         return docs[:limit] if limit is not None else docs
+
+    def _documents_for_user(
+        self, requester: str, *, context_only: bool
+    ) -> dict[str, KnowledgeDocument]:
+        policies = self._policies_for_user(requester)
+        return {
+            visible.doc_id: visible
+            for doc in self._documents.values()
+            if (
+                visible := self._document_for_user(
+                    doc, requester, context_only=context_only, policies=policies
+                )
+            )
+            is not None
+        }
 
     def list_documents(
         self,
@@ -917,9 +1038,7 @@ class KnowledgeBase:
         Returns:
             List of KnowledgeDocument objects.
         """
-        docs = [
-            doc for doc in self._documents.values() if doc.audience_scope == "legacy_unassigned"
-        ]
+        docs = list(self._legacy_documents().values())
 
         if tags:
             tag_set = {t.lower() for t in tags}
@@ -955,6 +1074,13 @@ class KnowledgeBase:
         Raises:
             FileNotFoundError: If the source file no longer exists.
         """
+        with file_transaction(self.docs_path):
+            self._reload_documents()
+            return self._refresh_document(doc_id, requester_user_id=requester_user_id)
+
+    def _refresh_document(
+        self, doc_id: str, *, requester_user_id: str | None
+    ) -> KnowledgeDocument | None:
         doc = self._documents.get(doc_id)
         if doc is None:
             logger.warning(f"refresh_document: document not found: {doc_id}")
@@ -1010,15 +1136,14 @@ class KnowledgeBase:
             or "error: <reason>".
         """
         results: dict[str, str] = {}
-        for doc_id, doc in list(self._documents.items()):
-            if doc.audience_scope != "legacy_unassigned":
-                continue
+        for doc_id, doc in self._legacy_documents().items():
             if not doc.source_path:
                 results[doc_id] = "skipped"
                 continue
             try:
-                self.refresh_document(doc_id)
-                results[doc_id] = "refreshed"
+                refreshed = self.refresh_document(doc_id)
+                if refreshed is not None:
+                    results[doc_id] = "refreshed"
             except FileNotFoundError as exc:
                 logger.warning(f"refresh_all: {exc}")
                 results[doc_id] = f"error: {exc}"
@@ -1033,17 +1158,11 @@ class KnowledgeBase:
         Returns:
             Sorted list of tag names.
         """
-        tags = set()
-        for doc in self._documents.values():
-            if doc.audience_scope == "legacy_unassigned":
-                tags.update(doc.tags)
-        return sorted(tags)
+        return sorted({tag for doc in self._legacy_documents().values() for tag in doc.tags})
 
     def __len__(self) -> int:
         """Return the number of legacy documents visible to compatibility callers."""
-        return sum(
-            1 for doc in self._documents.values() if doc.audience_scope == "legacy_unassigned"
-        )
+        return len(self._legacy_documents())
 
 
 # =============================================================================

@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+
 import pytest
 
+from rex import file_transactions
+from rex.file_transactions import atomic_write_text, file_transaction
 from rex.knowledge_base import (
     KnowledgeBase,
     KnowledgeDocument,
@@ -56,6 +62,129 @@ class TestKnowledgeDocument:
 
 class TestKnowledgeBase:
     """Tests for the KnowledgeBase class."""
+
+    def test_reopen_discards_only_abandoned_document_stages(self, tmp_path):
+        docs_path = tmp_path / "docs.json"
+        index_path = tmp_path / "index.json"
+        kb = KnowledgeBase(docs_path=docs_path, index_path=index_path)
+        source = tmp_path / "source.txt"
+        source.write_text("committed example", encoding="utf-8")
+        kb.ingest_file(source)
+        committed = docs_path.read_bytes()
+        unrelated = tmp_path / ".other.json.abcdefgh.tmp"
+        manual_backup = tmp_path / ".docs.json.manual-backup.tmp"
+        directory = tmp_path / ".docs.json.directry.tmp"
+        linked_file = tmp_path / ".docs.json.hardlink.tmp"
+        unrelated.touch()
+        manual_backup.touch()
+        directory.mkdir()
+        os.link(source, linked_file)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os, sys\n"
+                "from rex.file_transactions import atomic_write_text, file_transaction\n"
+                "with file_transaction(sys.argv[1]):\n"
+                "    atomic_write_text(sys.argv[1], 'staged example', "
+                "before_replace=lambda: os._exit(17))\n",
+                os.fspath(docs_path),
+            ],
+            check=False,
+            timeout=15,
+        )
+        assert result.returncode == 17
+        staged = [path for path in tmp_path.glob(".docs.json.*.tmp") if path.is_file()]
+        (abandoned,) = set(staged) - {manual_backup, linked_file}
+        assert abandoned.read_text(encoding="utf-8") == "staged example"
+
+        reopened = KnowledgeBase(docs_path=docs_path, index_path=index_path)
+
+        assert not abandoned.exists()
+        assert unrelated.is_file() and manual_backup.is_file() and directory.is_dir()
+        assert linked_file.samefile(source)
+        assert docs_path.read_bytes() == committed
+        assert len(reopened.search("committed")) == 1
+
+    def test_nested_reopen_does_not_discard_active_document_stage(self, tmp_path):
+        docs_path = tmp_path / "docs.json"
+        index_path = tmp_path / "index.json"
+        kb = KnowledgeBase(docs_path=docs_path, index_path=index_path)
+        source = tmp_path / "source.txt"
+        source.write_text("committed example", encoding="utf-8")
+        kb.ingest_file(source)
+        committed = docs_path.read_text(encoding="utf-8")
+
+        def reopen_before_replace():
+            KnowledgeBase(docs_path=docs_path, index_path=index_path)
+            assert len(list(tmp_path.glob(".docs.json.*.tmp"))) == 1
+
+        with file_transaction(docs_path):
+            atomic_write_text(docs_path, committed, before_replace=reopen_before_replace)
+
+        assert not list(tmp_path.glob(".docs.json.*.tmp"))
+
+    def test_reopen_discards_index_stage_after_interrupted_ingestion(self, tmp_path):
+        docs_path, index_path = tmp_path / "docs.json", tmp_path / "index.json"
+        kb = KnowledgeBase(docs_path=docs_path, index_path=index_path)
+        kb.ingest_text("committed example", "Existing")
+        committed_index = index_path.read_bytes()
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                "from rex import file_transactions\n"
+                "from rex.knowledge_base import KnowledgeBase\n"
+                "docs, index = map(Path, sys.argv[1:])\n"
+                "replace = file_transactions.os.replace\n"
+                "def interrupt(source, target):\n"
+                "    if target == index:\n"
+                "        os._exit(17)\n"
+                "    replace(source, target)\n"
+                "file_transactions.os.replace = interrupt\n"
+                "KnowledgeBase(docs, index).ingest_text('marigold example', 'New')\n",
+                os.fspath(docs_path),
+                os.fspath(index_path),
+            ],
+            check=False,
+            timeout=15,
+        )
+        assert result.returncode == 17
+        (abandoned,) = tmp_path.glob(".index.json.*.tmp")
+        assert "marigold" in abandoned.read_text(encoding="utf-8")
+
+        reopened = KnowledgeBase(docs_path=docs_path, index_path=index_path)
+
+        assert not abandoned.exists()
+        assert index_path.read_bytes() == committed_index
+        assert [doc.title for doc in reopened.search("marigold")] == ["New"]
+
+    def test_reopen_with_different_docs_keeps_active_shared_index_stage(
+        self, tmp_path, monkeypatch
+    ):
+        docs_path, index_path = tmp_path / "docs.json", tmp_path / "index.json"
+        kb = KnowledgeBase(docs_path=docs_path, index_path=index_path)
+        original_replace = file_transactions.os.replace
+        checked = False
+
+        def reopen_before_replace(source, target):
+            nonlocal checked
+            if target == index_path:
+                assert file_transactions.holds_file_transaction(index_path)
+                KnowledgeBase(docs_path=tmp_path / "other-docs.json", index_path=index_path)
+                assert source.is_file()
+                checked = True
+            original_replace(source, target)
+
+        monkeypatch.setattr(file_transactions.os, "replace", reopen_before_replace)
+        kb.ingest_text("committed example", "Example")
+
+        assert checked
+        assert index_path.is_file()
+        assert not list(tmp_path.glob(".index.json.*.tmp"))
 
     def test_ingest_file(self, tmp_path):
         """Test ingesting a text file."""

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
@@ -15,15 +15,17 @@ from unittest.mock import Mock
 
 import pytest
 
+from rex import permissions
 from rex.agents.lifecycle import AgentLifecycle
-from rex.agents.run import AgentRunStore, MonitorOccurrence
+from rex.agents.run import INBOX_AGENT_SOURCE, AgentRunStatus, AgentRunStore, MonitorOccurrence
 from rex.agents.runtime import AgentRuntime
-from rex.agents.store import AgentDefinitionStore
+from rex.agents.store import AgentDefinitionStore, definition_revision
 from rex.capabilities.registry import CapabilityRegistry
 from rex.file_transactions import lock_path_for
 from rex.file_transactions import os as transaction_os
 from rex.notification import Notifier
 from rex.notifications.models import NotificationStore
+from rex.proactivity.inbox_monitor import _run_agent as run_inbox_agent
 from rex.proactivity.scheduled_monitor import (
     OwnerAgentMonitors,
     ScheduledAgentMonitor,
@@ -31,7 +33,14 @@ from rex.proactivity.scheduled_monitor import (
     register_owner_monitor,
     set_owner_monitor_inbox_consent,
 )
-from rex.proactivity.unattended import QuietHours, UnattendedAuthority, UnattendedGrantStore
+from rex.proactivity.unattended import (
+    AgentConsentTarget,
+    CalendarAgentTarget,
+    QuietHours,
+    UnattendedAuthority,
+    UnattendedGrantStore,
+    UnattendedKind,
+)
 from rex.runtime.turn import (
     AuthorizationSnapshotRef,
     ResponseMode,
@@ -48,7 +57,7 @@ from rex.scheduler import (
     Scheduler,
     SchedulerStorageError,
 )
-from tests.test_agent_run import OTHER, OWNER, _definition
+from tests.test_agent_run import OTHER, OWNER, _context, _definition
 
 
 @pytest.mark.parametrize(
@@ -57,7 +66,11 @@ from tests.test_agent_run import OTHER, OWNER, _definition
         "allowed",
         "ordinary-grants",
         "revoked",
+        "monitoring-renewed-before-inbox-write",
+        "workspace-renewed-before-inbox-write",
+        "workspace-renewed-before-agent-admission",
         "revoked-during-workspace-read",
+        "workspace-revoked-during-inbox-schedule-check",
         "definition-changed-during-workspace-read",
         "definition-changed-during-consent-save",
         "quiet-hours",
@@ -79,21 +92,44 @@ def test_bound_schedule_publishes_only_current_status_with_exact_inbox_consent(
         definition = _definition()
         definitions.save(definition, actor_user_id=OWNER)
         authority = UnattendedAuthority(UnattendedGrantStore(root=tmp_path), clock=clock)
-        for kind, channel in [("monitor", None), ("notify", "desktop"), ("notify", "mobile")]:
+        monitor_grant = authority.grant(
+            owner_user_id=OWNER,
+            actor_user_id=OWNER,
+            kind="monitor",
+            source="schedule",
+            lifetime=timedelta(hours=1),
+        )
+        for channel in ("desktop", "mobile"):
             authority.grant(
                 owner_user_id=OWNER,
                 actor_user_id=OWNER,
-                kind=kind,
+                kind="notify",
                 source="schedule",
                 channel=channel,
                 lifetime=timedelta(hours=1),
             )
         calls = []
+        replacement_grant = None
         in_inbox_gate = False
         definition_read = False
         revoked_during_workspace_read = False
         definition_changed = False
         checking_consent_write = False
+        workspace_allowed = True
+        exact_definition_read = False
+        workspace_checked_after_exact_read = False
+        renewed_workspace = False
+
+        def set_workspace(allowed: bool) -> None:
+            permissions.set_agent_workspace_grant(
+                OWNER, definition.workspace_scope, actor_user_id=OWNER, allowed=allowed
+            )
+
+        def renew_workspace() -> None:
+            nonlocal renewed_workspace
+            set_workspace(False)
+            set_workspace(True)
+            renewed_workspace = True
 
         async def pipeline(*_):
             calls.append(True)
@@ -101,6 +137,9 @@ def test_bound_schedule_publishes_only_current_status_with_exact_inbox_consent(
 
         def read_workspaces(owner):
             nonlocal revoked_during_workspace_read, definition_changed
+            nonlocal workspace_checked_after_exact_read
+            if exact_definition_read:
+                workspace_checked_after_exact_read = True
             if (
                 scenario == "revoked-during-workspace-read"
                 and in_inbox_gate
@@ -120,22 +159,40 @@ def test_bound_schedule_publishes_only_current_status_with_exact_inbox_consent(
             ):
                 definition_changed = True
                 definitions.save(replace(definition, name="Changed monitor"), actor_user_id=OWNER)
-            return frozenset({definition.workspace_scope}) if owner == OWNER else frozenset()
+            if owner != OWNER or not workspace_allowed:
+                return frozenset()
+            return frozenset({definition.workspace_scope})
 
+        workspace_reader = {"read_workspaces": read_workspaces}
+        if scenario in {
+            "workspace-renewed-before-inbox-write",
+            "workspace-renewed-before-agent-admission",
+        }:
+            monkeypatch.setattr(permissions, "_get_db_path", lambda: tmp_path / "users.db")
+            set_workspace(True)
+            workspace_reader = {}
         scheduler = Scheduler(jobs_file=tmp_path / "jobs.json", now_func=clock)
         runtime = AgentRuntime(
             definitions=definitions,
             runs=AgentRunStore(root=tmp_path),
             engine=TurnEngine(),
             registry=CapabilityRegistry(),
-            read_workspaces=read_workspaces,
             read_permissions=lambda _: frozenset(),
             unattended_authority=authority,
             pipeline=pipeline,
+            **workspace_reader,
         )
-        binding = OwnerAgentMonitors(
-            scheduler, runtime, definitions, authority, read_workspaces=read_workspaces
-        )
+        binding = OwnerAgentMonitors(scheduler, runtime, definitions, authority, **workspace_reader)
+        if scenario == "workspace-renewed-before-agent-admission":
+            was_claimed = runtime.monitor_was_claimed
+
+            def renew_after_lookup(*args, **kwargs):
+                claimed = was_claimed(*args, **kwargs)
+                if not renewed_workspace:
+                    renew_workspace()
+                return claimed
+
+            monkeypatch.setattr(runtime, "monitor_was_claimed", renew_after_lookup)
         job = binding.register(
             actor_user_id=OWNER, agent_id=definition.agent_id, interval_seconds=60
         )
@@ -144,7 +201,7 @@ def test_bound_schedule_publishes_only_current_status_with_exact_inbox_consent(
             "job_id": job.job_id,
             "confirmed_digest": digest,
             "visit_open": lambda: True,
-            "read_workspaces": read_workspaces,
+            **workspace_reader,
         }
 
         def change_consent(allowed, actor=OWNER, **overrides):
@@ -224,11 +281,52 @@ def test_bound_schedule_publishes_only_current_status_with_exact_inbox_consent(
 
         monkeypatch.setattr(Path, "read_text", observe_definition_read)
 
+        if scenario == "workspace-revoked-during-inbox-schedule-check":
+            read_definition = definitions.get
+            schedule_current = scheduler.resident_occurrence_is_current
+            definition_reads = 0
+
+            def track_exact_read(*args, **kwargs):
+                nonlocal definition_reads, exact_definition_read
+                result = read_definition(*args, **kwargs)
+                if in_inbox_gate:
+                    definition_reads += 1
+                    exact_definition_read = definition_reads == 2
+                return result
+
+            def revoke_after_schedule_read(occurrence):
+                nonlocal workspace_allowed
+                current = schedule_current(occurrence)
+                if in_inbox_gate and workspace_checked_after_exact_read:
+                    workspace_allowed = False
+                return current
+
+            monkeypatch.setattr(definitions, "get", track_exact_read)
+            monkeypatch.setattr(
+                scheduler, "resident_occurrence_is_current", revoke_after_schedule_read
+            )
+
         def change_before_gate(store, notice, *, skip_duplicate=False, may_publish=None):
             def gate():
-                nonlocal in_inbox_gate
+                nonlocal in_inbox_gate, replacement_grant
                 if scenario == "revoked":
                     assert change_consent(False) is None
+                if (
+                    scenario == "monitoring-renewed-before-inbox-write"
+                    and replacement_grant is None
+                ):
+                    assert authority.revoke(
+                        owner_user_id=OWNER, actor_user_id=OWNER, grant_id=monitor_grant.grant_id
+                    )
+                    replacement_grant = authority.grant(
+                        owner_user_id=OWNER,
+                        actor_user_id=OWNER,
+                        kind="monitor",
+                        source="schedule",
+                        lifetime=timedelta(hours=1),
+                    )
+                if scenario == "workspace-renewed-before-inbox-write" and not renewed_workspace:
+                    renew_workspace()
                 if scenario == "quiet-hours":
                     authority.set_quiet_hours(
                         owner_user_id=OWNER,
@@ -248,15 +346,26 @@ def test_bound_schedule_publishes_only_current_status_with_exact_inbox_consent(
         monkeypatch.setattr(NotificationStore, "add", change_before_gate)
         binding.install_callback(asyncio.get_running_loop())
         now = job.next_run
+        if scenario == "workspace-renewed-before-agent-admission":
+            assert await asyncio.to_thread(scheduler.run_due_jobs) == []
+            retained = scheduler.get_job(job.job_id)
+            assert retained is not None and retained.next_run == now
+            assert calls == []
+            now += timedelta(minutes=1)
         assert await asyncio.to_thread(scheduler.run_due_jobs) == [job.job_id]
         assert await asyncio.to_thread(scheduler.run_due_jobs) == []
         assert calls == [True]
         assert scheduler.get_metrics()["successful_runs"] == 1
+        if scenario == "monitoring-renewed-before-inbox-write":
+            assert replacement_grant is not None
+            assert (
+                authority.check(OWNER, "monitor", "schedule").grant_id == replacement_grant.grant_id
+            )
         notices = NotificationStore(owner_user_id=OWNER).get_unread()
         assert NotificationStore(owner_user_id=OTHER).get_unread() == []
         if scenario == "definition-changed-during-workspace-read":
             assert definition_changed
-        if scenario == "allowed":
+        if scenario in {"allowed", "workspace-renewed-before-agent-admission"}:
             assert len(notices) == 1
             assert (notices[0].channel, notices[0].source, notices[0].body) == (
                 "inbox",
@@ -265,8 +374,20 @@ def test_bound_schedule_publishes_only_current_status_with_exact_inbox_consent(
             )
         else:
             assert notices == []
+        if scenario in {
+            "monitoring-renewed-before-inbox-write",
+            "workspace-renewed-before-inbox-write",
+        }:
+            next_job = scheduler.get_job(job.job_id)
+            assert next_job is not None and next_job.next_run > now
+            now = next_job.next_run
+            assert await asyncio.to_thread(scheduler.run_due_jobs) == [job.job_id]
+            assert calls == [True, True]
+            assert len(NotificationStore(owner_user_id=OWNER).get_unread()) == 1
         if scenario == "revoked-during-workspace-read":
             assert revoked_during_workspace_read
+        if scenario == "workspace-revoked-during-inbox-schedule-check":
+            assert not workspace_allowed
 
     asyncio.run(exercise())
 
@@ -505,7 +626,22 @@ def test_daily_monitor_rejects_a_missing_or_different_cadence_binding(tmp_path, 
 
 @pytest.mark.parametrize(
     "change",
-    [None, "pause", "remove", "definition", "workspace", "grant", "crash-before", "crash-after"],
+    [
+        None,
+        "pause",
+        "remove",
+        "definition",
+        "workspace",
+        "grant",
+        "crash-before",
+        "crash-after",
+        "pause-during-recovery",
+        "workspace-during-recovery",
+        "grant-during-recovery",
+        "pause-in-final-recovery-workspace-check",
+        "definition-in-final-recovery-workspace-check",
+        "orphan-in-other-workspace",
+    ],
 )
 def test_registered_owner_monitor_reloads_and_checks_authority_at_claim(tmp_path, change):
     asyncio.run(_exercise_registered_monitor(tmp_path, change))
@@ -517,7 +653,29 @@ async def _exercise_registered_monitor(tmp_path, change):
     def clock():
         return now
 
-    definitions = AgentDefinitionStore(users_data_dir=tmp_path / "users")
+    in_recovery_transaction = False
+    retire_on_workspace_check = False
+    retire_during_workspace_check = change in {
+        "pause-in-final-recovery-workspace-check",
+        "definition-in-final-recovery-workspace-check",
+    }
+
+    class Definitions(AgentDefinitionStore):
+        def get(self, *args, require_current_access=None, **kwargs):
+            if not in_recovery_transaction or require_current_access is None:
+                return super().get(*args, require_current_access=require_current_access, **kwargs)
+            checks = 0
+
+            def observe_readback():
+                nonlocal checks, retire_on_workspace_check
+                checks += 1
+                if checks == 2:
+                    retire_on_workspace_check = True
+                require_current_access()
+
+            return super().get(*args, require_current_access=observe_readback, **kwargs)
+
+    definitions = Definitions(users_data_dir=tmp_path / "users")
     definition = definitions.save(_definition(), actor_user_id=OWNER)
     authority = UnattendedAuthority(UnattendedGrantStore(tmp_path / "grants"), clock=clock)
     grant = authority.grant(
@@ -530,12 +688,31 @@ async def _exercise_registered_monitor(tmp_path, change):
     workspaces = {OWNER: frozenset({definition.workspace_scope})}
 
     def read_workspaces(owner):
+        nonlocal retire_on_workspace_check, in_recovery_transaction
+        if retire_on_workspace_check:
+            retire_on_workspace_check = False
+            in_recovery_transaction = False
+            if change == "pause-in-final-recovery-workspace-check":
+                management.update_job(job.job_id, enabled=False)
+            else:
+                definitions.save(
+                    replace(definition, instructions="Changed during recovery"), actor_user_id=OWNER
+                )
         return workspaces.get(owner, frozenset())
 
     jobs_file = tmp_path / "jobs.json"
     scheduler = Scheduler(jobs_file, now_func=clock)
     management = Scheduler(jobs_file, now_func=clock)
     seen = []
+    recovery_reads = []
+    journal_opens = []
+    recovery_changes = {
+        "pause-during-recovery": lambda: management.update_job(job.job_id, enabled=False),
+        "workspace-during-recovery": workspaces.clear,
+        "grant-during-recovery": lambda: authority.revoke(
+            owner_user_id=OWNER, actor_user_id=OWNER, grant_id=grant.grant_id
+        ),
+    }
 
     class Journal(AgentRunStore):
         starting = False
@@ -549,7 +726,28 @@ async def _exercise_registered_monitor(tmp_path, change):
 
         @contextmanager
         def _connect(self, owner, **kwargs):
+            before_open = kwargs.get("before_open")
+            if before_open is not None and not self.starting:
+
+                def record_open():
+                    before_open()
+                    journal_opens.append(owner)
+
+                kwargs["before_open"] = record_open
             with super()._connect(owner, **kwargs) as connection:
+                if change in recovery_changes or retire_during_workspace_check:
+
+                    def trace(statement):
+                        nonlocal in_recovery_transaction
+                        if statement == "BEGIN IMMEDIATE":
+                            if retire_during_workspace_check:
+                                in_recovery_transaction = True
+                            else:
+                                recovery_changes.pop(change)()
+                        if "FROM agent_runs" in statement and "ORDER BY rowid" in statement:
+                            recovery_reads.append(statement)
+
+                    connection.set_trace_callback(trace)
                 if self.starting and claim_edit:
                     claim_edit.pop()()
                 yield connection
@@ -560,9 +758,13 @@ async def _exercise_registered_monitor(tmp_path, change):
         assert admitted_definition == definition
         seen.append(events.context.user_id)
 
+    journal = Journal(root=tmp_path / "runs")
+    if change in recovery_changes or retire_during_workspace_check:
+        with journal._connect(OWNER):
+            pass
     runtime = AgentRuntime(
         definitions=definitions,
-        runs=Journal(root=tmp_path / "runs"),
+        runs=journal,
         engine=TurnEngine(),
         registry=CapabilityRegistry(),
         read_permissions=lambda _owner: frozenset(),
@@ -591,6 +793,21 @@ async def _exercise_registered_monitor(tmp_path, change):
     legacy = management.add_job(name="Legacy", schedule="interval:60", callback_name="legacy")
 
     now = job.next_run
+    if change == "orphan-in-other-workspace":
+        with closing(AgentRunStore(root=tmp_path / "runs")) as previous:
+            current_orphan = previous.start(
+                definition,
+                replace(_context(), response_mode=ResponseMode.AUTOMATION),
+                workspace_scope=definition.workspace_scope,
+                monitor_occurrence=MonitorOccurrence("schedule", "previous-schedule", now),
+            )
+            other_definition = replace(definition, workspace_scope="other-workspace")
+            other_orphan = previous.start(
+                other_definition,
+                replace(_context(), response_mode=ResponseMode.AUTOMATION),
+                workspace_scope=other_definition.workspace_scope,
+                monitor_occurrence=MonitorOccurrence("schedule", "other-schedule", now),
+            )
     if change in {"crash-before", "crash-after"}:
 
         class SimulatedCrash(BaseException):
@@ -652,19 +869,57 @@ async def _exercise_registered_monitor(tmp_path, change):
 
     executed = await asyncio.to_thread(restarted.run_due_jobs, agent_monitors_only=True)
     persisted = management.get_job(job.job_id)
-    if change in {None, "crash-before"}:
+    if change in {None, "crash-before", "orphan-in-other-workspace"}:
         assert executed == [job.job_id] and seen == [OWNER]
         assert persisted.run_count == 1
     elif change == "crash-after":
         assert executed == [] and seen == [OWNER]
-        assert persisted.run_count == 1 and persisted.next_run > now
-        assert persisted.last_interrupted_at == now
+        assert persisted.run_count == 0 and persisted.next_run == now
+        assert not journal_opens
+        authority.grant(
+            owner_user_id=OWNER,
+            actor_user_id=OWNER,
+            kind="monitor",
+            source="schedule",
+            lifetime=timedelta(hours=1),
+        )
+        now += timedelta(minutes=1)
+        assert await asyncio.to_thread(restarted.run_due_jobs, agent_monitors_only=True) == []
+        recovered = management.get_job(job.job_id)
+        assert recovered.run_count == 1 and recovered.next_run > now
+        assert recovered.last_interrupted_at == now and seen == [OWNER]
     else:
         assert executed == [] and seen == []
         assert restarted.get_metrics()["total_runs"] == 0
+        if change in {"pause-during-recovery", "pause-in-final-recovery-workspace-check"}:
+            assert not persisted.enabled
+        if change in {
+            "pause-during-recovery",
+            "workspace-during-recovery",
+            "grant-during-recovery",
+            "pause-in-final-recovery-workspace-check",
+            "definition-in-final-recovery-workspace-check",
+        }:
+            assert not recovery_reads
+        if change in {"workspace", "grant", "definition"}:
+            assert not journal_opens
         if change != "remove":
             assert persisted.next_run == now and persisted.run_count == 0
     assert management.get_job(legacy.job_id).run_count == 0
+    if change == "orphan-in-other-workspace":
+        current = journal.get(
+            current_orphan.run_id,
+            actor_user_id=OWNER,
+            workspace_scope=current_orphan.workspace_scope,
+        )
+        other = journal.get(
+            other_orphan.run_id, actor_user_id=OWNER, workspace_scope=other_orphan.workspace_scope
+        )
+        assert current is not None and current.status is AgentRunStatus.INTERRUPTED
+        assert other is not None and other.status is AgentRunStatus.RUNNING
+        assert journal.reconcile_interrupted(actor_user_id=OWNER) == (
+            replace(other, status=AgentRunStatus.INTERRUPTED),
+        )
 
 
 def test_failed_schedule_save_preserves_previous_readable_occurrence(tmp_path, monkeypatch):
@@ -788,6 +1043,7 @@ def test_due_job_without_handler_is_deferred_until_registration(tmp_path, workfl
         "unsupported-agent-policy",
         "invalid-agent-budget",
         "revoked-after-run",
+        "workspace-revoked-after-claim",
     ],
 )
 def test_scheduler_delivers_once_under_bound_owner_after_crash_replay(
@@ -800,7 +1056,16 @@ def test_scheduler_delivers_once_under_bound_owner_after_crash_replay(
 def test_scheduler_records_the_result_it_can_observe(tmp_path, monkeypatch, settlement):
     now = datetime(2026, 11, 22, 16, tzinfo=UTC)
     scheduler = Scheduler(jobs_file=tmp_path / "jobs.json", now_func=lambda: now)
-    definition = _definition()
+    definitions = AgentDefinitionStore(users_data_dir=tmp_path / "users")
+    definition = definitions.save(_definition(), actor_user_id=OWNER)
+    authority = UnattendedAuthority(UnattendedGrantStore(tmp_path / "grants"), clock=lambda: now)
+    authority.grant(
+        owner_user_id=OWNER,
+        actor_user_id=OWNER,
+        kind="monitor",
+        source="schedule",
+        lifetime=timedelta(hours=1),
+    )
     job = scheduler.add_agent_monitor(
         monitor_registration_binding(definition),
         name=definition.name,
@@ -830,13 +1095,30 @@ def test_scheduler_records_the_result_it_can_observe(tmp_path, monkeypatch, sett
     monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submit)
     runtime = Mock(spec=AgentRuntime)
     runtime.monitor_was_claimed.return_value = False
+    cancel = future.cancel
+    reasons_at_cancel = []
+
+    def observe_cancel():
+        context = runtime.invoke_unattended_monitor.call_args.args[1]
+        reasons_at_cancel.append(context.cancellation.reason)
+        return cancel()
+
+    monkeypatch.setattr(future, "cancel", observe_cancel)
     loop = Mock(spec=asyncio.AbstractEventLoop)
     loop.is_running.return_value = True
-    OwnerAgentMonitors(scheduler, runtime, Mock(), Mock()).install_callback(loop)
+    OwnerAgentMonitors(
+        scheduler,
+        runtime,
+        definitions,
+        authority,
+        read_workspaces=lambda _owner: frozenset({definition.workspace_scope}),
+    ).install_callback(loop)
 
     assert scheduler.run_due_jobs() == []
     unknown = settlement != "worker-timeout"
     assert future.cancelled() is unknown
+    expected_cancellation = ["scheduled_monitor_timeout"] if settlement == "wait-timeout" else []
+    assert reasons_at_cancel == expected_cancellation
     metrics = scheduler.get_metrics()
     assert metrics["successful_runs"] == 0
     assert metrics["failed_runs"] == int(not unknown)
@@ -847,6 +1129,169 @@ def test_scheduler_records_the_result_it_can_observe(tmp_path, monkeypatch, sett
     assert saved.last_run_at == (None if unknown else now)
     assert scheduler.run_due_jobs() == []
     runtime.invoke_unattended_monitor.assert_called_once()
+
+
+@pytest.mark.parametrize("source", ["calendar", "inbox"])
+@pytest.mark.parametrize("worker_timeout", [False, True], ids=["wait-expiry", "worker-timeout"])
+def test_event_monitor_distinguishes_wait_expiry_and_worker_timeout(
+    tmp_path, monkeypatch, source, worker_timeout
+):
+    now = datetime(2030, 1, 5, 12, tzinfo=UTC)
+    authority = UnattendedAuthority(UnattendedGrantStore(tmp_path), clock=lambda: now)
+    definitions = AgentDefinitionStore(users_data_dir=tmp_path)
+    definition = definitions.save(_definition(), actor_user_id=OWNER)
+    workspace = definition.workspace_scope
+    binding = "a" * 64
+    revision = definition_revision(definition)
+    if source == "calendar":
+        authority.set_calendar_consent(
+            owner_user_id=OWNER,
+            actor_user_id=OWNER,
+            kind=UnattendedKind.MONITOR,
+            binding_digest=binding,
+            allowed=True,
+            require_current_consent=lambda: None,
+        )
+        _, monitor = authority.admit_calendar(OWNER, UnattendedKind.MONITOR, binding)
+        assert monitor is not None
+        target = CalendarAgentTarget(definition.agent_id, workspace, revision)
+        authority.set_calendar_agent_consent(
+            owner_user_id=OWNER,
+            actor_user_id=OWNER,
+            definition_digest=revision,
+            monitor=monitor,
+            confirmed_digest=authority.calendar_agent_review_digest(
+                revision, monitor, target=target
+            ),
+            require_current_review=lambda: None,
+            target=target,
+        )
+    else:
+        review = {
+            "owner_user_id": OWNER,
+            "actor_user_id": OWNER,
+            "target": AgentConsentTarget(definition.agent_id, workspace, revision),
+            "mailbox_key": binding,
+        }
+        authority.set_inbox_agent_consent(
+            **review,
+            confirmed_digest=authority.review_inbox_agent_consent(**review),
+            require_current_review=lambda: None,
+        )
+
+    due_at = now
+    now += timedelta(seconds=1)
+    runs = AgentRunStore(root=tmp_path)
+    started = Event()
+    contexts = []
+    cancellation_at_future_cancel = []
+    submit_to_core = asyncio.run_coroutine_threadsafe
+
+    async def exercise():
+        finished = asyncio.Event()
+
+        async def pipeline(events, _active, _authorize):
+            contexts.append(events.context)
+            started.set()
+            if worker_timeout:
+                raise TimeoutError("synthetic worker timeout")
+            await asyncio.Future()
+
+        def submit(work, loop):
+            async def observe_finish():
+                try:
+                    return await work
+                finally:
+                    finished.set()
+
+            future = submit_to_core(observe_finish(), loop)
+
+            def bounded_wait(method, timeout):
+                assert timeout == 35
+                assert started.wait(timeout=5)
+                return method(timeout=5 if worker_timeout else 0)
+
+            def wait_result(timeout=None):
+                if timeout is None:
+                    return future.result(timeout=0)
+                return bounded_wait(future.result, timeout)
+
+            def cancel_future():
+                cancellation_at_future_cancel.append(contexts[0].cancellation.reason)
+                return future.cancel()
+
+            return Mock(
+                result=wait_result,
+                exception=lambda timeout: bounded_wait(future.exception, timeout),
+                cancel=cancel_future,
+            )
+
+        monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", submit)
+
+        def workspaces(_owner):
+            return frozenset({workspace})
+
+        runtime = AgentRuntime(
+            definitions=definitions,
+            runs=runs,
+            engine=TurnEngine(),
+            registry=CapabilityRegistry(),
+            read_workspaces=workspaces,
+            read_permissions=lambda _owner: frozenset(),
+            unattended_authority=authority,
+            pipeline=pipeline,
+        )
+        loop = asyncio.get_running_loop()
+        if source == "calendar":
+            _, current_monitor = authority.admit_calendar(OWNER, UnattendedKind.MONITOR, binding)
+            assert current_monitor is not None
+            scheduler = Scheduler(tmp_path / "jobs.json", now_func=lambda: now)
+            monitors = OwnerAgentMonitors(
+                scheduler, runtime, definitions, authority, read_workspaces=workspaces
+            )
+            call = asyncio.to_thread(
+                monitors.run_calendar_events,
+                loop,
+                current_monitor,
+                [("fixture", due_at)],
+                lambda: True,
+            )
+        else:
+            approval = authority.inbox_agent_approval(OWNER, binding, observation_since=due_at)
+            assert approval is not None
+            call = asyncio.to_thread(
+                run_inbox_agent,
+                loop,
+                runtime,
+                OWNER,
+                approval,
+                binding,
+                MonitorOccurrence(INBOX_AGENT_SOURCE, "b" * 64, due_at),
+                lambda: True,
+            )
+        if worker_timeout:
+            with pytest.raises(TimeoutError, match="synthetic worker timeout"):
+                await call
+        else:
+            assert await call is (None if source == "calendar" else False)
+        await asyncio.wait_for(finished.wait(), timeout=5)
+
+    try:
+        asyncio.run(exercise())
+        assert cancellation_at_future_cancel == (
+            [] if worker_timeout else [f"{source}_monitor_timeout"]
+        )
+        assert contexts[0].cancellation.reason == (
+            None if worker_timeout else f"{source}_monitor_timeout"
+        )
+        with runs._connect(OWNER) as db:
+            expected_status = "failed" if worker_timeout else "cancelled"
+            assert [row[0] for row in db.execute("SELECT status FROM agent_runs")] == [
+                expected_status
+            ]
+            assert db.execute("SELECT COUNT(*) FROM agent_monitor_occurrences").fetchone()[0] == 1
+    finally:
+        runs.close()
 
 
 async def _exercise_schedule(tmp_path, grant_state, monkeypatch):
@@ -900,15 +1345,25 @@ async def _exercise_schedule(tmp_path, grant_state, monkeypatch):
     class AdmissionStore(AgentRunStore):
         _starting = False
 
-        def reconcile_interrupted(self, *, actor_user_id):
+        def reconcile_interrupted(
+            self, *, actor_user_id, workspace_scope=None, require_current=None
+        ):
             if journal_unavailable:
                 raise OperationalError("synthetic journal unavailable during recovery")
-            return super().reconcile_interrupted(actor_user_id=actor_user_id)
+            return super().reconcile_interrupted(
+                actor_user_id=actor_user_id,
+                workspace_scope=workspace_scope,
+                require_current=require_current,
+            )
 
         def start(self, *args, **kwargs):
+            nonlocal workspace_allowed
             self._starting = True
             try:
-                return super().start(*args, **kwargs)
+                run = super().start(*args, **kwargs)
+                if grant_state == "workspace-revoked-after-claim":
+                    workspace_allowed = False
+                return run
             finally:
                 self._starting = False
 
@@ -1003,7 +1458,8 @@ async def _exercise_schedule(tmp_path, grant_state, monkeypatch):
     before_dispatch = jobs_file.read_bytes()
     assert await asyncio.to_thread(scheduler.run_due_jobs) == []
     now += timedelta(seconds=31)
-    if grant_state not in {"granted", "revoked-after-run"}:
+    cancelled_after_claim = grant_state == "workspace-revoked-after-claim"
+    if grant_state not in {"granted", "revoked-after-run"} and not cancelled_after_claim:
         due_at = job.next_run
         refused = []
 
@@ -1053,9 +1509,10 @@ async def _exercise_schedule(tmp_path, grant_state, monkeypatch):
         now += timedelta(seconds=61)
         assert scheduler.get_job(job.job_id).next_run == due_at
 
-    withheld = grant_state == "revoked-after-run"
+    withheld = grant_state == "revoked-after-run" or cancelled_after_claim
     assert await asyncio.to_thread(scheduler.run_due_jobs) == ([] if withheld else [job.job_id])
-    assert seen == [OWNER]
+    expected_pipeline_owners = [] if cancelled_after_claim else [OWNER]
+    assert seen == expected_pipeline_owners
     metrics = scheduler.get_metrics()
     assert metrics["successful_runs"] == (0 if withheld else 1)
     assert metrics["failed_runs"] == 0
@@ -1071,6 +1528,7 @@ async def _exercise_schedule(tmp_path, grant_state, monkeypatch):
     jobs_file.write_bytes(before_dispatch)
     if grant_state == "revoked-after-run":
         grant_monitoring()
+    workspace_allowed = True
     reopened = Scheduler(jobs_file=jobs_file, now_func=clock)
     reopened.register_callback("agent_monitor", callback)
     assert await asyncio.to_thread(reopened.run_due_jobs) == []
@@ -1082,4 +1540,4 @@ async def _exercise_schedule(tmp_path, grant_state, monkeypatch):
     assert saved.last_interrupted_at == now
     assert saved.last_run_at is None
     assert await asyncio.to_thread(reopened.run_due_jobs) == []
-    assert seen == [OWNER]
+    assert seen == expected_pipeline_owners

@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
+from rex import file_transactions
 from rex.knowledge_base import KnowledgeBase
 
 
@@ -168,6 +169,8 @@ class TestIndexingFailuresLogged:
         index_path = tmp_path / "index.json"
         docs_path.write_text('{"documents": []}', encoding="utf-8")
         index_path.write_text("not valid json {{{{", encoding="utf-8")
+        index_time = docs_path.stat().st_mtime_ns + 2_000_000_000
+        os.utime(index_path, ns=(index_time, index_time))
 
         with caplog.at_level(logging.WARNING, logger="rex.knowledge_base"):
             KnowledgeBase(docs_path=docs_path, index_path=index_path)
@@ -175,16 +178,26 @@ class TestIndexingFailuresLogged:
         assert any("Failed to load index" in r.message for r in caplog.records)
 
     def test_save_failure_logs_error(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """An OSError during save is logged as an error."""
-        kb = KnowledgeBase(
-            docs_path=tmp_path / "docs.json",
-            index_path=tmp_path / "index.json",
-        )
+        """An index replacement failure is logged and the committed document is searchable."""
+        docs_path, index_path = tmp_path / "docs.json", tmp_path / "index.json"
+        kb = KnowledgeBase(docs_path=docs_path, index_path=index_path)
+        replace_file = file_transactions.os.replace
 
+        def fail_index_replacement(source: Path, target: Path) -> None:
+            if target == index_path:
+                raise OSError("disk full")
+            replace_file(source, target)
+
+        monkeypatch.setattr(file_transactions.os, "replace", fail_index_replacement)
         with caplog.at_level(logging.ERROR, logger="rex.knowledge_base"):
-            with patch("builtins.open", side_effect=OSError("disk full")):
-                kb.ingest_text(content="Failure test.", title="Fail Doc")
+            doc = kb.ingest_text(content="Failure test.", title="Fail Doc")
 
-        assert any("Failed to save" in r.message for r in caplog.records)
+        assert any(
+            "Failed to save knowledge search index (OSError)" in r.message for r in caplog.records
+        )
+        assert not index_path.exists()
+        assert not list(tmp_path.glob(".index.json.*.tmp"))
+        reopened = KnowledgeBase(docs_path=docs_path, index_path=index_path)
+        assert [match.doc_id for match in reopened.search("failure")] == [doc.doc_id]

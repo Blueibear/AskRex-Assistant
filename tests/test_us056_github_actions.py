@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from rex.github_policy import (
     GitHubAuthority,
@@ -20,7 +21,35 @@ from rex.github_policy import (
     GrantKind,
     RepositoryPolicy,
 )
-from rex.github_service import GitHubService, Issue
+from rex.github_service import GitHubService, GitHubWriteUnverified, Issue
+from rex.policy import ActionPolicy, PolicyDecision
+from rex.policy_engine import PolicyEngine
+
+SYNTHETIC_COMMIT = "1" * 40  # pragma: allowlist secret -- synthetic commit identifier
+SYNTHETIC_BLOB = "2" * 40  # pragma: allowlist secret -- synthetic blob identifier
+
+
+def _commit_exchange(path: str, content: str, commit_sha: str = SYNTHETIC_COMMIT) -> list:
+    """The Contents API write response and the confirming read of the same file."""
+    written = MagicMock(status_code=200)
+    written.raise_for_status.return_value = None
+    written.json.return_value = {
+        "content": {"path": path, "sha": SYNTHETIC_BLOB},
+        "commit": {
+            "sha": commit_sha,
+            "html_url": f"https://github.com/alice/my-repo/commit/{commit_sha}",
+        },
+    }
+    read = MagicMock(status_code=200)
+    read.raise_for_status.return_value = None
+    read.json.return_value = {
+        "type": "file",
+        "path": path,
+        "sha": SYNTHETIC_BLOB,
+        "encoding": "base64",
+        "content": base64.encodebytes(content.encode()).decode(),
+    }
+    return [written, read]
 
 
 def _authorized_service() -> GitHubService:
@@ -36,13 +65,18 @@ def _authorized_service() -> GitHubService:
         permissions={"metadata": "read", "contents": "write"},
         expires_at=datetime.now(UTC) + timedelta(minutes=30),
         credential_ref="github",
+        rex_owner_user_id="alice",
     )
     policy = RepositoryPolicy(
         repository="alice/my-repo",
         allowed=frozenset({GitHubOperation.READ, GitHubOperation.CODE_WRITE}),
         protected_branches=frozenset(),
     )
-    return GitHubService(authority=GitHubAuthority((grant,), (policy,)))
+    service = GitHubService(authority=GitHubAuthority((grant,), (policy,)))
+    service._policy_engine = PolicyEngine(
+        policies=[ActionPolicy(tool_name="github_create_commit", allow_auto=True)]
+    )
+    return service
 
 
 class TestIssuesRetrieved:
@@ -179,25 +213,14 @@ class TestCommitsTriggered:
         """create_commit() sends PUT request to /repos/{repo}/contents/{path}."""
         service = _authorized_service()
 
-        fake_response = MagicMock()
-        fake_response.status_code = 200
-        fake_response.json.return_value = {
-            "commit": {
-                "sha": "abc123def456",  # pragma: allowlist secret -- commit identifier fixture
-                "html_url": "https://github.com/alice/my-repo/commit/abc123def456",
-            }
-        }
-        fake_response.raise_for_status.return_value = None
-
         with (
-            patch("rex.github_service.get_credential_manager") as mock_cm,
-            patch("requests.request", return_value=fake_response) as mock_req,
+            patch.object(service, "_get_grant_token", return_value="synthetic-token"),
+            patch(
+                "requests.sessions.Session.request",
+                side_effect=_commit_exchange("README.md", "Hello world"),
+            ) as mock_req,
             patch("rex.github_service.get_policy_engine") as mock_pe,
         ):
-            mock_manager = MagicMock()
-            mock_manager.get_token.return_value = "ghp_token"
-            mock_cm.return_value = mock_manager
-
             mock_engine = MagicMock()
             mock_decision = MagicMock()
             mock_decision.allowed = True
@@ -210,32 +233,28 @@ class TestCommitsTriggered:
                 message="Update readme",
                 content="Hello world",
                 branch="main",
+                user_id="alice",
             )
 
-        call_kwargs = mock_req.call_args[1]
-        assert call_kwargs["method"] == "PUT"
-        assert "/repos/alice/my-repo/contents/README.md" in call_kwargs["url"]
+        put, read = mock_req.call_args_list
+        assert put.kwargs["method"] == "PUT"
+        assert "/repos/alice/my-repo/contents/README.md" in put.kwargs["url"]
+        # The file is then read back on the target branch to confirm the write.
+        assert read.kwargs["method"] == "GET"
+        assert read.kwargs["params"] == {"ref": "main"}
 
     def test_create_commit_content_base64_encoded(self):
         """create_commit() base64-encodes the file content."""
         service = _authorized_service()
 
-        fake_response = MagicMock()
-        fake_response.status_code = 200
-        fake_response.json.return_value = {
-            "commit": {"sha": "deadbeef", "html_url": "https://github.com/commit/deadbeef"}
-        }
-        fake_response.raise_for_status.return_value = None
-
         with (
-            patch("rex.github_service.get_credential_manager") as mock_cm,
-            patch("requests.request", return_value=fake_response) as mock_req,
+            patch.object(service, "_get_grant_token", return_value="synthetic-token"),
+            patch(
+                "requests.sessions.Session.request",
+                side_effect=_commit_exchange("file.txt", "plain text"),
+            ) as mock_req,
             patch("rex.github_service.get_policy_engine") as mock_pe,
         ):
-            mock_manager = MagicMock()
-            mock_manager.get_token.return_value = "ghp_token"
-            mock_cm.return_value = mock_manager
-
             mock_engine = MagicMock()
             mock_decision = MagicMock()
             mock_decision.allowed = True
@@ -248,9 +267,10 @@ class TestCommitsTriggered:
                 message="Add file",
                 content="plain text",
                 branch="main",
+                user_id="alice",
             )
 
-        body = mock_req.call_args[1]["json"]
+        body = mock_req.call_args_list[0].kwargs["json"]
         expected_encoded = base64.b64encode(b"plain text").decode()
         assert body["content"] == expected_encoded
 
@@ -258,25 +278,14 @@ class TestCommitsTriggered:
         """create_commit() returns dict with sha, url, and message."""
         service = _authorized_service()
 
-        fake_response = MagicMock()
-        fake_response.status_code = 200
-        fake_response.json.return_value = {
-            "commit": {
-                "sha": "sha1234",
-                "html_url": "https://github.com/alice/my-repo/commit/sha1234",
-            }
-        }
-        fake_response.raise_for_status.return_value = None
-
         with (
-            patch("rex.github_service.get_credential_manager") as mock_cm,
-            patch("requests.request", return_value=fake_response),
+            patch.object(service, "_get_grant_token", return_value="synthetic-token"),
+            patch(
+                "requests.sessions.Session.request",
+                side_effect=_commit_exchange("file.txt", "content here"),
+            ),
             patch("rex.github_service.get_policy_engine") as mock_pe,
         ):
-            mock_manager = MagicMock()
-            mock_manager.get_token.return_value = "ghp_token"
-            mock_cm.return_value = mock_manager
-
             mock_engine = MagicMock()
             mock_decision = MagicMock()
             mock_decision.allowed = True
@@ -289,32 +298,25 @@ class TestCommitsTriggered:
                 message="My commit message",
                 content="content here",
                 branch="main",
+                user_id="alice",
             )
 
-        assert result["sha"] == "sha1234"
-        assert result["url"] == "https://github.com/alice/my-repo/commit/sha1234"
+        assert result["sha"] == SYNTHETIC_COMMIT
+        assert result["url"] == f"https://github.com/alice/my-repo/commit/{SYNTHETIC_COMMIT}"
         assert result["message"] == "My commit message"
 
     def test_create_commit_sends_sha_when_updating(self):
         """create_commit() includes blob sha when updating an existing file."""
         service = _authorized_service()
 
-        fake_response = MagicMock()
-        fake_response.status_code = 200
-        fake_response.json.return_value = {
-            "commit": {"sha": "newsha", "html_url": "https://github.com/commit/newsha"}
-        }
-        fake_response.raise_for_status.return_value = None
-
         with (
-            patch("rex.github_service.get_credential_manager") as mock_cm,
-            patch("requests.request", return_value=fake_response) as mock_req,
+            patch.object(service, "_get_grant_token", return_value="synthetic-token"),
+            patch(
+                "requests.sessions.Session.request",
+                side_effect=_commit_exchange("file.txt", "updated content"),
+            ) as mock_req,
             patch("rex.github_service.get_policy_engine") as mock_pe,
         ):
-            mock_manager = MagicMock()
-            mock_manager.get_token.return_value = "ghp_token"
-            mock_cm.return_value = mock_manager
-
             mock_engine = MagicMock()
             mock_decision = MagicMock()
             mock_decision.allowed = True
@@ -328,9 +330,10 @@ class TestCommitsTriggered:
                 content="updated content",
                 branch="main",
                 sha="existingblobsha",
+                user_id="alice",
             )
 
-        body = mock_req.call_args[1]["json"]
+        body = mock_req.call_args_list[0].kwargs["json"]
         assert body["sha"] == "existingblobsha"
 
 
@@ -353,52 +356,78 @@ class TestErrorsHandled:
                 service.list_issues("alice/my-repo")
 
     def test_create_commit_api_error_raises_runtime_error(self):
-        """create_commit() wraps API errors in RuntimeError."""
+        """A connect timeout proves the PUT did not reach GitHub."""
         service = _authorized_service()
 
         with (
-            patch("rex.github_service.get_credential_manager") as mock_cm,
-            patch("requests.request", side_effect=Exception("Timeout")),
+            patch.object(service, "_get_grant_token", return_value="synthetic-token"),
+            patch(
+                "requests.sessions.Session.request",
+                side_effect=requests.exceptions.ConnectTimeout("Timeout"),
+            ) as request,
             patch("rex.github_service.get_policy_engine") as mock_pe,
         ):
-            mock_manager = MagicMock()
-            mock_manager.get_token.return_value = "ghp_token"
-            mock_cm.return_value = mock_manager
-
             mock_engine = MagicMock()
             mock_decision = MagicMock()
             mock_decision.allowed = True
             mock_engine.decide.return_value = mock_decision
             mock_pe.return_value = mock_engine
 
-            with pytest.raises(RuntimeError, match="Failed to create commit"):
+            with pytest.raises(RuntimeError, match="Failed to create commit") as error:
                 service.create_commit(
                     repo="alice/my-repo",
                     path="file.txt",
                     message="commit",
                     content="data",
                     branch="main",
+                    user_id="alice",
                 )
+        assert not isinstance(error.value, GitHubWriteUnverified)
+        request.assert_called_once()
+
+    def test_unexpected_commit_transport_error_is_unverified(self):
+        service = _authorized_service()
+        service._audit_logger = MagicMock()
+        with (
+            patch.object(service, "_get_grant_token", return_value="synthetic-token"),
+            patch("requests.sessions.Session.request", side_effect=Exception("Timeout")) as send,
+            pytest.raises(GitHubWriteUnverified) as error,
+        ):
+            service.create_commit(
+                repo="alice/my-repo",
+                path="file.txt",
+                message="commit",
+                content="data",
+                branch="main",
+                user_id="alice",
+            )
+        send.assert_called_once()
+        assert send.call_args.kwargs["method"] == "PUT"
+        assert "Timeout" not in str(error.value)
+        service._audit_logger.log.assert_called_once()
+        entry = service._audit_logger.log.call_args.args[0]
+        assert entry.tool_result == {"outcome": "attempted_unverified"}
+        assert entry.tool_call_args == {}
+        assert entry.error is None
 
     def test_create_commit_policy_denied_raises_permission_error(self):
         """create_commit() raises PermissionError when policy denies the action."""
-        with patch("rex.github_service.get_policy_engine") as mock_pe:
-            mock_engine = MagicMock()
-            mock_decision = MagicMock()
-            mock_decision.allowed = False
-            mock_decision.reason = "write operations disabled"
-            mock_engine.decide.return_value = mock_decision
-            mock_pe.return_value = mock_engine
-
-            service = _authorized_service()
-            with pytest.raises(PermissionError, match="Policy denied commit creation"):
+        service = _authorized_service()
+        denied = PolicyDecision(allowed=False, denied=True, reason="fixture")
+        with (
+            patch.object(service._policy_engine, "decide", return_value=denied),
+            patch("requests.sessions.Session.request") as request,
+        ):
+            with pytest.raises(PermissionError, match="tool_policy_denied"):
                 service.create_commit(
                     repo="alice/my-repo",
                     path="file.txt",
                     message="commit",
                     content="data",
                     branch="main",
+                    user_id="alice",
                 )
+        request.assert_not_called()
 
     def test_list_issues_missing_token_raises_runtime_error(self):
         """list_issues() raises RuntimeError when GitHub token is missing."""

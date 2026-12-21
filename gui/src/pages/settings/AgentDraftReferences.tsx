@@ -73,7 +73,8 @@ export function AgentDraftReferences({ agent, disabled, addProcedure, removeProc
   }, [visit])
 
   function canReview(): boolean {
-    return visit !== null && activeVisit.current === visit && !document.hidden && document.hasFocus() && !request.current
+    return !busy && visit !== null && activeVisit.current === visit && !document.hidden
+      && document.hasFocus() && !request.current
   }
 
   async function inspect(): Promise<void> {

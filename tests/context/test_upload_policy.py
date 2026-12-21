@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
+from rex import file_transactions
 from rex.context.source_policy import ContextSourcePolicyStore
 from rex.knowledge_base import KnowledgeBase
 
@@ -16,6 +20,56 @@ def _kb(tmp_path) -> KnowledgeBase:
         index_path=tmp_path / "index.json",
         source_policy_store=ContextSourcePolicyStore(tmp_path / "source-policy"),
     )
+
+
+def test_next_upload_policy_transaction_discards_abandoned_stages(tmp_path) -> None:
+    kb = _kb(tmp_path)
+    doc = kb.ingest_text(
+        "marigold fixture",
+        "Example",
+        owner_user_id="user1",
+        audience_scope="private",
+        context_enabled=False,
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from rex import file_transactions\n"
+            "from rex.context.source_policy import ContextSourcePolicyStore\n"
+            "from rex.knowledge_base import KnowledgeBase\n"
+            "root = Path(sys.argv[1])\n"
+            "store = ContextSourcePolicyStore(root / 'source-policy')\n"
+            "kb = KnowledgeBase(root / 'docs.json', root / 'index.json', source_policy_store=store)\n"
+            "file_transactions.os.replace = lambda *_: os._exit(17)\n"
+            "kb.assign_document_policy(sys.argv[2], owner_user_id='user1', actor_user_id='user1', "
+            "audience_scope='household', context_enabled=True)\n",
+            os.fspath(tmp_path),
+            doc.doc_id,
+        ],
+        check=False,
+        timeout=15,
+    )
+    assert result.returncode == 17
+    stages = list((tmp_path / "source-policy").glob("*/context/.source_policy.json.*.tmp"))
+    assert len(stages) == 3
+    assert {stage.parent.parent.name for stage in stages} == {"user1", "household"}
+
+    reopened = _kb(tmp_path)
+    assert reopened.get_document_for_user(doc.doc_id, requester_user_id="user2") is None
+    reopened.assign_document_policy(
+        doc.doc_id,
+        owner_user_id="user1",
+        actor_user_id="user1",
+        audience_scope="private",
+        context_enabled=False,
+    )
+
+    assert all(not stage.exists() for stage in stages)
+    assert reopened.get_document_for_user(doc.doc_id, requester_user_id="user1") is not None
+    assert reopened.get_document_for_user(doc.doc_id, requester_user_id="user2") is None
 
 
 def test_context_disabled_upload_is_explicit_query_only(tmp_path) -> None:
@@ -339,20 +393,107 @@ def test_deleting_scoped_upload_invalidates_context_revision(tmp_path) -> None:
     doc = kb.ingest_text(
         "temporary shared context",
         title="Temporary",
-        owner_user_id="james",
+        owner_user_id="user1",
         audience_scope="household",
         context_enabled=True,
     )
-    cole_before = policy_store.revision_for_user("cole")
+    reader_before = policy_store.revision_for_user("user2")
+    warm = KnowledgeBase(kb.docs_path, kb.index_path, source_policy_store=policy_store)
 
-    assert kb.delete_document(doc.doc_id, requester_user_id="james") is True
+    assert kb.delete_document(doc.doc_id, requester_user_id="user1") is True
 
-    assert policy_store.revision_for_user("cole") != cole_before
+    assert policy_store.revision_for_user("user2") != reader_before
+    assert policy_store.get(doc.source_id, subject_user_id="user2") is None
+    assert warm.get_document_for_user(doc.doc_id, requester_user_id="user2") is None
+    assert warm.get_document_for_user(doc.doc_id, requester_user_id="user1") is None
     assert not policy_store.is_context_eligible(
         doc.source_id,
-        subject_user_id="james",
-        requester_user_id="cole",
+        subject_user_id="user1",
+        requester_user_id="user2",
     )
+
+
+def test_ingest_with_open_store_preserves_newer_upload_policy(tmp_path) -> None:
+    source_store = ContextSourcePolicyStore(tmp_path / "sources")
+    docs_path, index_path = tmp_path / "docs.json", tmp_path / "index.json"
+    first = KnowledgeBase(docs_path, index_path, source_policy_store=source_store)
+    doc = first.ingest_text(
+        "synthetic fixture",
+        "Shared fixture",
+        owner_user_id="user1",
+        audience_scope="household",
+        context_enabled=True,
+    )
+    second = KnowledgeBase(docs_path, index_path, source_policy_store=source_store)
+
+    saved = first.assign_document_policy(
+        doc.doc_id,
+        owner_user_id="user1",
+        actor_user_id="user1",
+        audience_scope="private",
+        context_enabled=False,
+    )
+    unrelated = second.ingest_text("unrelated fixture", "Unrelated")
+
+    reopened = KnowledgeBase(docs_path, index_path, source_policy_store=source_store)
+    assert reopened.get_document_for_user(doc.doc_id, requester_user_id="user1") == saved
+    assert reopened.get_document_for_user(doc.doc_id, requester_user_id="user2") is None
+    assert reopened.get_document(unrelated.doc_id) == unrelated
+
+
+def test_owner_can_recover_upload_with_missing_source_policy(tmp_path) -> None:
+    kb = _kb(tmp_path)
+    doc = kb.ingest_text(
+        "synthetic recovery marker",
+        "Recovery fixture",
+        owner_user_id="user1",
+        audience_scope="household",
+        context_enabled=True,
+    )
+    reopened = _kb(tmp_path)
+    store = kb._source_policy_store
+    assert store is not None
+    store.remove_upload_policy(doc.source_id, "user1")
+
+    for reader in (kb, reopened, _kb(tmp_path)):
+        visible = reader.get_document_for_user(doc.doc_id, requester_user_id="user1")
+        assert visible is not None
+        assert visible.audience_scope == "private"
+        assert not visible.context_enabled
+        assert reader.list_documents_for_user("user1") == [visible]
+        assert reader.search_for_user(
+            "recovery marker", requester_user_id="user1", context_only=False
+        ) == [visible]
+        assert reader.list_documents_for_user("user1", context_only=True) == []
+        assert reader.list_documents_for_user("user2") == []
+
+    with pytest.raises(PermissionError):
+        reopened.assign_document_policy(
+            doc.doc_id,
+            owner_user_id="user2",
+            actor_user_id="user2",
+            audience_scope="household",
+            context_enabled=True,
+        )
+    with pytest.raises(PermissionError):
+        reopened.assign_document_policy(
+            doc.doc_id,
+            owner_user_id="user1",
+            actor_user_id="user1",
+            audience_scope=None,
+            context_enabled=True,
+        )
+    reopened.assign_document_policy(
+        doc.doc_id,
+        owner_user_id="user1",
+        actor_user_id="user1",
+        audience_scope="private",
+        context_enabled=True,
+    )
+    assert kb.list_documents_for_user("user1", context_only=True)
+    assert kb.list_documents_for_user("user2") == []
+    assert reopened.delete_document(doc.doc_id, requester_user_id="user1")
+    assert kb.list_documents_for_user("user1") == []
 
 
 def test_legacy_compatibility_apis_cannot_expose_scoped_upload(tmp_path) -> None:
@@ -376,3 +517,96 @@ def test_legacy_compatibility_apis_cannot_expose_scoped_upload(tmp_path) -> None
     owned = kb.get_document_for_user(doc.doc_id, requester_user_id="james")
     assert owned is not None and owned.content == "private compatibility secret"
     assert kb.get_document_for_user(doc.doc_id, requester_user_id="cole") is None
+
+
+def test_legacy_reader_stops_exposing_a_promoted_private_document(tmp_path) -> None:
+    writer = _kb(tmp_path)
+    doc = writer.ingest_text("synthetic promotion marker", "Legacy", tags=["old-tag"])
+    reader = _kb(tmp_path)
+    assert reader.get_document(doc.doc_id) == doc
+    assert reader.search("promotion marker") == [doc]
+
+    writer.assign_document_policy(
+        doc.doc_id,
+        owner_user_id="user1",
+        actor_user_id="user1",
+        audience_scope="private",
+        context_enabled=False,
+    )
+
+    assert reader.get_document(doc.doc_id) is None
+    assert reader.search("promotion marker") == []
+    assert reader.get_citations("promotion marker") == []
+    assert reader.list_documents() == []
+    assert reader.list_tags() == []
+    assert len(reader) == 0
+    assert reader.get_document_for_user(doc.doc_id, requester_user_id="user1") is not None
+    assert reader.get_document_for_user(doc.doc_id, requester_user_id="user2") is None
+
+
+@pytest.mark.parametrize("failed_file", ["docs.json", "source_policy.json"])
+def test_failed_owned_ingest_does_not_publish_either_copy(tmp_path, monkeypatch, failed_file):
+    kb = _kb(tmp_path)
+    original = kb.ingest_text("original document", "Original")
+    store = kb._source_policy_store
+    assert store is not None
+    original_replace = file_transactions.os.replace
+    failed = False
+
+    def fail_once(source, destination):
+        nonlocal failed
+        if not failed and destination.name == failed_file:
+            failed = True
+            raise OSError("synthetic replacement failure")
+        original_replace(source, destination)
+
+    monkeypatch.setattr(file_transactions.os, "replace", fail_once)
+    with pytest.raises(OSError, match="synthetic replacement failure"):
+        kb.ingest_text(
+            "synthetic new upload",
+            "New upload",
+            owner_user_id="user1",
+            audience_scope="household",
+            context_enabled=True,
+        )
+
+    assert failed
+    assert store.list_for_user("user1") == store.list_for_user("user2") == ()
+    for reader in (kb, _kb(tmp_path)):
+        assert reader.list_documents_for_user("user1") == []
+        assert reader.list_documents_for_user("user2") == []
+        assert reader.list_documents() == [original]
+
+
+def test_owner_can_search_ingest_interrupted_after_document_write(tmp_path, monkeypatch):
+    class Interrupted(BaseException):
+        pass
+
+    kb = _kb(tmp_path)
+    kb.ingest_text("original document", "Original")
+    original_replace = file_transactions.os.replace
+
+    def stop_after_document(source, destination):
+        original_replace(source, destination)
+        if destination == kb.docs_path:
+            raise Interrupted
+
+    monkeypatch.setattr(file_transactions.os, "replace", stop_after_document)
+    with pytest.raises(Interrupted):
+        kb.ingest_text(
+            "marigold fixture cedar",
+            "New upload",
+            owner_user_id="user1",
+            audience_scope="household",
+            context_enabled=True,
+        )
+
+    reopened = _kb(tmp_path)
+    matches = reopened.search_for_user(
+        "marigold cedar", requester_user_id="user1", context_only=False
+    )
+    assert len(matches) == 1
+    assert matches[0].audience_scope == "private"
+    assert not matches[0].context_enabled
+    assert reopened.list_documents_for_user("user1", context_only=True) == []
+    assert reopened.list_documents_for_user("user2") == []

@@ -36,6 +36,7 @@ from rex.memory_retrieval import MemoryCandidate, select_memories
 from rex.runtime.turn import TurnScope
 
 if TYPE_CHECKING:
+    from rex.context.source_policy import ContextSourcePolicy
     from rex.memory import MemoryEntry
     from rex.procedural_memory import ProcedureRecord
 
@@ -123,6 +124,31 @@ class ContextPackage:
     budget: ModelContextBudget | None = None
     prompt_tokens: int = 0
     omitted: dict[str, int] = field(default_factory=dict)
+    _refresh_memory: Callable[[ContextPackage], ContextPackage] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    _fit_budget: Callable[[ModelContextBudget], ContextPackage] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def with_model_budget(self, budget: ModelContextBudget) -> ContextPackage:
+        """Refit the original inputs when the local model supplies its limits."""
+        return self._fit_budget(budget) if self._fit_budget is not None else self
+
+    def with_current_saved_memory(self) -> ContextPackage:
+        """Discard saved context whose original authority no longer holds."""
+        if self._refresh_memory is None:
+            return self
+        return self._refresh_memory(self)
+
+
+@dataclass(frozen=True, slots=True)
+class _AdmittedMemory:
+    candidates: tuple[MemoryCandidate, ...]
+    procedures: tuple[ProcedureRecord, ...] = ()
+    structured: tuple[MemoryEntry, ...] = field(default=(), repr=False)
+    structured_revision: bytes | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,19 +272,21 @@ class ContextBuilder:
             private_artifacts = PrivateContextArtifacts(None, None, None)
             history = []
             followups = None
-        budget = model_budget or self.resolve_budget(voice_mode=voice_mode)
+        initial_budget = model_budget or self.resolve_budget(voice_mode=voice_mode)
         if (
             voice_mode
             and agent is None
             and not tool_context
-            and not budget.fixed_overhead_tokens
+            and not initial_budget.fixed_overhead_tokens
             and getattr(self._settings, "voice_local_streaming", False) is True
         ):
             from rex.llm_client import local_voice_target
             from rex.response.conversational import is_routine_voice_request
 
             if is_routine_voice_request(user_message) and local_voice_target(
-                budget.provider, budget.model, getattr(self._settings, "openai_base_url", None)
+                initial_budget.provider,
+                initial_budget.model,
+                getattr(self._settings, "openai_base_url", None),
             ):
                 # Include the instruction in both prompt formats before counting tokens.
                 system_prompt += (
@@ -268,132 +296,170 @@ class ContextBuilder:
                     "Ask which room only for an ambiguous device command."
                 )
 
-        def assemble(
-            profile: str | None, facts: str | None, follow: str | None, turns: list
-        ) -> tuple[list[dict], str, int]:
-            artifacts = replace(private_artifacts, profile_context=profile, facts_context=facts)
-            common: dict[str, Any] = {
-                "system_prompt": system_prompt,
-                "voice_mode": voice_mode,
-                "active_user_id": active_user_id,
-                "tool_context": tool_context,
-                "private_artifacts": artifacts,
-                "history": turns,
-                "followups": follow,
-                "agent_memory": facts if agent is not None else None,
-            }
-            messages = self._build_messages(user_message, **common)
-            prompt = self._build_prompt(user_message, **common)
-            used = max(budget.messages_tokens(messages), budget.text_tokens(prompt))
-            return messages, prompt, used
+        def render(
+            budget: ModelContextBudget,
+            admitted: dict[ContextSourcePolicy, _AdmittedMemory] | None = None,
+        ) -> ContextPackage:
+            def assemble(
+                profile: str | None, facts: str | None, follow: str | None, turns: list
+            ) -> tuple[list[dict], str, int]:
+                artifacts = replace(private_artifacts, profile_context=profile, facts_context=facts)
+                common: dict[str, Any] = {
+                    "system_prompt": system_prompt,
+                    "voice_mode": voice_mode,
+                    "active_user_id": active_user_id,
+                    "tool_context": tool_context,
+                    "private_artifacts": artifacts,
+                    "history": turns,
+                    "followups": follow,
+                    "agent_memory": facts if agent is not None else None,
+                }
+                messages = self._build_messages(user_message, **common)
+                prompt = self._build_prompt(user_message, **common)
+                used = max(budget.messages_tokens(messages), budget.text_tokens(prompt))
+                return messages, prompt, used
 
-        limit = budget.input_limit
-        messages, prompt, used = assemble(None, None, None, [])
-        if used > limit:
-            logger.info(
-                "Context budget exceeded by mandatory content (%d > %d tokens)", used, limit
-            )
-            raise ContextBudgetExceeded(
-                required_tokens=used, limit_tokens=limit, model=budget.model
-            )
+            limit = budget.input_limit
+            messages, prompt, used = assemble(None, None, None, [])
+            if used > limit:
+                logger.info(
+                    "Context budget exceeded by mandatory content (%d > %d tokens)", used, limit
+                )
+                raise ContextBudgetExceeded(
+                    required_tokens=used, limit_tokens=limit, model=budget.model
+                )
 
-        omitted: dict[str, int] = {}
-        profile: str | None = None
-        if active_user_id is not None and private_artifacts.profile_context:
-            trial = assemble(private_artifacts.profile_context, None, None, [])
-            if trial[2] <= limit:
-                profile, (messages, prompt, used) = private_artifacts.profile_context, trial
-            else:
-                omitted["profile"] = 1
+            omitted: dict[str, int] = {}
+            profile: str | None = None
+            if active_user_id is not None and private_artifacts.profile_context:
+                trial = assemble(private_artifacts.profile_context, None, None, [])
+                if trial[2] <= limit:
+                    profile, (messages, prompt, used) = private_artifacts.profile_context, trial
+                else:
+                    omitted["profile"] = 1
 
-        facts_context: str | None = None
-        facts = private_artifacts.facts_dict()
-        remaining = max(0, limit - used - MESSAGE_OVERHEAD_TOKENS)
-        if active_user_id is not None:
-            # MEM-01: memory is selected per request (ranked and bounded),
-            # never cached as a whole-collection dump.
-            structured = (
-                self._local_memory_candidates(active_user_id, cache_request, budget)
-                if remaining and budget.memory_max_records and budget.memory_max_tokens
-                else ()
-            )
-            facts_context = self._select_facts_context(
-                active_user_id,
-                facts,
-                user_message,
+            facts = private_artifacts.facts_dict()
+            remaining = max(0, limit - used - MESSAGE_OVERHEAD_TOKENS)
+            if (
+                agent is not None
+                and budget.provider == "transformers"
+                and remaining
+                and budget.memory_max_records
+                and budget.memory_max_tokens
+            ):
+                candidates = self._structured_candidates(agent.private_memory_entries()) + tuple(
+                    self._procedure_candidate(record)
+                    for record in agent.private_procedure_entries()
+                )
+                selection = select_memories(
+                    user_message,
+                    candidates,
+                    max_records=budget.memory_max_records,
+                    max_tokens=min(remaining, budget.memory_max_tokens),
+                    context_window=budget.context_window,
+                    count_tokens=budget.count_tokens,
+                    render=self._render_agent_memory,
+                )
+                if selection.records:
+                    trial = assemble(None, self._render_agent_memory(selection.records), None, [])
+                    if trial[2] <= limit:
+                        messages, prompt, used = trial
+                    else:
+                        omitted["memory"] = len(candidates)
+
+            base = (messages, prompt, used)
+            if admitted is None:
+                admitted = (
+                    self._local_memory_candidates(active_user_id, cache_request, budget)
+                    if active_user_id is not None
+                    and remaining
+                    and budget.memory_max_records
+                    and budget.memory_max_tokens
+                    else {}
+                )
+
+            while True:
+                messages, prompt, used = base
+                context_omissions: dict[str, int] = {}
+                facts_context: str | None = None
+                if active_user_id is not None:
+                    structured = tuple(
+                        candidate for group in admitted.values() for candidate in group.candidates
+                    )
+                    facts_context = self._select_facts_context(
+                        active_user_id,
+                        facts,
+                        user_message,
+                        budget=budget,
+                        available_tokens=remaining,
+                        structured=structured,
+                    )
+                    if facts_context is not None:
+                        trial = assemble(profile, facts_context, None, [])
+                        if trial[2] <= limit:
+                            messages, prompt, used = trial
+                        else:
+                            facts_context = None
+                    if facts_context is None and (facts or structured):
+                        context_omissions["memory"] = len(facts) + len(structured)
+
+                follow: str | None = None
+                if followups:
+                    trial = assemble(profile, facts_context, followups, [])
+                    if trial[2] <= limit:
+                        follow, (messages, prompt, used) = followups, trial
+                    else:
+                        context_omissions["followups"] = 1
+
+                kept: list = []
+                for turn in reversed(history):
+                    trial = assemble(profile, facts_context, follow, [turn, *kept])
+                    if trial[2] > limit:
+                        break
+                    kept.insert(0, turn)
+                    messages, prompt, used = trial
+                if len(kept) < len(history):
+                    context_omissions["history"] = len(history) - len(kept)
+
+                current = self._current_memory_candidates(active_user_id, admitted)
+                if current == admitted:
+                    break
+                # Tokenization can overlap a consent change. Rebuild from the same
+                # base, dropping only retired sources or records on each retry.
+                admitted = current
+            final_omissions = {**omitted, **context_omissions}
+            if final_omissions:
+                logger.debug(
+                    "Context bounded to %d of %d tokens; omitted %s",
+                    used,
+                    limit,
+                    ",".join(f"{key}={value}" for key, value in sorted(final_omissions.items())),
+                )
+
+            def refresh_memory(package: ContextPackage) -> ContextPackage:
+                current = self._current_memory_candidates(active_user_id, admitted)
+                return package if current == admitted else render(budget, current)
+
+            def fit_budget(new_budget: ModelContextBudget) -> ContextPackage:
+                current = self._current_memory_candidates(active_user_id, admitted)
+                return render(new_budget, current)
+
+            return ContextPackage(
+                messages=messages,
+                system_prompt=system_prompt,
+                session_id=session_id,
+                user_facts=facts,
+                prompt=prompt,
                 budget=budget,
-                available_tokens=remaining,
-                structured=structured,
-            )
-            if facts_context is not None:
-                trial = assemble(profile, facts_context, None, [])
-                if trial[2] <= limit:
-                    messages, prompt, used = trial
-                else:
-                    facts_context = None
-            if facts_context is None and (facts or structured):
-                omitted["memory"] = len(facts) + len(structured)
-        elif (
-            agent is not None
-            and budget.provider == "transformers"
-            and remaining
-            and budget.memory_max_records
-            and budget.memory_max_tokens
-        ):
-            candidates = self._structured_candidates(agent.private_memory_entries()) + tuple(
-                self._procedure_candidate(record) for record in agent.private_procedure_entries()
-            )
-            selection = select_memories(
-                user_message,
-                candidates,
-                max_records=budget.memory_max_records,
-                max_tokens=min(remaining, budget.memory_max_tokens),
-                context_window=budget.context_window,
-                count_tokens=budget.count_tokens,
-                render=self._render_agent_memory,
-            )
-            if selection.records:
-                trial = assemble(None, self._render_agent_memory(selection.records), None, [])
-                if trial[2] <= limit:
-                    messages, prompt, used = trial
-                else:
-                    omitted["memory"] = len(candidates)
-
-        follow: str | None = None
-        if followups:
-            trial = assemble(profile, facts_context, followups, [])
-            if trial[2] <= limit:
-                follow, (messages, prompt, used) = followups, trial
-            else:
-                omitted["followups"] = 1
-
-        kept: list = []
-        for turn in reversed(history):
-            trial = assemble(profile, facts_context, follow, [turn, *kept])
-            if trial[2] > limit:
-                break
-            kept.insert(0, turn)
-            messages, prompt, used = trial
-        if len(kept) < len(history):
-            omitted["history"] = len(history) - len(kept)
-        if omitted:
-            logger.debug(
-                "Context bounded to %d of %d tokens; omitted %s",
-                used,
-                limit,
-                ",".join(f"{key}={value}" for key, value in sorted(omitted.items())),
+                prompt_tokens=used,
+                omitted=final_omissions,
+                _refresh_memory=refresh_memory if admitted else None,
+                _fit_budget=(
+                    fit_budget if agent is None and budget.provider == "transformers" else None
+                ),
             )
 
-        return ContextPackage(
-            messages=messages,
-            system_prompt=system_prompt,
-            session_id=session_id,
-            user_facts=facts,
-            prompt=prompt,
-            budget=budget,
-            prompt_tokens=used,
-            omitted=omitted,
-        )
+        return render(initial_budget)
 
     def resolve_budget(self, *, voice_mode: bool = False) -> ModelContextBudget:
         """The request-local budget for the currently selected model."""
@@ -564,7 +630,7 @@ class ContextBuilder:
         user_id: str,
         request: ContextCacheRequest | None,
         budget: ModelContextBudget,
-    ) -> tuple[MemoryCandidate, ...]:
+    ) -> dict[ContextSourcePolicy, _AdmittedMemory]:
         """Read only explicitly enabled sources for the matching private local turn."""
         store = self._source_policy_store
         if (
@@ -575,14 +641,9 @@ class ContextBuilder:
             or request.model_provider != "transformers"
             or budget.provider != "transformers"
         ):
-            return ()
-        from rex.procedural_memory import ProcedureStoreError
-
-        candidates: list[MemoryCandidate] = []
-        for source_id, read in (
-            (STRUCTURED_MEMORY_SOURCE_ID, self._structured_memory),
-            (PROCEDURAL_MEMORY_SOURCE_ID, self._procedural_memory),
-        ):
+            return {}
+        admitted: dict[ContextSourcePolicy, _AdmittedMemory] = {}
+        for source_id in (STRUCTURED_MEMORY_SOURCE_ID, PROCEDURAL_MEMORY_SOURCE_ID):
             try:
                 policy = store.get(source_id, subject_user_id=user_id)
                 if (
@@ -594,19 +655,115 @@ class ContextBuilder:
                     or policy.disclosure_policy is not DisclosurePolicy.OWNER_ONLY
                 ):
                     continue
-                source_candidates = read(user_id)
-                if store.get(source_id, subject_user_id=user_id) == policy:
-                    candidates.extend(source_candidates)
-            except (OSError, ValueError, ProcedureStoreError):
+
+                source = self._read_memory_source(user_id, policy)
+                if source.candidates:
+                    admitted[policy] = source
+            except (OSError, ValueError):
                 logger.warning("Private memory context source could not be read")
-        return tuple(candidates)
+        # A later source read can outlast the consent used for an earlier one.
+        return self._current_memory_sources(user_id, admitted)
+
+    def _current_memory_sources(
+        self,
+        user_id: str | None,
+        admitted: dict[ContextSourcePolicy, _AdmittedMemory],
+    ) -> dict[ContextSourcePolicy, _AdmittedMemory]:
+        store = self._source_policy_store
+        if not admitted or store is None or user_id is None:
+            return {}
+        try:
+            current = set(store.list_for_user(user_id, include_household=False))
+        except (OSError, ValueError):
+            logger.warning("Private memory context consent could not be confirmed")
+            return {}
+        return {policy: candidates for policy, candidates in admitted.items() if policy in current}
+
+    def _current_memory_candidates(
+        self, user_id: str | None, admitted: dict[ContextSourcePolicy, _AdmittedMemory]
+    ) -> dict[ContextSourcePolicy, _AdmittedMemory]:
+        current = self._current_memory_sources(user_id, admitted)
+        if user_id is None:
+            return current
+        # Check structured records after procedure permission lookups. Updating
+        # values in place preserves the candidate order used to break ranking ties.
+        for policy, original in reversed(tuple(current.items())):
+            refreshed = self._read_memory_source(user_id, policy, admitted=original)
+            if refreshed.candidates:
+                current[policy] = refreshed
+            else:
+                del current[policy]
+        # Snapshot and grant reads can outlast consent for either source.
+        return self._current_memory_sources(user_id, current)
+
+    def _read_memory_source(
+        self,
+        user_id: str,
+        policy: ContextSourcePolicy,
+        *,
+        admitted: _AdmittedMemory | None = None,
+    ) -> _AdmittedMemory:
+        from rex.procedural_memory import ProcedureStoreError
+
+        store = self._source_policy_store
+
+        def can_read() -> bool:
+            return (
+                store is not None and store.get(policy.source_id, subject_user_id=user_id) == policy
+            )
+
+        try:
+            if policy.source_id == PROCEDURAL_MEMORY_SOURCE_ID:
+                records = self._procedural_memory(
+                    user_id, can_read=can_read, admitted=admitted.procedures if admitted else None
+                )
+                return self._procedure_memory_candidates(records)
+
+            def require_current_access() -> None:
+                if not can_read():
+                    raise PermissionError("structured memory consent changed")
+
+            return self._structured_memory(
+                user_id, require_current_access=require_current_access, admitted=admitted
+            )
+        except (OSError, ValueError, ProcedureStoreError):
+            logger.warning("Private memory context source could not be confirmed")
+            return _AdmittedMemory(())
 
     @staticmethod
-    def _structured_memory(user_id: str) -> tuple[MemoryCandidate, ...]:
+    def _structured_memory(
+        user_id: str,
+        *,
+        require_current_access: Callable[[], None] | None = None,
+        admitted: _AdmittedMemory | None = None,
+    ) -> _AdmittedMemory:
         from rex.memory import LongTermMemory
 
-        return ContextBuilder._structured_candidates(
-            LongTermMemory.read_context_entries(user_id=user_id)
+        records, revision = LongTermMemory.read_context_snapshot(
+            user_id=user_id,
+            require_current_access=require_current_access,
+            previous_entries=admitted.structured if admitted else (),
+            previous_revision=admitted.structured_revision if admitted else None,
+        )
+        if admitted is not None:
+            if revision != admitted.structured_revision:
+                current = {record.entry_id: record for record in records}
+                records = tuple(
+                    record
+                    for record in admitted.structured
+                    if (matching := current.get(record.entry_id)) is not None
+                    and matching.model_dump_json() == record.model_dump_json()
+                )
+            if len(records) == len(admitted.structured):
+                return admitted
+        candidates = ContextBuilder._structured_candidates(records)
+        candidate_ids = {candidate.record_id for candidate in candidates}
+        return _AdmittedMemory(
+            candidates,
+            structured=tuple(
+                record for record in records if f"structured:{record.entry_id}" in candidate_ids
+            ),
+            structured_revision=revision,
         )
 
     @staticmethod
@@ -619,16 +776,28 @@ class ContextBuilder:
 
     @staticmethod
     def _procedure_candidate(record: ProcedureRecord) -> MemoryCandidate:
+        label = "Previously verified read-only procedure name: "
         return MemoryCandidate(
             record_id=f"procedure:{record.procedure_id}",
-            text=f"Previously verified read-only procedure name: {json.dumps(record.name)}",
+            text=label + json.dumps(record.name),
             updated_at=record.last_validated_at,
             explicit=False,
             provenance=PROCEDURAL_MEMORY_SOURCE_ID,
+            ranking_text=(
+                None
+                if record.name.isascii()
+                else label + json.dumps(record.name, ensure_ascii=False)
+            ),
+        )
+
+    def _procedure_memory_candidates(self, records: tuple[ProcedureRecord, ...]) -> _AdmittedMemory:
+        return _AdmittedMemory(
+            tuple(self._procedure_candidate(record) for record in records), records
         )
 
     @staticmethod
     def _structured_candidates(records: Sequence[MemoryEntry]) -> tuple[MemoryCandidate, ...]:
+        now = datetime.now(UTC)
         candidates = []
         for entry in records:
             if not 1 <= len(entry.content) <= _MAX_STRUCTURED_MEMORY_FIELDS or any(
@@ -638,20 +807,32 @@ class ContextBuilder:
                 for key, value in entry.content.items()
             ):
                 continue
-            text = json.dumps(entry.content, ensure_ascii=True, sort_keys=True)
+            ranking_text = json.dumps(entry.content, ensure_ascii=False, sort_keys=True)
+            text = (
+                ranking_text
+                if ranking_text.isascii()
+                else json.dumps(entry.content, sort_keys=True)
+            )
             if len(text) <= _MAX_STRUCTURED_MEMORY_CHARS:
                 candidates.append(
                     MemoryCandidate(
                         record_id=f"structured:{entry.entry_id}",
                         text=text,
-                        updated_at=entry.created_at,
+                        updated_at=entry.context_recency(now=now),
                         explicit=False,
                         provenance=STRUCTURED_MEMORY_SOURCE_ID,
+                        ranking_text=ranking_text if ranking_text != text else None,
                     )
                 )
         return tuple(candidates)
 
-    def _procedural_memory(self, user_id: str) -> tuple[MemoryCandidate, ...]:
+    def _procedural_memory(
+        self,
+        user_id: str,
+        *,
+        can_read: Callable[[], bool],
+        admitted: tuple[ProcedureRecord, ...] | None = None,
+    ) -> tuple[ProcedureRecord, ...]:
         from rex.capabilities.registry import (
             get_capability_registry,
             procedure_dependency_fingerprint,
@@ -660,7 +841,17 @@ class ContextBuilder:
         from rex.procedural_memory import ProceduralMemory
 
         memory = ProceduralMemory()
-        records = memory.read_context_entries(user_id=user_id)
+
+        def read_current(
+            previous: tuple[ProcedureRecord, ...] | None,
+        ) -> tuple[ProcedureRecord, ...]:
+            current = memory.read_context_entries(user_id=user_id, can_read=can_read)
+            if previous is None:
+                return current
+            by_id = {record.procedure_id: record for record in current}
+            return tuple(record for record in previous if by_id.get(record.procedure_id) == record)
+
+        records = read_current(admitted)
         if not records:
             return ()
         registry = self._capability_registry
@@ -683,27 +874,32 @@ class ContextBuilder:
                 eligible.append((record, required))
             return eligible
 
+        def read_grants() -> set[str]:
+            try:
+                return set(get_permissions(user_id))
+            except (sqlite3.Error, OSError, ValueError):
+                logger.warning("Private procedure permissions could not be read")
+                return set()
+
         granted: set[str] = set()
         eligible = eligible_records()
         if any(required for _, required in eligible):
-            try:
-                granted = set(get_permissions(user_id))
-            except (sqlite3.Error, OSError, ValueError):
-                logger.warning("Private procedure permissions could not be read")
+            if not can_read():
+                return ()
+            granted = read_grants()
             # Permission I/O can overlap revocation, expiry, or a capability refresh.
-            current = {
-                record.procedure_id: record
-                for record in memory.read_context_entries(user_id=user_id)
-            }
-            records = tuple(
-                record for record in records if current.get(record.procedure_id) == record
-            )
+            records = read_current(records)
             eligible = eligible_records()
-        return tuple(
-            self._procedure_candidate(record)
-            for record, required in eligible
-            if granted.issuperset(required)
-        )
+            if any(required and required <= granted for _, required in eligible):
+                if not can_read():
+                    return ()
+                # A grant can also be withdrawn while the procedure snapshot is read.
+                granted.intersection_update(read_grants())
+                if not can_read():
+                    return ()
+                records = read_current(records)
+                eligible = eligible_records()
+        return tuple(record for record, required in eligible if granted.issuperset(required))
 
     def _format_user_facts_context(self, user_id: str, facts: dict[str, str]) -> str | None:
         return self._select_facts_context(user_id, facts, "")

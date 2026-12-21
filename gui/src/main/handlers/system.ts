@@ -3,11 +3,12 @@ import { join } from 'path'
 import { existsSync, readFileSync, writeFileSync } from 'fs'
 import { spawnSync } from 'child_process'
 import { getConfigDir, getRexConfigPath } from '../configStore'
-import { getCurrentVoiceState } from './voice'
+import { getCurrentVoiceUpdate } from './voice'
 
 export function registerSystemHandlers(): void {
   ipcMain.handle('rex:getStatus', () => {
-    return { ok: true, status: getCurrentVoiceState() }
+    const { state, wakeDetector } = getCurrentVoiceUpdate()
+    return { ok: true, status: state, ...(wakeDetector ? { wakeDetector } : {}) }
   })
 
   ipcMain.handle('rex:pickFolder', async (): Promise<{ ok: boolean; path?: string; error?: string }> => {
