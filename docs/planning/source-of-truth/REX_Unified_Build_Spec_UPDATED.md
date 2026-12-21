@@ -1219,6 +1219,17 @@ If Rex cannot pass its most common real-world requests, then "smart" is just a c
 7. Advanced retrieval
 8. Vision model support
 
+#### Phase 3 experiment: encrypted adaptive vocabulary
+
+Opt in locally, disabled by default. Extend feedback learning and retrieval without changing milestone priorities. Start with synthetic fixtures and a fixed vocabulary in shadow mode. No live actions. Keep learning off the voice path.
+
+- **Ownership.** Create one private dictionary per user and one shared household dictionary. Learn privately by default. Only an explicit share by the owner and household approval may publish a selected mapping. Copy no personal examples, usage history or corrections. Household changes require household authority. Support revocation.
+- **Lookup.** Retrieve only relevant entries within an authenticated session's authorized scopes. A private alias can personalize a reference such as "my office". Clarify conflicting device targets before acting. Voice similarity alone grants no access. For unknown speakers or a user switch, clear prior context and cached matches, expose no private entries and ask for identification when needed. Guests get only explicitly guest-safe terms. Recheck current device permissions independently. Never learn permissions or executable instructions.
+- **Protection before persistence.** Use established authenticated encryption with separate keys for each user and household, protected by an OS-backed keystore. Bind records to scope and version. Cover proposals, mappings, statistics, indexes, temporary stores, archives and backups from the first write. Restrict access by identity, authenticate and encrypt any authorized transport, and exclude phrases and keys from logs, telemetry and cloud prompts. No raw audio retention. If keys are missing or integrity checks fail, disable affected lookup and learning without plaintext fallback.
+- **Admission.** Two local models independently propose and challenge recurring mappings, periodically swapping roles. Test each proposal against uncompressed held-out requests, including negatives and ambiguous names. Require positive net token savings after lookup prompts and amortized review costs, positive overall benefit including retrieval and maintenance, no worse p95 latency or accuracy and zero new unsafe outcomes before candidacy. Record sample size and costs. Insufficient evidence or disagreement keeps a proposal inactive. Require repeatable shadow results before automatic activation within the original scope.
+- **Maintenance.** Cap active entries. Review declining use, corrections and regressions with both models. Quarantine harmful entries immediately. Repair and retest as new versions through every admission gate, archive dormant or seasonal mappings, or delete invalid entries under retention rules. Support disable, rollback, key rotation, recovery and user deletion without reviving revoked mappings on restore.
+- **Release evidence.** Test two users with different meanings for the same phrase, shared aliases, denied sharing, unknown speakers, session changes, poisoned proposals, stale targets, tampered records, missing keys, backup restore, deletion and log redaction. Require isolation and rollback tests plus independent review before enabling real household data.
+
 ### Phase 4: Make Rex Feel Commercial
 
 1. Polished GUI
