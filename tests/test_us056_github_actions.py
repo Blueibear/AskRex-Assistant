@@ -22,6 +22,32 @@ from rex.github_policy import (
 )
 from rex.github_service import GitHubService, Issue
 
+SYNTHETIC_COMMIT = "1" * 40  # pragma: allowlist secret -- synthetic commit identifier
+SYNTHETIC_BLOB = "2" * 40  # pragma: allowlist secret -- synthetic blob identifier
+
+
+def _commit_exchange(path: str, content: str, commit_sha: str = SYNTHETIC_COMMIT) -> list:
+    """The Contents API write response and the confirming read of the same file."""
+    written = MagicMock(status_code=200)
+    written.raise_for_status.return_value = None
+    written.json.return_value = {
+        "content": {"path": path, "sha": SYNTHETIC_BLOB},
+        "commit": {
+            "sha": commit_sha,
+            "html_url": f"https://github.com/alice/my-repo/commit/{commit_sha}",
+        },
+    }
+    read = MagicMock(status_code=200)
+    read.raise_for_status.return_value = None
+    read.json.return_value = {
+        "type": "file",
+        "path": path,
+        "sha": SYNTHETIC_BLOB,
+        "encoding": "base64",
+        "content": base64.encodebytes(content.encode()).decode(),
+    }
+    return [written, read]
+
 
 def _authorized_service() -> GitHubService:
     """A service with a synthetic GHX-01 authority (writes fail closed without one).
@@ -179,19 +205,11 @@ class TestCommitsTriggered:
         """create_commit() sends PUT request to /repos/{repo}/contents/{path}."""
         service = _authorized_service()
 
-        fake_response = MagicMock()
-        fake_response.status_code = 200
-        fake_response.json.return_value = {
-            "commit": {
-                "sha": "abc123def456",  # pragma: allowlist secret -- commit identifier fixture
-                "html_url": "https://github.com/alice/my-repo/commit/abc123def456",
-            }
-        }
-        fake_response.raise_for_status.return_value = None
-
         with (
             patch("rex.github_service.get_credential_manager") as mock_cm,
-            patch("requests.request", return_value=fake_response) as mock_req,
+            patch(
+                "requests.request", side_effect=_commit_exchange("README.md", "Hello world")
+            ) as mock_req,
             patch("rex.github_service.get_policy_engine") as mock_pe,
         ):
             mock_manager = MagicMock()
@@ -212,24 +230,22 @@ class TestCommitsTriggered:
                 branch="main",
             )
 
-        call_kwargs = mock_req.call_args[1]
-        assert call_kwargs["method"] == "PUT"
-        assert "/repos/alice/my-repo/contents/README.md" in call_kwargs["url"]
+        put, read = mock_req.call_args_list
+        assert put.kwargs["method"] == "PUT"
+        assert "/repos/alice/my-repo/contents/README.md" in put.kwargs["url"]
+        # The file is then read back on the target branch to confirm the write.
+        assert read.kwargs["method"] == "GET"
+        assert read.kwargs["params"] == {"ref": "main"}
 
     def test_create_commit_content_base64_encoded(self):
         """create_commit() base64-encodes the file content."""
         service = _authorized_service()
 
-        fake_response = MagicMock()
-        fake_response.status_code = 200
-        fake_response.json.return_value = {
-            "commit": {"sha": "deadbeef", "html_url": "https://github.com/commit/deadbeef"}
-        }
-        fake_response.raise_for_status.return_value = None
-
         with (
             patch("rex.github_service.get_credential_manager") as mock_cm,
-            patch("requests.request", return_value=fake_response) as mock_req,
+            patch(
+                "requests.request", side_effect=_commit_exchange("file.txt", "plain text")
+            ) as mock_req,
             patch("rex.github_service.get_policy_engine") as mock_pe,
         ):
             mock_manager = MagicMock()
@@ -250,7 +266,7 @@ class TestCommitsTriggered:
                 branch="main",
             )
 
-        body = mock_req.call_args[1]["json"]
+        body = mock_req.call_args_list[0].kwargs["json"]
         expected_encoded = base64.b64encode(b"plain text").decode()
         assert body["content"] == expected_encoded
 
@@ -258,19 +274,9 @@ class TestCommitsTriggered:
         """create_commit() returns dict with sha, url, and message."""
         service = _authorized_service()
 
-        fake_response = MagicMock()
-        fake_response.status_code = 200
-        fake_response.json.return_value = {
-            "commit": {
-                "sha": "sha1234",
-                "html_url": "https://github.com/alice/my-repo/commit/sha1234",
-            }
-        }
-        fake_response.raise_for_status.return_value = None
-
         with (
             patch("rex.github_service.get_credential_manager") as mock_cm,
-            patch("requests.request", return_value=fake_response),
+            patch("requests.request", side_effect=_commit_exchange("file.txt", "content here")),
             patch("rex.github_service.get_policy_engine") as mock_pe,
         ):
             mock_manager = MagicMock()
@@ -291,24 +297,19 @@ class TestCommitsTriggered:
                 branch="main",
             )
 
-        assert result["sha"] == "sha1234"
-        assert result["url"] == "https://github.com/alice/my-repo/commit/sha1234"
+        assert result["sha"] == SYNTHETIC_COMMIT
+        assert result["url"] == f"https://github.com/alice/my-repo/commit/{SYNTHETIC_COMMIT}"
         assert result["message"] == "My commit message"
 
     def test_create_commit_sends_sha_when_updating(self):
         """create_commit() includes blob sha when updating an existing file."""
         service = _authorized_service()
 
-        fake_response = MagicMock()
-        fake_response.status_code = 200
-        fake_response.json.return_value = {
-            "commit": {"sha": "newsha", "html_url": "https://github.com/commit/newsha"}
-        }
-        fake_response.raise_for_status.return_value = None
-
         with (
             patch("rex.github_service.get_credential_manager") as mock_cm,
-            patch("requests.request", return_value=fake_response) as mock_req,
+            patch(
+                "requests.request", side_effect=_commit_exchange("file.txt", "updated content")
+            ) as mock_req,
             patch("rex.github_service.get_policy_engine") as mock_pe,
         ):
             mock_manager = MagicMock()
@@ -330,7 +331,7 @@ class TestCommitsTriggered:
                 sha="existingblobsha",
             )
 
-        body = mock_req.call_args[1]["json"]
+        body = mock_req.call_args_list[0].kwargs["json"]
         assert body["sha"] == "existingblobsha"
 
 

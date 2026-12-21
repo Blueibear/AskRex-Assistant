@@ -14,12 +14,14 @@ import base64
 import hashlib
 import json
 import logging
+import re
 import subprocess
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 
@@ -46,6 +48,49 @@ class GitHubAuthorizationError(PermissionError):
     def __init__(self, decision: GitHubDecision) -> None:
         super().__init__(f"GitHub operation not authorized: {decision.reason}")
         self.decision = decision
+
+
+class GitHubWriteUnverified(RuntimeError):
+    """A create request may have reached GitHub, but nothing confirmed the result.
+
+    Raised when the request was sent but its response was lost or unusable, or
+    when an independent read of the new issue, pull request, comment or file did
+    not match the request. The item may exist. This is neither success nor
+    failure, and the request must not be retried blindly: check the repository
+    first.
+
+    ``number`` is the provider-reported issue number or comment ID when it is a
+    positive integer, otherwise ``None``.
+    """
+
+    def __init__(self, kind: str, number: object = None) -> None:
+        super().__init__(
+            f"The {kind} may exist on GitHub, but Rex could not confirm it. "
+            "Check the repository before trying again."
+        )
+        self.kind = kind
+        self.number = number if type(number) is int and number > 0 else None
+
+
+_FULL_GIT_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def _write_may_have_landed(error: BaseException | None) -> bool:
+    """Whether a failed write request could still have taken effect on GitHub.
+
+    Only a connection that was never established or a 4xx rejection proves the
+    write did not happen. A read timeout, dropped connection, 5xx response or an
+    unreadable success body leaves the outcome unknown.
+    """
+    if not isinstance(error, requests.exceptions.RequestException):
+        return False
+    if isinstance(error, requests.exceptions.ConnectTimeout):
+        return False
+    response = getattr(error, "response", None)
+    status = getattr(response, "status_code", None)
+    if isinstance(error, requests.exceptions.HTTPError) and isinstance(status, int):
+        return not 400 <= status < 500
+    return True
 
 
 @dataclass(frozen=True)
@@ -401,6 +446,203 @@ class GitHubService:
             raise ValueError("GitHub token not found")
         return token
 
+    def _send_write(
+        self,
+        kind: str,
+        method: str,
+        endpoint: str,
+        data: dict[str, Any],
+        decision: GitHubDecision | None,
+    ) -> Any:
+        """Send one write; a failure after it may have landed is unconfirmed, not failed."""
+        try:
+            return self._make_request(method, endpoint, data=data, decision=decision)
+        except RuntimeError as exc:
+            if _write_may_have_landed(exc.__cause__):
+                raise GitHubWriteUnverified(kind) from exc
+            raise
+
+    def _confirming_read(
+        self,
+        kind: str,
+        identifier: object,
+        endpoint: str,
+        decision: GitHubDecision | None,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Read a just-written object with the write's grant credential.
+
+        Any failure, or a body that is not an object, leaves the write unconfirmed.
+        """
+        try:
+            fetched = self._make_request("GET", endpoint, params=params, decision=decision)
+        except Exception as exc:
+            raise GitHubWriteUnverified(kind, identifier) from exc
+        if not isinstance(fetched, dict):
+            raise GitHubWriteUnverified(kind, identifier)
+        return fetched
+
+    def _create_and_confirm(
+        self,
+        kind: str,
+        repo: str,
+        endpoint: str,
+        web_segment: str,
+        data: dict[str, Any],
+        decision: GitHubDecision | None,
+        expected: dict[str, str],
+    ) -> dict[str, Any]:
+        """Send one create request, then confirm the new item with a separate read.
+
+        The POST response alone is the provider's claim. Success is reported only
+        when a read made with the same evaluated grant credential returns the same
+        number, the requested title (and branches for a pull request) and an
+        ``https`` web URL naming this repository and number. A request that may
+        have reached GitHub without confirmation raises
+        :class:`GitHubWriteUnverified` and is never retried here.
+        """
+        accepted = self._send_write(kind, "POST", endpoint, data, decision)
+        number = accepted.get("number") if isinstance(accepted, dict) else None
+        if type(number) is not int or number <= 0:
+            raise GitHubWriteUnverified(kind, number)
+        fetched = self._confirming_read(kind, number, f"{endpoint}/{number}", decision)
+        head = fetched.get("head")
+        base = fetched.get("base")
+        observed = {
+            "title": fetched.get("title"),
+            "head": head.get("ref") if isinstance(head, dict) else None,
+            "base": base.get("ref") if isinstance(base, dict) else None,
+        }
+        html_url = fetched.get("html_url")
+        expected_path = f"/{repo}/{web_segment}/{number}".lower()
+        if (
+            fetched.get("number") != number
+            or not isinstance(html_url, str)
+            or urlparse(html_url).scheme != "https"
+            or not urlparse(html_url).netloc
+            or urlparse(html_url).path.rstrip("/").lower() != expected_path
+            or any(observed[key] != value for key, value in expected.items())
+        ):
+            raise GitHubWriteUnverified(kind, number)
+        return fetched
+
+    def _comment_and_confirm(
+        self,
+        repo: str,
+        issue_number: int,
+        endpoint: str,
+        data: dict[str, Any],
+        decision: GitHubDecision | None,
+    ) -> dict[str, Any]:
+        """Post a comment, then confirm it by reading the comment back by ID.
+
+        Confirmed only when the read returns the same ID and exact body, an API
+        ``issue_url`` for this repository and issue, and an ``https`` web URL for
+        this repository's issue or pull request page.
+        """
+        accepted = self._send_write("comment", "POST", endpoint, data, decision)
+        comment_id = accepted.get("id") if isinstance(accepted, dict) else None
+        if type(comment_id) is not int or comment_id <= 0:
+            raise GitHubWriteUnverified("comment", comment_id)
+        fetched = self._confirming_read(
+            "comment", comment_id, f"/repos/{repo}/issues/comments/{comment_id}", decision
+        )
+        issue_url = fetched.get("issue_url")
+        html_url = fetched.get("html_url")
+        issue_path = f"/repos/{repo}/issues/{issue_number}".lower()
+        page_paths = {
+            f"/{repo}/issues/{issue_number}".lower(),
+            f"/{repo}/pull/{issue_number}".lower(),
+        }
+        if (
+            fetched.get("id") != comment_id
+            or fetched.get("body") != data["body"]
+            or not isinstance(issue_url, str)
+            or not urlparse(issue_url).path.rstrip("/").lower().endswith(issue_path)
+            or not isinstance(html_url, str)
+            or urlparse(html_url).scheme != "https"
+            or not urlparse(html_url).netloc
+            or urlparse(html_url).path.rstrip("/").lower() not in page_paths
+            or not isinstance(fetched.get("created_at"), str)
+        ):
+            raise GitHubWriteUnverified("comment", comment_id)
+        return {"id": comment_id, "url": html_url, "created_at": fetched["created_at"]}
+
+    def _commit_and_confirm(
+        self,
+        repo: str,
+        path: str,
+        branch: str,
+        content: str,
+        endpoint: str,
+        payload: dict[str, Any],
+        decision: GitHubDecision | None,
+    ) -> dict[str, Any]:
+        """Write a file through the Contents API, then read the file on the branch.
+
+        Confirmed only when the response names a full commit SHA with an ``https``
+        commit page for this repository, and a separate read of the path at
+        ``branch`` returns a file whose blob SHA matches the write and whose bytes
+        equal the requested content.
+        """
+        accepted = self._send_write("commit", "PUT", endpoint, payload, decision)
+        commit = accepted.get("commit") if isinstance(accepted, dict) else None
+        written = accepted.get("content") if isinstance(accepted, dict) else None
+        commit_sha = commit.get("sha") if isinstance(commit, dict) else None
+        commit_url = commit.get("html_url") if isinstance(commit, dict) else None
+        blob_sha = written.get("sha") if isinstance(written, dict) else None
+        if (
+            not isinstance(commit_sha, str)
+            or not _FULL_GIT_SHA.fullmatch(commit_sha)
+            or not isinstance(blob_sha, str)
+            or not _FULL_GIT_SHA.fullmatch(blob_sha)
+            or not isinstance(commit_url, str)
+            or urlparse(commit_url).scheme != "https"
+            or not urlparse(commit_url).netloc
+            or urlparse(commit_url).path.rstrip("/").lower()
+            != f"/{repo}/commit/{commit_sha}".lower()
+        ):
+            raise GitHubWriteUnverified("commit")
+        fetched = self._confirming_read("commit", None, endpoint, decision, params={"ref": branch})
+        encoded = fetched.get("content")
+        try:
+            observed = (
+                base64.b64decode("".join(encoded.split()), validate=True)
+                if isinstance(encoded, str) and fetched.get("encoding") == "base64"
+                else None
+            )
+        except ValueError:
+            observed = None
+        if (
+            fetched.get("type") != "file"
+            or fetched.get("path") != path
+            or fetched.get("sha") != blob_sha
+            or observed != content.encode()
+        ):
+            raise GitHubWriteUnverified("commit")
+        return {"sha": commit_sha, "url": commit_url}
+
+    def _log_unverified(
+        self,
+        action_id: str,
+        tool: str,
+        call_args: dict[str, Any],
+        start_time: datetime,
+        error: GitHubWriteUnverified,
+    ) -> None:
+        """Audit a write whose effect is unknown; the same call arguments as its success log."""
+        self._audit_logger.log(
+            LogEntry(
+                action_id=action_id,
+                tool=tool,
+                tool_call_args=call_args,
+                policy_decision="allowed",
+                tool_result={"outcome": "attempted_unverified", "number": error.number},
+                error="created_unverified",
+                duration_ms=int((datetime.now() - start_time).total_seconds() * 1000),
+            )
+        )
+
     def _make_request(
         self,
         method: str,
@@ -420,7 +662,9 @@ class GitHubService:
             params: Query parameters
             decision: For writes, the allowed GHX-01 decision from
                 :meth:`authorize`.  A write without one is refused, and the
-                token used is the evaluated grant's credential reference.
+                token used is the evaluated grant's credential reference.  A
+                read given a decision (the read-back after a write) uses that
+                same grant credential; a decision that is not allowed is refused.
 
         Returns:
             Response JSON data
@@ -433,17 +677,18 @@ class GitHubService:
             return {"message": "Mock data not found"}
 
         is_write = method.upper() != "GET"
-        if is_write and (decision is None or not decision.allowed or not decision.credential_ref):
+        if decision is not None and not (decision.allowed and decision.credential_ref):
+            raise GitHubAuthorizationError(decision)
+        if is_write and decision is None:
             raise GitHubAuthorizationError(
-                decision
-                or GitHubDecision(
+                GitHubDecision(
                     Decision.DENY, "write_without_authorization", GitHubOperation.READ, None
                 )
             )
         token = (
             self._get_token(decision.credential_ref)
-            if is_write and decision
-            else (self._get_token())
+            if decision is not None and decision.credential_ref
+            else self._get_token()
         )
         url = f"{self.api_base}{endpoint}"
 
@@ -695,18 +940,24 @@ class GitHubService:
             if labels:
                 data["labels"] = labels  # type: ignore[assignment]
 
-            response = self._make_request("POST", endpoint, data=data, decision=authorization)
-
-            issue = Issue(
-                number=response["number"],
-                title=response["title"],
-                state=response["state"],
-                url=response["html_url"],
-                author=response["user"]["login"],
-                created_at=response["created_at"],
-                updated_at=response["updated_at"],
-                labels=[label["name"] for label in response.get("labels", [])],
+            response = self._create_and_confirm(
+                "issue", repo, endpoint, "issues", data, authorization, {"title": title}
             )
+
+            try:
+                issue = Issue(
+                    number=response["number"],
+                    title=response["title"],
+                    state=response["state"],
+                    url=response["html_url"],
+                    author=response["user"]["login"],
+                    created_at=response["created_at"],
+                    updated_at=response["updated_at"],
+                    labels=[label["name"] for label in response.get("labels", [])],
+                )
+            except (KeyError, TypeError, AttributeError) as exc:
+                # The issue exists; only its description is unusable. Never "failed".
+                raise GitHubWriteUnverified("issue", response.get("number")) from exc
 
             duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
 
@@ -725,6 +976,11 @@ class GitHubService:
 
             return issue
 
+        except GitHubWriteUnverified as e:
+            self._log_unverified(
+                action_id, "github_create_issue", {"repo": repo, "title": title}, start_time, e
+            )
+            raise
         except Exception as e:
             duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
             error_msg = f"Failed to create issue: {str(e)}"
@@ -792,13 +1048,7 @@ class GitHubService:
             endpoint = spec.endpoint
             data = {"body": comment}
 
-            response = self._make_request("POST", endpoint, data=data, decision=authorization)
-
-            result = {
-                "id": response["id"],
-                "url": response["html_url"],
-                "created_at": response["created_at"],
-            }
+            result = self._comment_and_confirm(repo, issue_number, endpoint, data, authorization)
 
             duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
 
@@ -817,6 +1067,15 @@ class GitHubService:
 
             return result
 
+        except GitHubWriteUnverified as e:
+            self._log_unverified(
+                action_id,
+                "github_comment_issue",
+                {"repo": repo, "issue_number": issue_number},
+                start_time,
+                e,
+            )
+            raise
         except Exception as e:
             duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
             error_msg = f"Failed to comment: {str(e)}"
@@ -894,19 +1153,31 @@ class GitHubService:
                 "base": base_branch,
             }
 
-            response = self._make_request("POST", endpoint, data=data, decision=authorization)
-
-            pr = PullRequest(
-                number=response["number"],
-                title=response["title"],
-                state=response["state"],
-                url=response["html_url"],
-                author=response["user"]["login"],
-                head_branch=response["head"]["ref"],
-                base_branch=response["base"]["ref"],
-                created_at=response["created_at"],
-                updated_at=response["updated_at"],
+            response = self._create_and_confirm(
+                "pull request",
+                repo,
+                endpoint,
+                "pull",
+                data,
+                authorization,
+                {"title": title, "head": head_branch, "base": base_branch},
             )
+
+            try:
+                pr = PullRequest(
+                    number=response["number"],
+                    title=response["title"],
+                    state=response["state"],
+                    url=response["html_url"],
+                    author=response["user"]["login"],
+                    head_branch=response["head"]["ref"],
+                    base_branch=response["base"]["ref"],
+                    created_at=response["created_at"],
+                    updated_at=response["updated_at"],
+                )
+            except (KeyError, TypeError, AttributeError) as exc:
+                # The pull request exists; only its description is unusable.
+                raise GitHubWriteUnverified("pull request", response.get("number")) from exc
 
             duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
 
@@ -925,6 +1196,11 @@ class GitHubService:
 
             return pr
 
+        except GitHubWriteUnverified as e:
+            self._log_unverified(
+                action_id, "github_create_pr", {"repo": repo, "title": title}, start_time, e
+            )
+            raise
         except Exception as e:
             duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
             error_msg = f"Failed to create PR: {str(e)}"
@@ -1080,11 +1356,13 @@ class GitHubService:
             if sha:
                 payload["sha"] = sha
 
-            response = self._make_request("PUT", endpoint, data=payload, decision=authorization)
+            confirmed = self._commit_and_confirm(
+                repo, path, branch, content, endpoint, payload, authorization
+            )
 
             result: dict[str, Any] = {
-                "sha": response.get("commit", {}).get("sha", ""),
-                "url": response.get("commit", {}).get("html_url", ""),
+                "sha": confirmed["sha"],
+                "url": confirmed["url"],
                 "message": message,
             }
 
@@ -1104,6 +1382,15 @@ class GitHubService:
 
             return result
 
+        except GitHubWriteUnverified as e:
+            self._log_unverified(
+                action_id,
+                "github_create_commit",
+                {"repo": repo, "path": path, "branch": branch},
+                start_time,
+                e,
+            )
+            raise
         except Exception as e:
             duration_ms = int((datetime.now() - start_time).total_seconds() * 1000)
             error_msg = f"Failed to create commit: {str(e)}"

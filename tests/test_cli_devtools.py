@@ -244,6 +244,52 @@ def json_text(value) -> str:
     return json.dumps(value)
 
 
+class TestGitHubUnconfirmedCreateCLI:
+    """An unconfirmed create is reported as such, never as created or as an error."""
+
+    def test_unconfirmed_issue_exits_three(self, capsys):
+        from rex.github_service import GitHubWriteUnverified
+
+        service = Mock()
+        service.create_issue.side_effect = GitHubWriteUnverified("issue", 7)
+        args = argparse.Namespace(
+            gh_command="issue-create",
+            repo="example-owner/sample",
+            title="t",
+            body="b",
+            labels=None,
+            dry_run=False,
+            verbose=False,
+        )
+        with patch("rex.cli.get_github_service", return_value=service):
+            code = cmd_gh(args)
+        out = capsys.readouterr().out
+        assert code == 3
+        assert out.startswith("Unconfirmed:")
+        assert "created" not in out.lower()
+        assert "Error" not in out
+
+    def test_unconfirmed_pull_request_exits_three(self, capsys):
+        from rex.github_service import GitHubWriteUnverified
+
+        service = Mock()
+        service.create_pr.side_effect = GitHubWriteUnverified("pull request")
+        args = argparse.Namespace(
+            gh_command="pr-create",
+            repo="example-owner/sample",
+            head="feature",
+            base="main",
+            title="t",
+            body="b",
+            dry_run=False,
+            verbose=False,
+        )
+        with patch("rex.cli.get_github_service", return_value=service):
+            code = cmd_gh(args)
+        assert code == 3
+        assert "Check the repository" in capsys.readouterr().out
+
+
 class TestCodeCLI:
     """Tests for code CLI commands."""
 
