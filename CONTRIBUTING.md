@@ -1,30 +1,26 @@
 # Contributing to AskRex Assistant
 
-Thanks for your interest in contributing to AskRex Assistant.
-
-AskRex is a source-available, local-first AI assistant focused on voice control, Home Assistant integration, smart home automation, local/cloud LLM support, and privacy-friendly personal assistant features.
-
-The project is still early, so documentation, testing, cleanup, UX improvements, bug reports, and small fixes are all useful.
+AskRex is a source-available, local-first voice assistant. You can help by testing the Windows app, improving setup instructions, or contributing code.
 
 ## Good places to start
 
-If you are new to the project, start with issues labeled:
+**Try a first task without installing AskRex.** Read the [Windows quickstart](README.windows.md). Pick one step that could confuse a new user. Share the step and a clearer version in the [welcome discussion](https://github.com/Blueibear/AskRex-Assistant/discussions/244).
 
-- `good first issue`
-- `help wanted`
-- `documentation`
+- **Choose a task.** Browse [good first issues](https://github.com/Blueibear/AskRex-Assistant/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22), [help wanted](https://github.com/Blueibear/AskRex-Assistant/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22help%20wanted%22), or [documentation](https://github.com/Blueibear/AskRex-Assistant/issues?q=is%3Aissue%20is%3Aopen%20label%3Adocumentation). If those lists are empty, check the [open issues](https://github.com/Blueibear/AskRex-Assistant/issues) or suggest a task in [Discussions](https://github.com/Blueibear/AskRex-Assistant/discussions).
+- **Share feedback.** Search existing issues first, then [report a bug](https://github.com/Blueibear/AskRex-Assistant/issues/new?template=bug_report.md) or [suggest a feature](https://github.com/Blueibear/AskRex-Assistant/issues/new?template=feature_request.md).
+- **Report a security concern privately.** Follow the [security policy](SECURITY.md#reporting-a-vulnerability) before sharing any details.
 
-You can also open a GitHub Discussion if you are not sure where to begin.
+Issues and discussions are public. Use sample data. Remove credentials, private URLs, personal details, voice recordings, and chat history from anything you post.
 
 ## Contribution rights
 
-Contributions from individuals and commercial organizations are welcome. For new original contributions after the licensing transition, review the [contributor permission](docs/LICENSING.md#contributor-permission) and explicitly confirm it in your pull request before merge. Preserve all third-party terms and notices. The maintainer must verify the rights grant; existing MIT grants are unaffected.
+Contributions from individuals and commercial organizations are welcome. For new original contributions after the licensing transition, review the [contributor permission](docs/LICENSING.md#contributor-permission) and explicitly confirm it in your pull request before merge. Preserve all third-party terms and notices. The maintainer must verify the rights grant. Existing MIT grants are unaffected.
 
 ## First-time contributor checklist
 
-New to the project? Follow these steps from fork to pull request. Each step links to the section below with more detail.
+Follow these steps to submit a change to the repository.
 
-1. **Fork the repository.** On GitHub, click **Fork** at the top right of the [AskRex Assistant repo](https://github.com/Blueibear/AskRex-Assistant) to create a copy under your account, then clone your fork locally:
+1. **Fork the repository.** Click **Fork** on the [AskRex Assistant repo](https://github.com/Blueibear/AskRex-Assistant). Replace `<your-username>` with your GitHub username and clone your fork.
 
    ```bash
    git clone https://github.com/<your-username>/AskRex-Assistant.git
@@ -39,17 +35,19 @@ New to the project? Follow these steps from fork to pull request. Each step link
    git checkout -b docs/short-description
    ```
 
-3. **Install dependencies.** AskRex targets Python 3.11. Create a virtual environment and install the project, plus the dev tools used by tests and linters. See the [Quick Start in the README](README.md#quick-start) for full setup options (CPU/GPU stacks, GUI, voice).
+3. **Install dependencies.** AskRex targets Python 3.11. On Windows, follow the [PowerShell install steps](README.windows.md#install) from the root of your fork, skipping the first two commands. With the virtual environment active, run `python -m pip install -r requirements-dev.txt`. See [Getting Started](README.md#getting-started) for desktop and voice setup.
+
+   On macOS or Linux, run these commands from your fork.
 
    ```bash
    python3.11 -m venv .venv
-   source .venv/bin/activate   # Windows PowerShell: .\.venv\Scripts\Activate.ps1
+   source .venv/bin/activate
    python -m pip install --upgrade pip setuptools wheel
    pip install .
    pip install -r requirements-dev.txt
    ```
 
-4. **Run basic checks.** Make sure the test suite, linters, and the built-in health check pass before opening a PR:
+4. **Run basic checks.** Make sure the test suite, linters, and the built-in health check pass before opening a PR.
 
    ```bash
    pytest -q
@@ -58,29 +56,23 @@ New to the project? Follow these steps from fork to pull request. Each step link
    python -m rex doctor
    ```
 
-5. **Commit your changes.** Use [Conventional Commits](#commit-message-format) (for example `docs: clarify install steps`). Push the branch to your fork:
+5. **Commit your changes.** Use [Conventional Commits](#commit-message-format) (for example `docs: clarify install steps`). Push the branch to your fork.
 
    ```bash
    git push -u origin docs/short-description
    ```
 
-6. **Open a pull request against `master`.** From your fork on GitHub, click **Compare & pull request**. Target the `master` branch of `Blueibear/AskRex-Assistant`. The PR template will guide you; see also the [Pull request checklist](#pull-request-checklist) below.
+6. **Open a pull request against `master`.** From your fork on GitHub, click **Compare & pull request**. Target the `master` branch of `Blueibear/AskRex-Assistant`. Complete the PR template and review the [pull request checklist](#pull-request-checklist).
 
 ### What to include in the PR description
 
-The PR template covers most of this, but at a minimum your description should have:
-
-- **Summary** — one or two sentences explaining what the change does.
-- **Type** — feat, fix, docs, refactor, perf, or chore.
-- **Verification** — which checks you ran (for example `pytest -q`, `ruff check`, `black --check`).
-- **How you tested it** — manual steps, sample commands, or screenshots if the change is user-facing.
-- **Related issue** — link to the issue this PR closes, if any (for example `Closes #123`).
-
-If you get stuck on any step, open a GitHub Discussion — questions are welcome.
+- Summarize the change in one or two sentences.
+- Identify the type of change, such as `feat`, `fix`, `docs`, `refactor`, `test`, `perf`, or `chore`.
+- List the checks you ran and their results.
+- For user-facing changes, include manual steps, sample commands, or redacted screenshots.
+- Link the related issue if applicable (for example `Closes #123`).
 
 ## Ways to contribute
-
-Useful contributions include:
 
 - Improving setup documentation
 - Testing the install process on Windows, macOS, or Linux
@@ -94,8 +86,6 @@ Useful contributions include:
 - Improving accessibility and beginner usability
 
 ## Before opening a pull request
-
-Please try to:
 
 1. Check whether an issue already exists for the change.
 2. Keep the pull request focused on one improvement.
@@ -119,19 +109,19 @@ Do not merge directly to `master`. Always open a pull request so CI runs first. 
 
 All commits must follow the Conventional Commits specification.
 
-Format:
+### Format
 
 ```text
 <type>[(<scope>)]: <short description>
 ```
 
-Allowed types:
+### Allowed types
 
 ```text
 feat | fix | test | docs | refactor | chore | perf | ci
 ```
 
-Examples:
+### Examples
 
 ```text
 feat: add wake-word sensitivity setting
@@ -144,14 +134,14 @@ docs: update installation instructions
 
 A `commit-msg` hook is included in `.githooks/` to enforce the commit format locally before commits are recorded.
 
-For formatting and linting hooks, install `pre-commit` and register the default Git hooks:
+For formatting and linting hooks, install `pre-commit` and register the default Git hooks.
 
 ```bash
 pip install pre-commit
 pre-commit install
 ```
 
-Install the Conventional Commits `commit-msg` hook separately with:
+Install the Conventional Commits `commit-msg` hook separately in Bash.
 
 ```bash
 cp .githooks/commit-msg .git/hooks/commit-msg
@@ -161,8 +151,6 @@ chmod +x .git/hooks/commit-msg
 After installation, any commit message that does not match the Conventional Commits pattern will be rejected with a clear error.
 
 ## Pull request checklist
-
-Before submitting a pull request, please confirm:
 
 - The change is focused and easy to review.
 - Documentation was updated if needed.
@@ -180,10 +168,8 @@ Please keep changes readable, practical, and well-scoped. Avoid large rewrites u
 
 Do not commit secrets, API keys, tokens, passwords, local configuration files, or private URLs.
 
-If you find a security issue, please do not open a public issue with exploit details. Start a private conversation with the maintainer instead.
+If you suspect a vulnerability, [report it privately](SECURITY.md#reporting-a-vulnerability). Do not post exploit details in public issues or discussions.
 
 ## Questions
 
-If you are interested in helping but are not sure where to start, open a GitHub Discussion and ask.
-
-Maintainer: @Blueibear
+Ask a question in [GitHub Discussions](https://github.com/Blueibear/AskRex-Assistant/discussions). [@Blueibear](https://github.com/Blueibear) maintains AskRex.
