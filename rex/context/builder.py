@@ -247,6 +247,26 @@ class ContextBuilder:
             history = []
             followups = None
         budget = model_budget or self.resolve_budget(voice_mode=voice_mode)
+        if (
+            voice_mode
+            and agent is None
+            and not tool_context
+            and not budget.fixed_overhead_tokens
+            and getattr(self._settings, "voice_local_streaming", False) is True
+        ):
+            from rex.llm_client import local_voice_target
+            from rex.response.conversational import is_routine_voice_request
+
+            if is_routine_voice_request(user_message) and local_voice_target(
+                budget.provider, budget.model, getattr(self._settings, "openai_base_url", None)
+            ):
+                # Include the instruction in both prompt formats before counting tokens.
+                system_prompt += (
+                    "\n\nAnswer only the current question. For simple spoken answers use one "
+                    "short sentence. For simple arithmetic give only the full equation in "
+                    "plain text with digits and spaces around operators. Do not repeat the result. "
+                    "Ask which room only for an ambiguous device command."
+                )
 
         def assemble(
             profile: str | None, facts: str | None, follow: str | None, turns: list

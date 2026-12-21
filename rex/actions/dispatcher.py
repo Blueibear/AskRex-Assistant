@@ -29,7 +29,11 @@ from rex.evidence import (
 from rex.latency import LatencyTrace
 from rex.openclaw.tool_executor import record_text_tool_observations
 from rex.response.canonical_time import render_time_answer
-from rex.response.conversational import LOCAL_AUTHORITATIVE_TEXT_TOOLS, classify_non_factual_request
+from rex.response.conversational import (
+    LOCAL_AUTHORITATIVE_TEXT_TOOLS,
+    classify_non_factual_request,
+    is_routine_voice_request,
+)
 from rex.runtime.cancellation import await_with_cancellation, current_turn_cancellation
 from rex.runtime.events import EventKind, TurnEventStream
 from rex.runtime.invocation import current_turn_invocation
@@ -954,7 +958,20 @@ class ActionDispatcher:
             )
             try:
                 try:
-                    completion = await run_blocking(lambda: self._llm.generate(messages=messages))
+                    options: dict[str, bool] = {}
+                    config = getattr(self._llm, "config", None) if voice_mode else None
+                    if (
+                        getattr(config, "voice_local_streaming", False) is True
+                        and not mobile_action_context_active()
+                        and not live_info_requested
+                        and not _tool_candidates_found
+                        and not _tool_context
+                        and is_routine_voice_request(transcript)
+                    ):
+                        options["routine_voice"] = True
+                    completion = await run_blocking(
+                        lambda: self._llm.generate(messages=messages, **options)
+                    )
                 except TypeError:
                     completion = await run_blocking(lambda: self._llm.generate(prompt))
             finally:

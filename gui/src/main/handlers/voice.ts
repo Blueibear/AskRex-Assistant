@@ -168,7 +168,8 @@ function handleVoiceTranscriptEvent(
   }
   appendElectronLog('INFO', 'GUI voice bridge transcript event', {
     event: 'voice_bridge_transcript',
-    ...transcript,
+    role: transcript.role === 'user' || transcript.role === 'rex' ? transcript.role : 'unknown',
+    text_chars: typeof transcript.text === 'string' ? transcript.text.length : 0,
     pid: context.process.pid
   })
   broadcastVoiceEvent('rex:voiceTranscript', transcript)

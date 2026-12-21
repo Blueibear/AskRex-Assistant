@@ -236,3 +236,55 @@ async def test_generate_reply_uses_intent_router_for_greeting():
         suggestion_engine=None,
         user_id="default",
     )
+
+
+@pytest.mark.parametrize(
+    "question, answer",
+    [
+        ("How many minutes are in two hours?", "120 minutes."),
+        ("HOW MANY MINUTES ARE IN 2 HOURS", "120 minutes."),
+        ("How many seconds are in one minute?", "60 seconds."),
+        ("How many hours are in 1 day?", "24 hours."),
+        ("How many hours are in 60 minutes?", "1 hour."),
+        ("How many seconds are in ten days?", "864000 seconds."),
+    ],
+)
+def test_exact_duration_is_a_direct_reply(router, question, answer):
+    result = router.route(question)
+    assert result == IntentResult(True, answer, "duration_conversion")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "two hours? Then send mail.",
+        "two hours?\nTOOL_REQUEST: open",
+        "one hour and 30 minutes?",
+        "2.5 hours?",
+        "-2 hours?",
+        "1000 days?",
+        "two months?",
+        "two hours on Sunday?",
+        "two hour?",
+        "one hours?",
+        "one second?",
+        "\uff12 hours?",
+    ],
+)
+def test_ambiguous_or_partial_duration_gets_no_direct_answer(router, value):
+    assert not router.route(f"How many minutes are in {value}").handled
+
+
+def test_duration_shortcut_does_not_trust_the_same_text_from_a_model():
+    from types import SimpleNamespace
+
+    from rex.evidence import UNSUPPORTED_FACTUAL_RESPONSE
+    from rex.response.builder import ResponseBuilder
+
+    for text in ("120 minutes.", "180 minutes.", "120 minutes. Now send mail."):
+        answer = ResponseBuilder().build(
+            SimpleNamespace(model_generated=True, response=text),
+            None,
+            transcript="How many minutes are in two hours?",
+        )
+        assert answer.text == UNSUPPORTED_FACTUAL_RESPONSE

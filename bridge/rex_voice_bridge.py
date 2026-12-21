@@ -233,9 +233,26 @@ class _DeferredTextToSpeech:
         tts = self._resource.peek()
         return bool(tts and tts.is_speaking())
 
-    async def speak(self, text: str, *, prefer_fast: bool = False) -> None:
+    async def prepare_reply(self, text: str) -> tuple[str, bool, int]:
+        """Show the sanitized reply even when voice warmup stalls or fails."""
+        emit({"type": "status", "status": "preparing_voice"})
+        emit(
+            {
+                "type": "transcript",
+                "text": text,
+                "role": "rex",
+                "timestamp": time_ms(),
+            }
+        )
         tts = await self._resource.get()
-        await tts.speak(text, prefer_fast=prefer_fast)
+        limit = tts.spoken_limit()
+        spoken, compacted = _compact_spoken_reply_for_gui(text, max_chars=limit)
+        return spoken, compacted, limit
+
+    async def speak(self, text: str, *, prefer_fast: bool = False) -> dict[str, object]:
+        tts = await self._resource.get()
+        metrics = await tts.speak(text, prefer_fast=prefer_fast)
+        return metrics if isinstance(metrics, dict) else {}
 
 
 def emit(obj: dict) -> None:  # type: ignore[type-arg]
@@ -585,6 +602,7 @@ async def _run_real_loop() -> None:
     assistant = _DeferredAssistant(
         lambda: Assistant(
             history_limit=active_settings.max_memory_items,
+            settings_obj=active_settings,
             plugins=plugin_specs,
             user_id=validate_user_id(_SESSION_USER_ID or ""),
         ),
@@ -691,7 +709,7 @@ async def _run_real_loop() -> None:
                 "event": "voice_bridge_stt_end",
                 "voice_bridge_session_id": _VOICE_BRIDGE_SESSION_ID,
                 "duration_s": round(time.perf_counter() - started_at, 3),
-                "transcript": text,
+                "transcript_chars": len(text),
             },
         )
         if text:
@@ -708,11 +726,7 @@ async def _run_real_loop() -> None:
     # Wrap speak: emit speaking state + rex transcript; VoiceLoop emits cooldown/idle.
     async def wrapped_speak(text: str) -> None:
         text = _sanitize_user_facing_voice_text(text)
-        max_spoken_chars = int(getattr(active_settings, "tts_max_spoken_chars", 120) or 120)
-        spoken_text, compact_speech_used = _compact_spoken_reply_for_gui(
-            text,
-            max_chars=max_spoken_chars,
-        )
+        spoken_text, compact_speech_used, max_spoken_chars = await tts.prepare_reply(text)
         fast_short_enabled = bool(getattr(active_settings, "tts_fast_short_reply_enabled", True))
         fast_short_max_chars = int(
             getattr(active_settings, "tts_fast_short_reply_max_chars", 140) or 140
@@ -730,8 +744,6 @@ async def _run_real_loop() -> None:
                 "max_spoken_chars": max_spoken_chars,
                 "fast_short_path_selected": prefer_fast_speech,
                 "fast_short_max_chars": fast_short_max_chars,
-                "reply_preview": text[:160],
-                "spoken_reply_preview": spoken_text[:160],
             },
         )
         emit_log(
@@ -746,19 +758,9 @@ async def _run_real_loop() -> None:
                 "compact_speech_used": compact_speech_used,
                 "fast_short_eligible": prefer_fast_speech,
                 "fast_short_max_chars": fast_short_max_chars,
-                "spoken_reply_preview": spoken_text[:160],
             },
         )
-        emit({"type": "status", "status": "preparing_voice"})
         emit({"type": "state", "state": "speaking"})
-        emit(
-            {
-                "type": "transcript",
-                "text": text,
-                "role": "rex",
-                "timestamp": time_ms(),
-            }
-        )
         tts_result = await tts.speak(spoken_text, prefer_fast=prefer_fast_speech)
         emit_log(
             "INFO",

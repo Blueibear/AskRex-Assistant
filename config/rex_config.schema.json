@@ -161,6 +161,16 @@
           "description": "Device for STT model (cpu, cuda)",
           "default": "cpu"
         },
+        "voice_local_streaming": {
+          "type": "boolean",
+          "description": "Stream XTTS to a selected local output and optimize routine local GPT-OSS voice replies.",
+          "default": false
+        },
+        "tts_max_spoken_chars": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Speech compaction threshold, not a strict cap. Omit to use 165 for direct local XTTS streaming or 120 otherwise."
+        },
         "tts_provider": {
           "type": "string",
           "description": "TTS provider (xtts, edge, piper, pyttsx3)",

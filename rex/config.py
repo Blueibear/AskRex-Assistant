@@ -534,6 +534,8 @@ class AppConfig:
     tts_provider: str = "xtts"
     tts_voice: Optional[str] = None
     tts_speed: float = 1.08
+    voice_local_streaming: bool = False
+    tts_max_spoken_chars: Optional[int] = None
     tts_fast_short_reply_enabled: bool = True
     tts_fast_short_reply_max_chars: int = 140
 
@@ -1406,6 +1408,12 @@ def build_app_config(json_config: dict) -> AppConfig:
     # configured env var name can resolve the vault-backed API key below.
     speech_cfg = _parse_speech_config(json_config.get("speech"))
 
+    spoken_limit = _get_nested(json_config, "models.tts_max_spoken_chars")
+    if spoken_limit is not None and (
+        isinstance(spoken_limit, bool) or not isinstance(spoken_limit, int) or spoken_limit < 1
+    ):
+        raise ConfigurationError("models.tts_max_spoken_chars must be a positive integer")
+
     # Build config from JSON config + vault-backed secrets
     config = AppConfig(
         # Wake word settings from JSON (canonical key: wakeword)
@@ -1471,6 +1479,9 @@ def build_app_config(json_config: dict) -> AppConfig:
         tts_provider=_get_nested(json_config, "models.tts_provider", "xtts"),
         tts_voice=_get_nested(json_config, "models.tts_voice"),
         tts_speed=_coerce_float(json_config, "models.tts_speed", 1.08),
+        voice_local_streaming=_get_nested(json_config, "models.voice_local_streaming", False)
+        is True,
+        tts_max_spoken_chars=spoken_limit,
         tts_fast_short_reply_enabled=bool(
             _get_nested(json_config, "models.tts_fast_short_reply_enabled", True)
         ),
@@ -1652,7 +1663,7 @@ def load_config(
     if not reload and json_config is None:
         config_module = sys.modules.get("config")
         if config_module is not None:
-            cached = getattr(config_module, "_cached_config", None)
+            cached: AppConfig | None = getattr(config_module, "_cached_config", None)
             if cached is not None:
                 _cached_config = cached
                 return _cached_config

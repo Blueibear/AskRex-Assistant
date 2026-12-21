@@ -63,11 +63,20 @@ def _assistant(monkeypatch) -> assistant_module.Assistant:
             return llm
 
     monkeypatch.setattr(assistant_module, "LanguageModel", _Factory)
-    monkeypatch.setattr(ModelRouter, "_fetch_ollama_models", lambda self: None)
+
+    # A fixed model list needs no timer. A live refresh would outlast the fixture.
+    class _BenchmarkRouter(ModelRouter):
+        def _fetch_ollama_models(self) -> None:
+            self._available_ollama_models = {"bench-model"}
+
+        def _start_refresh_thread(self) -> None:
+            pass
+
+    monkeypatch.setattr(assistant_module, "ModelRouter", _BenchmarkRouter)
     assistant = assistant_module.Assistant(
         settings_obj=_Settings(), transcripts_dir="transcripts", user_id="benchmark"
     )
-    assistant._router._available_ollama_models = {"bench-model"}
+    assert assistant._router._refresh_thread is None
     assistant._tool_dispatcher = None
     assistant._ha_bridge = None
     assistant._shopping_list_handler = None

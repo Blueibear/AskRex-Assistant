@@ -19,6 +19,33 @@ logger = logging.getLogger(__name__)
 # Regex constants (moved from rex.assistant)
 # ---------------------------------------------------------------------------
 
+_DURATION_QUESTION = re.compile(
+    r"how many (seconds|minutes|hours) are in "
+    r"([1-9][0-9]{0,2}|one|two|three|four|five|six|seven|eight|nine|ten) "
+    r"(seconds?|minutes?|hours?|days?)[.?!]?",
+    re.ASCII | re.IGNORECASE,
+)
+_DURATION_SECONDS = {"second": 1, "minute": 60, "hour": 3600, "day": 86400}
+_DURATION_WORDS = "one two three four five six seven eight nine ten".split()
+
+
+def _duration_answer(text: str) -> str | None:
+    """Compute exact fixed durations locally. Never accept a model-supplied value."""
+    match = _DURATION_QUESTION.fullmatch(text)
+    if not match:
+        return None
+    target, number, source = (part.lower() for part in match.groups())
+    count = int(number) if number.isdigit() else _DURATION_WORDS.index(number) + 1
+    if source.endswith("s") != (count != 1):
+        return None
+    amount, remainder = divmod(
+        count * _DURATION_SECONDS[source.removesuffix("s")], _DURATION_SECONDS[target[:-1]]
+    )
+    if remainder:
+        return None
+    return f"{amount} {target if amount != 1 else target[:-1]}."
+
+
 _DIRECT_TIME_PATTERNS = (
     re.compile(r"\bwhat\s+time\s+is\s+it\b", re.IGNORECASE),
     re.compile(r"\bwhat(?:'s| is)\s+(?:the\s+)?time\b", re.IGNORECASE),
@@ -227,6 +254,10 @@ class IntentRouter:
                     )
                 except Exception as exc:
                     logger.debug("suggestion handle_dismiss failed: %s", exc)
+
+        duration = _duration_answer(text)
+        if duration is not None:
+            return IntentResult(handled=True, response=duration, intent_type="duration_conversion")
 
         resp = self._try_time(text)
         if resp is not None:

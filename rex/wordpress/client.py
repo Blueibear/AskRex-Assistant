@@ -159,7 +159,7 @@ class WordPressClient:
             requests.ConnectionError: If the host is unreachable.
             ValueError: If the response is not valid JSON.
         """
-        import requests  # noqa: PLC0415  (base dep, always available)  # type: ignore[import-untyped]
+        import requests  # noqa: PLC0415  (base dep, always available)
 
         resp = requests.get(
             url,
