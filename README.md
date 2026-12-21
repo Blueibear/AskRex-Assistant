@@ -14,9 +14,9 @@
 
 AskRex is a local-first voice assistant for Windows. With Rex Core and the Voice Agent running in the background, you can close the desktop window and say “Rex” to start a conversation. Run a model locally with LM Studio or Ollama, or choose a cloud provider.
 
-[![Watch the AskRex preview featuring hands-free voice, the Windows app and the iPhone companion](https://raw.githubusercontent.com/Blueibear/AskRex-Assistant/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/voice-and-apps.jpg)](https://github.com/Blueibear/AskRex-Assistant/blob/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/AskRex-Voice-and-Apps.mp4?raw=true)
+[![Watch the AskRex preview featuring hands-free voice, the Windows app and the iPhone companion](https://raw.githubusercontent.com/Blueibear/AskRex-Assistant/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/voice-and-apps.jpg)](https://cdn.jsdelivr.net/gh/Blueibear/AskRex-Assistant@b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/AskRex-Voice-and-Apps.mp4)
 
-**[Watch the 44-second preview](https://github.com/Blueibear/AskRex-Assistant/blob/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/AskRex-Voice-and-Apps.mp4?raw=true)** (MP4, 10 MB) · [Screenshots and transcript](docs/media/README.md) · [English captions](docs/media/voice-and-apps.vtt)
+**[Watch the 44-second preview](https://cdn.jsdelivr.net/gh/Blueibear/AskRex-Assistant@b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/AskRex-Voice-and-Apps.mp4)** · [Download MP4 (10 MB)](https://raw.githubusercontent.com/Blueibear/AskRex-Assistant/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/AskRex-Voice-and-Apps.mp4) · [Screenshots and transcript](docs/media/README.md) · [English captions](docs/media/voice-and-apps.vtt)
 
 Watch Rex help double a recipe, then explore desktop chat, local model settings and a front-door approval request on the iPhone. The preview uses scripted dialogue, sample data and edited timing. [Hands-free voice is in beta](#the-voice-loop) and the iPhone companion is in development.
 

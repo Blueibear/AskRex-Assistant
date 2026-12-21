@@ -1,6 +1,6 @@
 # AskRex Assistant preview
 
-[Watch the film](https://github.com/Blueibear/AskRex-Assistant/blob/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/AskRex-Voice-and-Apps.mp4?raw=true) (44 seconds, 10 MB) | [English captions](voice-and-apps.vtt) | [Transcript](#transcript) | [Back to AskRex](../../README.md)
+[Watch the film](https://cdn.jsdelivr.net/gh/Blueibear/AskRex-Assistant@b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/AskRex-Voice-and-Apps.mp4) (44 seconds) | [Download MP4 (10 MB)](https://raw.githubusercontent.com/Blueibear/AskRex-Assistant/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/AskRex-Voice-and-Apps.mp4) | [English captions](voice-and-apps.vtt) | [Transcript](#transcript) | [Back to AskRex](../../README.md)
 
 ## Hands-free voice
 
