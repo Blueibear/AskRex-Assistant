@@ -786,6 +786,16 @@ This is non-negotiable.
 | Recovery mode | Disable tools if something behaves badly |
 | Deny-by-default | Destructive actions disabled unless explicitly allowed |
 
+### Private content and operational visibility (required across all features)
+
+Administration grants no right to read another person's private data. Apply this symmetrically to household members, owners, support staff, AI maintenance agents and background tools. The same person's maintenance session also has no content access. Require a separate authenticated personal session for private use. Only deliberately shared material belongs in shared scope.
+
+- Provide a read-only, allowlisted diagnostics interface for humans and agents. Report host, volume, opaque container path, aggregate space used and free, quota, CPU, RAM, I/O, service health, encryption status, backup outcome and sanitized error codes. Collect counters without decrypting content. Do not grant shell, database or key access through that interface.
+- Protect dictionaries, private memories, messages, files, voice profiles, credentials, prompts, model outputs and derived indexes. Exclude plaintext, revealing filenames, queries, examples, per-phrase statistics and keys from diagnostics, traces, crash reports, support bundles and audit logs. Log authorization outcomes using opaque identifiers.
+- Require authenticated encryption from first persistence through backups, separate user-controlled unlock and recovery credentials, and explicit scope checks on every access. No administrator master unlock, impersonation, password-reset bypass or restore bypass. Revoke access on lock or switch. Run private learning only within the authorized user's protected scope. If locked, defer learning.
+- A shared host administrator can modify software or inspect unlocked memory. For protection even against that administrator, keep keys, decryption, private inference and display on a separately trusted user-controlled device. Shared infrastructure receives ciphertext and minimal operational metadata only. Disable unsupported private operations rather than silently weakening this boundary.
+- Release gate. With synthetic secrets for two users, verify both directions of denial across UI, API, agent tools, model retrieval, logs, exports, backup restore and recovery. Verify maintenance can locate storage and assess capacity while both vaults stay locked. Test disabled and compromised shared-host assumptions separately. Require independent review before claiming protection.
+
 ### Dangerous actions requiring confirmation
 
 | Action | Require Confirmation |
