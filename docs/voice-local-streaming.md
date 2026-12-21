@@ -69,7 +69,9 @@ on CUDA uses a beam size of two. The microphone audio for speaker verification
 is unchanged. The local XTTS stream defaults to 165 spoken characters for up
 to two sentences, including in the desktop bridge. Set a positive integer
 in `models.tts_max_spoken_chars` to override the default. For example, 120
-restores the shorter limit. The desktop still displays the full response.
+restores the shorter threshold. This controls when Rex shortens a reply.
+Short utterances and the desktop handoff can exceed very small thresholds.
+The desktop displays the full sanitized answer before waiting for speech.
 Voice transcript events log only role, character count and process ID.
 
 Say the wake phrase and ask "What is seven

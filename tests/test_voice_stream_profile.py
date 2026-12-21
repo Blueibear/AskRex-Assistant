@@ -238,10 +238,27 @@ def test_invalid_spoken_limit_is_rejected(invalid):
 
 
 @pytest.mark.asyncio
+async def test_desktop_reply_visible_even_if_speech_startup_fails(monkeypatch):
+    import rex_voice_bridge as bridge
+
+    events = []
+    monkeypatch.setattr(bridge, "emit", events.append)
+    tts = bridge._DeferredTextToSpeech(lambda: None)
+    monkeypatch.setattr(tts._resource, "get", AsyncMock(side_effect=AudioDeviceError("offline")))
+    with pytest.raises(AudioDeviceError, match="offline"):
+        await tts.prepare_reply("A completed answer.")
+    assert [event["type"] for event in events] == ["status", "transcript"]
+    assert events[0]["status"] == "preparing_voice"
+    assert events[1]["role"] == "rex"
+    assert events[1]["text"] == "A completed answer."
+
+
+@pytest.mark.asyncio
 async def test_desktop_bridge_uses_the_active_speech_limit(voice, monkeypatch):
     from rex.intent.router import IntentRouter
     from rex_voice_bridge import _DeferredTextToSpeech
 
+    monkeypatch.setattr("rex_voice_bridge.emit", lambda event: None)
     bridge = _DeferredTextToSpeech(lambda: voice)
     reply = IntentRouter().route("Who made you?").response
     assert await bridge.prepare_reply(reply) == (reply, False, 165)

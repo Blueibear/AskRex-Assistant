@@ -169,7 +169,7 @@
         "tts_max_spoken_chars": {
           "type": ["integer", "null"],
           "minimum": 1,
-          "description": "Spoken reply limit. Omit to use 165 for direct local XTTS streaming or 120 otherwise."
+          "description": "Speech compaction threshold, not a strict cap. Omit to use 165 for direct local XTTS streaming or 120 otherwise."
         },
         "tts_provider": {
           "type": "string",

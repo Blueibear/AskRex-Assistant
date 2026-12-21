@@ -234,7 +234,16 @@ class _DeferredTextToSpeech:
         return bool(tts and tts.is_speaking())
 
     async def prepare_reply(self, text: str) -> tuple[str, bool, int]:
-        """Use the active speech route's limit before preparing a GUI handoff."""
+        """Show the sanitized reply even when voice warmup stalls or fails."""
+        emit({"type": "status", "status": "preparing_voice"})
+        emit(
+            {
+                "type": "transcript",
+                "text": text,
+                "role": "rex",
+                "timestamp": time_ms(),
+            }
+        )
         tts = await self._resource.get()
         limit = tts.spoken_limit()
         spoken, compacted = _compact_spoken_reply_for_gui(text, max_chars=limit)
@@ -751,16 +760,7 @@ async def _run_real_loop() -> None:
                 "fast_short_max_chars": fast_short_max_chars,
             },
         )
-        emit({"type": "status", "status": "preparing_voice"})
         emit({"type": "state", "state": "speaking"})
-        emit(
-            {
-                "type": "transcript",
-                "text": text,
-                "role": "rex",
-                "timestamp": time_ms(),
-            }
-        )
         tts_result = await tts.speak(spoken_text, prefer_fast=prefer_fast_speech)
         emit_log(
             "INFO",
