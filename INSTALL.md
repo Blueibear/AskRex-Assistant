@@ -1,30 +1,29 @@
 # AskRex Assistant Installation Guide
 
-This guide covers the end-user artifact and source/developer install paths. The managed Windows artifact bundles Python 3.11; source workflows must use a Python 3.11 virtual environment.
+**Trying AskRex on Windows?** Follow the [Windows quickstart](README.windows.md) to get a local reply in Chat before adding voice. The current desktop setup for public testing uses source code. A signed public Windows installer is still pending.
 
 ## Install Audiences
 
-Different audiences use different install methods. Read the paragraph for your use case before proceeding.
+**Packaged Windows app.** The unsigned review build includes Python 3.11, the AskRex wheel, bridge scripts, Whisper and Torch for CPU, and FFmpeg. It runs independently of system Python, Node.js, a source checkout or a nearby `.venv`.
 
-**End users (packaged Windows Electron installer):** The release artifact bundles a managed Python 3.11 runtime, the installed AskRex wheel, canonical bridge scripts, Whisper/Torch CPU dependencies, and FFmpeg. It does not require machine Python, Node.js, a source checkout, or a neighboring `.venv`. The locally validated build is currently unsigned; do not describe a public download as signed until release signing is configured and verified.
+When background voice is enabled and the signed-in identity is resolved, the packaged app registers one per-user ONLOGON Task Scheduler entry with absolute paths to the managed `pythonw.exe` and runtime root. Its supervisor runs independently of Electron and can stay active after the window closes. The uninstaller requests a bounded shutdown and removes the startup task before deleting the runtime. Automated checks cover task creation and removal, supervisor lifecycle, and survival after GUI exit. Physical microphone, wake-word and clean reboot/sign-in testing remain release requirements under US-130.
 
-After the signed-in identity is resolved, the packaged Windows app registers one per-user ONLOGON Task Scheduler entry using the absolute managed pythonw.exe and runtime-root paths, then bootstraps the same background supervisor detached from the Electron window. Closing or quitting the UI does not stop that runtime. Uninstall requests a bounded orderly background stop and removes the AskRex startup task before deleting the managed runtime; installed-artifact automation verifies startup-task creation/removal as well as supervisor lifecycle and GUI-exit survival. Physical microphone/wake-word and clean reboot/sign-in acceptance remain the separate US-130 release gate.
+**Developers and operators.** Use a Python 3.11 virtual environment. The `pip install .` command provides the following components.
 
-**Developers and operators (`pip install .` from source):** `pip install .` installs:
 - The `rex` Python package library
 - All six console scripts (`rex`, `rex-gui`, `rex-config`, `rex-speak-api`, `rex-agent`, `rex-tool-server`)
-- The IPC bridge scripts (`bridge/rex_*.py`) installed to `{sys.prefix}/bridge/` — these are the Python scripts the Electron app spawns at runtime
+- The IPC bridge scripts (`bridge/rex_*.py`) that Electron launches at runtime, installed to `{sys.prefix}/bridge/`
 - The config example (`config/rex_config.example.json`) installed to `{sys.prefix}/config/`
 
-This is the correct path for contributors, developers, and operators who need CLI text mode, the voice loop, TTS API, direct Python library access, or a developer Electron app (`npm run dev`). It does **not** provide the Electron desktop installer.
+Use this path for CLI text chat, the TTS API, direct Python access or a desktop development build (`npm run dev`). Voice needs additional dependencies. Building the [Windows installer](#electron-gui-setup) is a separate step.
 
 ## System Requirements
 
 | Component | Requirement |
 |---|---|
 | OS | Windows 10/11, macOS, or Linux |
-| Python | Bundled for end users; 3.11 (`>=3.11,<3.12`) for source/developer workflows |
-| Node.js/npm | Build/development only; not required by the installed app |
+| Python | Python 3.11 (`>=3.11,<3.12`) for source installs, bundled in the packaged app |
+| Node.js/npm | For desktop development and builds. CI uses Node.js 24. |
 | Disk | Several GB if installing ML/TTS models |
 | Audio | Microphone and speakers for voice mode |
 | FFmpeg | Required for parts of the audio/TTS stack |
@@ -34,28 +33,13 @@ Python 3.12, 3.13, and 3.14 are not supported by the validated ML/TTS dependency
 
 ## Source / Developer Quick Start
 
-End users run the packaged Windows installer. The following steps clone the repository and run the Electron app in development mode.
+**Windows PowerShell**
 
-Windows PowerShell:
+Use the [Windows source install](README.windows.md#install) and continue through [your first reply](README.windows.md#first-reply) for LM Studio or Ollama. The guide includes the virtual environment, local model setup and Electron commands.
 
-```powershell
-git clone https://github.com/Blueibear/AskRex-Assistant.git
-cd AskRex-Assistant
+**macOS and Linux**
 
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip setuptools wheel
-pip install .
-
-Copy-Item config\rex_config.example.json config\rex_config.json -ErrorAction SilentlyContinue
-Copy-Item .env.example .env -ErrorAction SilentlyContinue
-
-cd gui
-npm.cmd install
-npm.cmd run dev
-```
-
-macOS / Linux:
+From a fresh shell, clone the repository and run Electron in development mode. For Ollama, also install the [Python client](#install-options) before launching the desktop app.
 
 ```bash
 git clone https://github.com/Blueibear/AskRex-Assistant.git
@@ -70,11 +54,11 @@ cp -n config/rex_config.example.json config/rex_config.json
 cp -n .env.example .env
 
 cd gui
-npm install
+npm ci
 npm run dev
 ```
 
-To verify the Python install separately:
+To check the Python install separately, run the following from the repository root with `.venv` active.
 
 ```bash
 python -m rex doctor
@@ -102,48 +86,57 @@ This starts the interactive CLI text chat. Activate the `.venv` first (see Quick
 
 ## Platform Install Scripts
 
-The root directory contains two install scripts for the primary paths:
+For a full source install, the scripts below install `.[full]`, create `.env` if missing and run `rex doctor`. Check your [configuration files](#configuration-files) afterward. Install FFmpeg separately for voice.
 
 | OS | Script | Purpose |
 |---|---|---|
-| Windows | `install.ps1` | PowerShell post-pip setup (FFmpeg check, config copy) |
-| macOS/Linux | `install.sh` | Bash post-pip setup (FFmpeg check, config copy) |
+| Windows | `.\install.ps1` | Reuses an active Python 3.11 environment or sets up `.venv` via `py -3.11`. If the existing `.venv` uses a different Python version, the script deletes and recreates that environment. |
+| macOS/Linux | `REX_PYTHON=python3.11 bash install.sh` | Creates or refreshes `.venv` with the selected interpreter. |
 
-Additional install variants are in `scripts/install/`:
-- `install_full.sh` — full-stack install including all optional dependencies
-- `install_lean.sh` — minimal install for lightweight deployments
-- `setup.sh` — system-level dependency setup (apt-get, espeak, ffmpeg)
-- `install.py` — Python-based interactive installer
+Additional variants in `scripts/install/` include the following.
+
+- `install_full.sh` for a full installation
+- `install_lean.sh` for a minimal deployment
+- `setup.sh` for system dependencies such as FFmpeg and eSpeak NG
+- `install.py` for interactive Python setup
 
 ## Install Options
 
-Base install:
+**Base install**
 
 ```bash
 pip install .
 ```
 
-This installs the Flask/config/security/runtime dependencies plus lightweight TTS backends, but not the heavy ML/audio stack.
+The base includes the OpenAI-compatible client used by LM Studio, Flask, configuration and security dependencies, and lightweight text-to-speech backends. Install a speech profile below for local speech recognition.
 
-CPU ML/audio stack:
+**Ollama client**
+
+For an Ollama server, add the Python client to the base installation. Both `requirements-cpu.txt` and the `full` extra already include it. The server and chat model run separately.
+
+```bash
+python -m pip install "ollama>=0.4.0"
+```
+
+**CPU ML/audio stack**
 
 ```bash
 pip install -r requirements-cpu.txt
 ```
 
-CUDA 13.2 stack for a compatible NVIDIA driver:
+**CUDA 13.2 stack for a compatible NVIDIA driver**
 
 ```bash
 pip install -r requirements-gpu.txt
 ```
 
-Editable development install:
+**Editable development install**
 
 ```bash
 pip install -e ".[dev,test]"
 ```
 
-Full extra from package metadata:
+**Full extra from package metadata**
 
 ```bash
 pip install -e ".[full]"
@@ -153,25 +146,29 @@ Use the split requirements files for GPU installs because CUDA PyTorch wheels re
 
 ## Configuration Files
 
-Create these files from the checked-in examples if they do not already exist:
+Create any missing files from the checked-in examples. These commands preserve existing configuration.
 
 ```bash
-cp config/rex_config.example.json config/rex_config.json
-cp .env.example .env
+cp -n config/rex_config.example.json config/rex_config.json
+cp -n .env.example .env
 ```
 
-On Windows:
+**Windows PowerShell**
 
 ```powershell
-Copy-Item config\rex_config.example.json config\rex_config.json -ErrorAction SilentlyContinue
-Copy-Item .env.example .env -ErrorAction SilentlyContinue
+if (!(Test-Path .\config\rex_config.json)) {
+    Copy-Item .\config\rex_config.example.json .\config\rex_config.json
+}
+if (!(Test-Path .\.env)) {
+    Copy-Item .\.env.example .\.env
+}
 ```
 
-Use:
+Choose the appropriate location for each setting.
 
-- `config/rex_config.json` for non-secret runtime settings: audio, wake word, models, profiles, integrations, UI flags, tool settings.
-- `.env` for secrets: API keys, tokens, and shared service keys.
-- `profiles/*.json` for profile capabilities and runtime overrides.
+- `config/rex_config.json` holds non-secret runtime settings for audio, wake words, models, profiles, integrations, UI flags and tools.
+- `.env` holds private API keys, tokens and shared service keys for source workflows. The desktop app can store credentials in the credential vault.
+- `profiles/*.json` sets profile capabilities and runtime overrides.
 
 ### Existing runtime data
 
@@ -197,16 +194,18 @@ rex-config migrate-legacy-env
 
 ## Startup Modes
 
+The [surface classifications](SURFACE-CLASSIFICATION.md) describe each interface. The installer category identifies the intended distribution format. The current Windows review build remains unsigned.
+
 | Mode | Command | Notes |
 |---|---|---|
-| **Electron desktop app** | Packaged Windows installer; source development: `cd gui; npm.cmd run dev` | **Shippable installer; source command is development-only** - packaged end-user runtime needs no machine Python/Node; source development does |
-| Text chat (CLI) | `rex` or `python -m rex` | Developer / advanced — default interactive CLI |
+| **Electron desktop app** | Run `npm.cmd run dev` from `gui` on Windows for development | **Shippable installer; source command is development-only** |
+| Text chat (CLI) | `rex` or `python -m rex` | Default interactive CLI for developers and advanced users |
 | Diagnostics | `rex doctor` | Environment and dependency checks |
 | Voice loop | `python rex_loop.py` | **Developer-only** - defaults to Hold-to-Talk; `--mode wake-word` is beta opt-in |
-| Flask API/dashboard | `rex-gui` | Developer-only compatibility surface; Electron does not spawn or require it |
-| TTS API | `rex-speak-api` | Developer / advanced — requires `REX_SPEAK_API_KEY`; default port 5005 |
+| Flask API/dashboard | `rex-gui` | Experimental developer dashboard, independent of Electron |
+| TTS API | `rex-speak-api` | Requires `REX_SPEAK_API_KEY` and uses port 5005 by default |
 | OpenClaw tool server | `rex-tool-server` | **Experimental** - off by default; requires explicit gateway configuration and `REX_TOOL_API_KEY` for the Rex tool-server surface |
-| Windows computer agent | `rex-agent` | Developer / advanced — optional remote PC control agent |
+| Windows computer agent | `rex-agent` | Optional remote PC control for advanced users |
 
 The Tkinter launchers are archived under `archived/tkinter_gui/` and are not supported runtime paths.
 
@@ -224,16 +223,17 @@ $env:REX_GUI_PORT=9000; rex-gui
 
 ## Electron GUI Setup
 
+Start from the repository root with `.venv` active. Install the packages in the lockfile before the first launch or after a dependency change.
+
 ```powershell
-cd gui
-npm.cmd install
+Set-Location gui
+npm.cmd ci
 npm.cmd run dev
 ```
 
-Build and preview:
+To build and preview, run the following from `gui`.
 
 ```powershell
-cd gui
 npm.cmd run typecheck
 npm.cmd run build
 npm.cmd run preview
@@ -290,10 +290,10 @@ If `python -m rex ...` rejects your interpreter, confirm the active Python:
 python --version
 ```
 
-On Windows, prefer:
+On Windows, use the interpreter from the repository virtual environment to avoid accidentally testing a different Python installation.
 
 ```powershell
-py -3.11 -m rex doctor
+.\.venv\Scripts\python.exe -m rex doctor
 ```
 
 Run diagnostics:

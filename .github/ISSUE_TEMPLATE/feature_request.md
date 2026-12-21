@@ -2,10 +2,12 @@
 name: Feature request
 about: Suggest an improvement or new capability for AskRex Assistant
 title: ''
-labels: ''
+labels: enhancement
 assignees: ''
 
 ---
+
+This request is public. Use sample data and remove credentials, private URLs, personal details, and conversations. [Report security concerns privately](https://github.com/Blueibear/AskRex-Assistant/blob/master/SECURITY.md#reporting-a-vulnerability).
 
 ## What problem would this solve?
 
@@ -17,7 +19,7 @@ Describe the feature or improvement clearly.
 
 ## Where would this apply?
 
-Check any that apply:
+Select all that apply.
 
 - [ ] Install/setup
 - [ ] Voice loop
@@ -40,7 +42,7 @@ Explain who this helps and why it matters.
 
 Describe how you think it should work.
 
-Screenshots, sketches, examples, or links are welcome.
+Redacted screenshots, sketches, examples, or links are welcome. Keep private recordings and configuration files off GitHub.
 
 ## Alternatives considered
 

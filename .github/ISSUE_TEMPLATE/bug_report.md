@@ -2,10 +2,12 @@
 name: Bug report
 about: Report a reproducible problem with AskRex Assistant
 title: ''
-labels: ''
+labels: bug
 assignees: ''
 
 ---
+
+This report is public. [Report suspected vulnerabilities privately](https://github.com/Blueibear/AskRex-Assistant/blob/master/SECURITY.md#reporting-a-vulnerability). For setup questions, use [Discussions](https://github.com/Blueibear/AskRex-Assistant/discussions).
 
 ## What happened?
 
@@ -23,7 +25,7 @@ Describe the behavior you expected instead.
 
 ## Where did it happen?
 
-Check any that apply:
+Select all that apply.
 
 - [ ] Install/setup
 - [ ] Voice loop
@@ -39,20 +41,18 @@ Check any that apply:
 
 ## System information
 
-Please include what you know:
+Include the details you know.
 
-- OS:
-- Python version:
-- AskRex branch:
-- Install method:
-- Local model provider, if relevant:
-- Home Assistant version, if relevant:
+- Operating system and version
+- AskRex version or commit (`git rev-parse --short HEAD` for source installs)
+- Install method and branch, if applicable
+- Python version, if applicable
+- Model provider, if relevant
+- Home Assistant version, if relevant
 
 ## Logs or screenshots
 
-Paste any relevant logs, screenshots, or error messages here.
-
-Please remove secrets, tokens, passwords, private URLs, or API keys before posting.
+Share only the relevant error message or a cropped screenshot. Remove passwords, tokens, API keys, private URLs, personal details, and conversations. Do not attach configuration files or voice recordings.
 
 ## Additional context
 
