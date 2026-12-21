@@ -1,11 +1,7 @@
 # AskRex Assistant
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/primary-horizontal.png">
-    <source media="(prefers-color-scheme: light)" srcset="gui/src/renderer/src/assets/brand-wordmark-light.png">
-    <img src="gui/src/renderer/src/assets/brand-wordmark-light.png" alt="AskRex Assistant" width="480">
-  </picture>
+  <img src="gui/src/assets/icon_square.png" alt="AskRex desktop app icon" width="160">
 </p>
 
 <p align="center">
@@ -16,9 +12,13 @@
 
 **Your voice. Your AI. Your hardware.**
 
-AskRex is a local-first, voice-first personal AI assistant built around a persistent, hands-free voice loop. The goal is simple: say your wake word, ask a question or give a command, hear Rex respond, and carry on without opening an app or sitting at a keyboard.
+AskRex is a local-first voice assistant for Windows. With Rex Core and the Voice Agent running in the background, you can close the desktop window and say “Rex” to start a conversation. Run a model locally with LM Studio or Ollama, or choose a cloud provider.
 
-The voice loop is the heart of AskRex. Text chat, desktop controls, smart-home integration, and the iPhone companion extend that experience. Use LM Studio or Ollama for local model inference, or configure an optional cloud provider. Windows is the primary desktop target; reliable screenless household voice operation is the central development priority.
+[![Watch the AskRex preview featuring hands-free voice, the Windows app and the iPhone companion](docs/media/voice-and-apps.jpg)](docs/media/AskRex-Voice-and-Apps.mp4?raw=true)
+
+**[Watch the 44-second preview](docs/media/AskRex-Voice-and-Apps.mp4?raw=true)** (MP4, 10 MB) · [Screenshots and transcript](docs/media/README.md) · [English captions](docs/media/voice-and-apps.vtt)
+
+Watch Rex help double a recipe, then explore desktop chat, local model settings and a front-door approval request on the iPhone. The preview uses scripted dialogue, sample data and edited timing. [Hands-free voice is in beta](#the-voice-loop) and the iPhone companion is in development.
 
 ## Table of Contents
 
