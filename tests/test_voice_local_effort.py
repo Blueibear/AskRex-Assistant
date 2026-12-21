@@ -59,7 +59,11 @@ def pipeline(monkeypatch):
         history=[],
         user_id="test",
         model_budget_provider=lambda voice: resolve_model_budget(
-            config, provider=llm.provider, model=llm.active_model_name(), voice_mode=voice
+            config,
+            provider=llm.provider,
+            model=llm.active_model_name(),
+            voice_mode=voice,
+            tool_schemas=llm.request_tool_schemas(),
         ),
     )
     monkeypatch.setattr(
@@ -110,6 +114,7 @@ async def test_effort_and_prompt_are_per_request(pipeline):
 def test_no_effort_override_for_actions_or_complex_turns(pipeline, question):
     _, call = pipeline
     _, params = asyncio.run(call(question))
+    assert "full equation" not in params["messages"][0]["content"]
     assert "extra_body" not in params
 
 
@@ -126,6 +131,7 @@ async def test_routed_model_and_native_tools_keep_original_settings(pipeline):
     llm._tools.append({"type": "function", "function": {"name": "test"}})
     _, params = await call()
     assert params["tools"] == llm._tools
+    assert "full equation" not in params["messages"][0]["content"]
     assert "extra_body" not in params
 
 
@@ -258,6 +264,11 @@ def test_spoken_math_is_scoped_to_opted_in_local_voice(pipeline):
     llm.config.voice_local_streaming = False
     _, params = asyncio.run(call(text, raw=raw, expected=raw))
     assert "extra_body" not in params
+
+
+@pytest.mark.parametrize("reply", ["9 + 6 = 15.", "6 + 6 = 12.", "7 - 5 = 2."])
+def test_valid_equation_must_answer_the_question(reply):
+    assert not is_verified_arithmetic_reply(reply, "What is seven plus five?")
 
 
 def test_six_is_not_a_dimension_separator(pipeline):

@@ -67,15 +67,19 @@ def _conditioning(model: Any, speaker_wav: str | None, speaker: str | None) -> t
 def _pcm(pieces: Iterator[Any], check: Callable[[], None]) -> Iterator[Any]:
     import numpy as np
 
+    started = False
     audible = False
     for piece in pieces:
         check()
         pcm = piece.detach().float().cpu().numpy().reshape(-1)
         if not np.isfinite(pcm).all():
             raise AudioDeviceError("XTTS produced invalid samples.")
-        if pcm.size and (audible or np.any(np.abs(pcm) > 0.01)):
-            audible = True
-            yield np.ascontiguousarray(np.clip(pcm, -1.0, 1.0), dtype=np.float32)
+        if not pcm.size or (not started and not np.any(pcm)):
+            continue
+        # Preserve quiet consonants and internal pauses. Check audibility separately.
+        started = True
+        audible = audible or bool(np.any(np.abs(pcm) > 0.01))
+        yield np.ascontiguousarray(np.clip(pcm, -1.0, 1.0), dtype=np.float32)
     if not audible:
         raise AudioDeviceError("XTTS produced no audible audio.")
 
@@ -108,6 +112,7 @@ def _play(
             while offset < len(pcm):
                 check()
                 room = stream.write_available
+                check()
                 if room <= 0:
                     if perf_counter() > deadline:
                         raise AudioDeviceError("The selected speaker stalled.")
@@ -120,6 +125,7 @@ def _play(
                     underflow = True
                 offset += count
                 deadline = perf_counter() + _STALL_LIMIT
+        check()
         stream.stop()  # Drain the end of the sentence before closing.
         check()
         if underflow:

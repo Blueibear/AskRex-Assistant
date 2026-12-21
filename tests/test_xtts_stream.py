@@ -97,6 +97,25 @@ class TestXttsStream(unittest.TestCase):
         self.sd.OutputStream.assert_not_called()
         self.model.inference_stream.assert_not_called()
 
+    def test_quiet_initial_audio_is_preserved(self) -> None:
+        self.play(_piece(level) for level in (0.005, 0.0, 0.6))
+        actual = np.concatenate([c.args[0] for c in self.stream.write.call_args_list])
+        expected = np.repeat(np.array([0.005, 0.0, 0.6], dtype=np.float32), 240)
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_cancel_during_device_query_prevents_write(self) -> None:
+        def cancel() -> int:
+            self.stop.set()
+            return 240
+
+        with patch.object(
+            type(self.stream), "write_available", property(lambda _: cancel()), create=True
+        ):
+            with self.assertRaises(TurnCancelledError):
+                self.play(_piece(0.5) for _ in range(1))
+        self.stream.write.assert_not_called()
+        self.stream.abort.assert_called_once()
+
     def test_silent_empty_and_invalid_results_fail(self) -> None:
         for samples in ([], [0.0], [float("nan")], [float("inf")]):
             with self.subTest(samples=samples), self.assertRaises(AudioDeviceError):

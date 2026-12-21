@@ -29,6 +29,27 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
+from rex.response.arithmetic import voice_math_expression
+
+# A short utterance can still be a complex task or an instruction to act.
+# Only complete, unambiguous read-only expressions qualify for reduced effort.
+_ROUTINE_VOICE = re.compile(
+    r"(?:hello|hi|thank you|how are you"
+    r"|how many (?:seconds|minutes|hours) are in "
+    r"(?:[0-9]{1,3}|one|two|three|four|five|six|seven|eight|nine|ten) (?:minutes?|hours?|days?)"
+    r")[.?!]?",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def is_routine_voice_request(transcript: str) -> bool:
+    """Limit the local speech prompt and reduced effort to the same requests."""
+    return (
+        _ROUTINE_VOICE.fullmatch(transcript.strip()) is not None
+        or voice_math_expression(transcript) is not None
+    )
+
+
 # First-party tools whose typed output Rex renders itself rather than letting
 # a model paraphrase it.  Web search and weather are external facts and use
 # the FCT-01 receipt/ledger path instead.

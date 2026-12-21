@@ -67,7 +67,10 @@ matching wake phrase in the QA profile. Whisper uses that spelling as a hint
 unless a custom prompt is present. In that same English profile Whisper base
 on CUDA uses a beam size of two. The microphone audio for speaker verification
 is unchanged. The local XTTS stream defaults to 165 spoken characters for up
-to two sentences. Explicit shorter limits still apply.
+to two sentences, including in the desktop bridge. Set a positive integer
+in `models.tts_max_spoken_chars` to override the default. For example, 120
+restores the shorter limit. The desktop still displays the full response.
+Voice transcript events log only role, character count and process ID.
 
 Say the wake phrase and ask "What is seven
 plus five?" Expect one clear answer of twelve on the selected speaker.

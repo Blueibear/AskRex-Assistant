@@ -251,11 +251,13 @@ class ContextBuilder:
             voice_mode
             and agent is None
             and not tool_context
+            and not budget.fixed_overhead_tokens
             and getattr(self._settings, "voice_local_streaming", False) is True
         ):
             from rex.llm_client import local_voice_target
+            from rex.response.conversational import is_routine_voice_request
 
-            if local_voice_target(
+            if is_routine_voice_request(user_message) and local_voice_target(
                 budget.provider, budget.model, getattr(self._settings, "openai_base_url", None)
             ):
                 # Include the instruction in both prompt formats before counting tokens.

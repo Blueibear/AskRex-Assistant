@@ -158,10 +158,14 @@ def is_verified_arithmetic_reply(reply: str, transcript: str = "") -> bool:
         return False
     asked: Fraction | None = None
     asked_checked = False
+    question = voice_math_expression(transcript)
     for sentence in sentences:
         normalized = _strip_terminal(_normalize(sentence))
         equation = _EQUATION_RE.fullmatch(normalized)
         if equation is not None:
+            # A true equation can still answer a different question.
+            if question and _TOKEN_RE.findall(equation["expr"]) != _TOKEN_RE.findall(question):
+                return False
             value = _evaluate(equation["expr"])
             if value is None or value != Fraction(equation["result"]):
                 return False

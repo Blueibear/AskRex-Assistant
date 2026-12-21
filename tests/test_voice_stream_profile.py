@@ -229,6 +229,37 @@ def test_english_wake_hint_respects_custom_prompts_and_opt_in(monkeypatch):
     assert prompt() == stt._DEFAULT_STT_INITIAL_PROMPT
 
 
+@pytest.mark.parametrize("invalid", [True, 0, -1, "120", 1.5])
+def test_invalid_spoken_limit_is_rejected(invalid):
+    from rex.config import ConfigurationError
+
+    with pytest.raises(ConfigurationError, match="tts_max_spoken_chars"):
+        build_app_config({"models": {"tts_max_spoken_chars": invalid}})
+
+
+@pytest.mark.asyncio
+async def test_desktop_bridge_uses_the_active_speech_limit(voice, monkeypatch):
+    from rex.intent.router import IntentRouter
+    from rex_voice_bridge import _DeferredTextToSpeech
+
+    bridge = _DeferredTextToSpeech(lambda: voice)
+    reply = IntentRouter().route("Who made you?").response
+    assert await bridge.prepare_reply(reply) == (reply, False, 165)
+    assert (await bridge.prepare_reply("Long answer. " * 20))[1]
+
+    for profile in (
+        {"voice_local_streaming": True, "tts_max_spoken_chars": 120},
+        {"voice_local_streaming": False},
+        {"voice_local_streaming": True, "tts_provider": "edge"},
+    ):
+        settings = build_app_config({"models": profile})
+        monkeypatch.setattr(tts._vl(), "settings", settings)
+        other = _DeferredTextToSpeech(lambda: tts.TextToSpeech(language="en"))
+        short, compacted, limit = await other.prepare_reply(reply)
+        assert compacted and "transcript" in short
+        assert limit == 120
+
+
 def test_local_stream_keeps_creator_answer_and_respects_limits(voice, monkeypatch):
     from rex.intent.router import IntentRouter
 
@@ -242,13 +273,13 @@ def test_local_stream_keeps_creator_answer_and_respects_limits(voice, monkeypatc
     assert voice._clean_text(reply) == reply.split(". ")[0] + "."
     monkeypatch.delattr(settings, "tts_max_spoken_chars")
     voice._local_streaming = False
-    assert voice._spoken_limit() == 120
+    assert voice.spoken_limit() == 120
     voice._local_streaming = True
     voice._speech_router = object()
-    assert voice._spoken_limit() == 120
+    assert voice.spoken_limit() == 120
     voice._speech_router = None
     voice._provider = "edge"
-    assert voice._spoken_limit() == 120
+    assert voice.spoken_limit() == 120
 
 
 @pytest.mark.parametrize(

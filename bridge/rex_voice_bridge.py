@@ -233,6 +233,13 @@ class _DeferredTextToSpeech:
         tts = self._resource.peek()
         return bool(tts and tts.is_speaking())
 
+    async def prepare_reply(self, text: str) -> tuple[str, bool, int]:
+        """Use the active speech route's limit before preparing a GUI handoff."""
+        tts = await self._resource.get()
+        limit = tts.spoken_limit()
+        spoken, compacted = _compact_spoken_reply_for_gui(text, max_chars=limit)
+        return spoken, compacted, limit
+
     async def speak(self, text: str, *, prefer_fast: bool = False) -> dict[str, object]:
         tts = await self._resource.get()
         metrics = await tts.speak(text, prefer_fast=prefer_fast)
@@ -710,11 +717,7 @@ async def _run_real_loop() -> None:
     # Wrap speak: emit speaking state + rex transcript; VoiceLoop emits cooldown/idle.
     async def wrapped_speak(text: str) -> None:
         text = _sanitize_user_facing_voice_text(text)
-        max_spoken_chars = int(getattr(active_settings, "tts_max_spoken_chars", 120) or 120)
-        spoken_text, compact_speech_used = _compact_spoken_reply_for_gui(
-            text,
-            max_chars=max_spoken_chars,
-        )
+        spoken_text, compact_speech_used, max_spoken_chars = await tts.prepare_reply(text)
         fast_short_enabled = bool(getattr(active_settings, "tts_fast_short_reply_enabled", True))
         fast_short_max_chars = int(
             getattr(active_settings, "tts_fast_short_reply_max_chars", 140) or 140

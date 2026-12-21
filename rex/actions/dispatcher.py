@@ -28,9 +28,12 @@ from rex.evidence import (
 )
 from rex.latency import LatencyTrace
 from rex.openclaw.tool_executor import record_text_tool_observations
-from rex.response.arithmetic import voice_math_expression
 from rex.response.canonical_time import render_time_answer
-from rex.response.conversational import LOCAL_AUTHORITATIVE_TEXT_TOOLS, classify_non_factual_request
+from rex.response.conversational import (
+    LOCAL_AUTHORITATIVE_TEXT_TOOLS,
+    classify_non_factual_request,
+    is_routine_voice_request,
+)
 from rex.runtime.cancellation import await_with_cancellation, current_turn_cancellation
 from rex.runtime.events import EventKind, TurnEventStream
 from rex.runtime.invocation import current_turn_invocation
@@ -43,16 +46,6 @@ _LIVE_WEATHER_PATTERN = re.compile(
     r"\b(?:weather|temperature|forecast|humidity|wind)\b", re.IGNORECASE
 )
 _LIVE_STOCK_PATTERN = re.compile(r"\b(?:stock(?:\s+price)?|share\s+price|ticker)\b", re.IGNORECASE)
-
-# A short utterance can still be a complex task or an instruction to act.
-# Only complete, unambiguous read-only expressions qualify for reduced effort.
-_ROUTINE_VOICE = re.compile(
-    r"(?:hello|hi|thank you|how are you"
-    r"|how many (?:seconds|minutes|hours) are in "
-    r"(?:[0-9]{1,3}|one|two|three|four|five|six|seven|eight|nine|ten) (?:minutes?|hours?|days?)"
-    r")[.?!]?",
-    re.IGNORECASE | re.ASCII,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -973,10 +966,7 @@ class ActionDispatcher:
                         and not live_info_requested
                         and not _tool_candidates_found
                         and not _tool_context
-                        and (
-                            _ROUTINE_VOICE.fullmatch(transcript.strip())
-                            or voice_math_expression(transcript) is not None
-                        )
+                        and is_routine_voice_request(transcript)
                     ):
                         options["routine_voice"] = True
                     completion = await run_blocking(
