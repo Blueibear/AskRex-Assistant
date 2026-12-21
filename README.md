@@ -1,11 +1,7 @@
 # AskRex Assistant
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/primary-horizontal.png">
-    <source media="(prefers-color-scheme: light)" srcset="gui/src/renderer/src/assets/brand-wordmark-light.png">
-    <img src="gui/src/renderer/src/assets/brand-wordmark-light.png" alt="AskRex Assistant" width="480">
-  </picture>
+  <img src="gui/src/assets/icon_square.png" alt="AskRex desktop app icon" width="96">
 </p>
 
 <p align="center">
@@ -16,88 +12,69 @@
 
 **Your voice. Your AI. Your hardware.**
 
-AskRex is a local-first, voice-first personal AI assistant built around a persistent, hands-free voice loop. The goal is simple: say your wake word, ask a question or give a command, hear Rex respond, and carry on without opening an app or sitting at a keyboard.
+AskRex is a local-first voice assistant for Windows. Run a model on your PC with **LM Studio** or **Ollama**. Connect **Home Assistant** and ask Rex to turn off a light. Rex says "Confirmed" only after checking that the light is off.
 
-The voice loop is the heart of AskRex. Text chat, desktop controls, smart-home integration, and the iPhone companion extend that experience. Use LM Studio or Ollama for local model inference, or configure an optional cloud provider. Windows is the primary desktop target; reliable screenless household voice operation is the central development priority.
+**[Try it on Windows](README.windows.md)** | **[Watch the 44-second preview](https://cdn.jsdelivr.net/gh/Blueibear/AskRex-Assistant@b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/AskRex-Voice-and-Apps.mp4)** | [Ask a question](https://github.com/Blueibear/AskRex-Assistant/discussions/244)
+
+**Try it from source** with Chat or Hold to Talk. [Hands-free voice is in beta](#the-voice-loop). The iPhone companion and signed Windows installer are still in development.
+
+[![Watch the AskRex preview featuring hands-free voice, the Windows app and the iPhone companion](https://raw.githubusercontent.com/Blueibear/AskRex-Assistant/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/voice-and-apps.jpg)](https://cdn.jsdelivr.net/gh/Blueibear/AskRex-Assistant@b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/AskRex-Voice-and-Apps.mp4)
+
+The preview follows a recipe from the kitchen to the Windows app, then shows an approval request on the iPhone. It uses scripted dialogue, sample data and edited timing.
+
+[Download MP4 (10 MB)](https://raw.githubusercontent.com/Blueibear/AskRex-Assistant/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/AskRex-Voice-and-Apps.mp4) | [Screenshots and transcript](docs/media/README.md) | [English captions](docs/media/voice-and-apps.vtt)
 
 ## Table of Contents
 
-- [Getting Started](#getting-started)
-- [The Voice Loop](#the-voice-loop)
-- [Features](#features)
-- [Current Status](#current-status)
-- [Capabilities & Status](#capabilities--status)
-- [Requirements](#requirements)
-- [Roadmap](#roadmap)
-- [Development](#development)
-- [Contributing](#contributing)
-- [License](#license)
+[Getting Started](#getting-started) | [The Voice Loop](#the-voice-loop) | [Features](#features) | [Current Status](#current-status) | [Capabilities & Status](#capabilities--status)
+
+[Requirements](#requirements) | [Roadmap](#roadmap) | [Development](#development) | [Contributing](#contributing) | [License](#license)
 
 ## Getting Started
 
-To try AskRex from source, first verify the model connection and then enable voice. You need Python 3.11, a configured model, a microphone, and speakers. The developer desktop also needs Node.js and npm. See the [installation guide](INSTALL.md) for OS-specific setup, voice and GPU dependencies, and Windows packaging.
+For a first conversation without installing speech models, use the **[Windows quickstart](README.windows.md)**. The full setup below includes the voice dependencies. Start in a fresh PowerShell window with Git, Python 3.11, Node.js 24 and npm installed. Voice also needs FFmpeg, a microphone and speakers.
 
-1. **Clone** the repository.
+1. **Clone the repository.**
 
    ```text
    git clone https://github.com/Blueibear/AskRex-Assistant.git
    cd AskRex-Assistant
    ```
 
-2. **Install** the source runtime using PowerShell on Windows (`.\install.ps1`) or Bash on macOS/Linux (`bash install.sh`). The [installation guide](INSTALL.md) explains the available profiles.
-3. **Configure a model.** With LM Studio, load a model and start the local server (default `http://localhost:1234/v1`). With Ollama, start its server and select an installed model. Choose the matching provider in AskRex.
-4. **Verify** your setup and model connection with the virtual environment active.
-
-   ```text
-   python -m rex doctor
-   python -m rex
-   ```
-
-5. **Run the Electron developer desktop** from the repository root on Windows, then configure your microphone and speaker and try Hold to Talk.
+2. **Install the full runtime.** In PowerShell, run `.\install.ps1` and activate the environment with `.\.venv\Scripts\Activate.ps1`. On macOS or Linux, use `bash install.sh` for the [source tools](INSTALL.md).
+3. **Start a local model.** Load a chat model in LM Studio and start its local server (usually `http://localhost:1234/v1`). For Ollama, start the server and use `ollama list` to find an installed chat model.
+4. **Check your setup and open the Electron desktop app.** Review the output of `rex doctor` for missing dependencies. In the setup wizard, choose your provider and [verify the server address and model](README.windows.md#first-reply).
 
    ```powershell
+   python -m rex doctor
    cd gui
    npm.cmd ci
    npm.cmd run dev
    ```
 
-See the [Windows quickstart](README.windows.md) and [CLI quick reference](docs/QUICK_REFERENCE.md) for more paths.
+5. **Try a question you can check.** In Chat, ask **"What is 7 plus 5?"** The answer is **12**. After you configure voice, try the same question with **Hold to Talk**. If typing works but speech fails, start with [audio troubleshooting](docs/troubleshooting.md).
 
-> **Windows voice runtime**: The packaged Voice profile uses a managed runtime with a validated CPU audio/ML stack. Do not modify that runtime in place.
+Prefer a terminal? Run `python -m rex` from the repository root with the environment active. The [CLI reference](docs/QUICK_REFERENCE.md) lists more commands.
+
+> The packaged Voice profile uses a managed runtime with a validated CPU audio stack. Keep that runtime separate from your development environment and leave it unchanged.
 >
-> **Advanced / Developer Install**: See the [advanced installation guide](docs/advanced-install.md) for source voice workflows, GPU/CUDA dependencies, and other developer installation paths.
+> The [Advanced Install guide](docs/advanced-install.md) covers GPU support, other voice configurations and developer options.
 
 ## The Voice Loop
 
-AskRex is designed to be available by voice, not just when its desktop window is open. The voice pipeline connects microphone input, wake-word detection or manual activation, speech-to-text, model inference and permission-controlled tools, and text-to-speech. After a spoken reply, the loop can listen for the next interaction.
+In the Windows app, press **Hold to Talk**, ask a question and release the button. AskRex transcribes your voice, sends the text to the selected model and reads the answer aloud. You can interrupt playback or ask a follow-up.
 
-```text
-Wake word / Hold to Talk
-          |
-          v
-Capture speech -> Speech-to-text -> Rex + permitted tools
-                                         |
-                                         v
-Listen again <- Speaker playback <- Text-to-speech
-```
-
-With a configured wake word, the intended experience is to say "Rex", then ask a question, set a timer, or request an authorized Home Assistant action and hear the result. Local speech recognition, speech synthesis, and model inference can all run on your hardware when local providers and their dependencies are configured. Choosing a cloud provider or a network integration may send requests outside your computer.
+Speech recognition, the language model and speech synthesis can all run on your PC when you choose local providers. A cloud provider or network integration can send requests off your computer.
 
 ### Try voice today
 
-- **Electron Hold to Talk:** the supported end-user voice path. Configure input/output devices and voice dependencies, then speak and listen to the response. It supports repeated turns, streaming, cancellation, and playback.
-- **Source wake-word voice loop (beta):** after completing the voice prerequisites in [advanced installation](docs/advanced-install.md) and checking `python -m rex doctor`, run the following from the repository root in your configured Python 3.11 environment:
+- **Hold to Talk** is the supported voice mode in the Electron desktop app. [Set up voice](README.windows.md#add-voice), select your microphone and speakers, and try the same arithmetic question.
+- **Hands-free voice is in beta.** The preview uses "Rex". The repository does not include a trained "Hey Rex" wake model. Choose a built-in phrase or [configure a compatible model or embedding](docs/usage.md#voice-mode).
+- **Background voice on Windows** can keep Rex Core and the Voice Agent running when you close the desktop window in a configured review build. Automated tests cover startup and window closure. Reliable wake detection, audio and restart behavior still need physical testing.
 
-  ```text
-  python rex_loop.py --mode wake-word
-  ```
+For the developer voice loop, complete the [voice prerequisites](docs/advanced-install.md) and run `python -m rex doctor`. From the repository root, use `python rex_loop.py --mode hold-to-talk` for manual activation or `python rex_loop.py --mode wake-word` for the beta detector.
 
-  Configure a compatible wake-word model or embedding for "Rex", or use a supported fallback keyword. Run `python rex_loop.py --mode hold-to-talk` for the explicit manual source mode. Both source commands are advanced/developer-only paths.
-- **Persistent Windows voice runtime:** the packaged architecture separates the Rex Core and Voice Agent from Electron so the background runtime can survive GUI exit and start at Windows sign-in. Automated lifecycle and installed-artifact evidence exists; reliable physical wake-word activation, microphone/speaker operation, and clean reboot/sign-in acceptance are still release gates.
-
-The focus is dependable wake detection, natural speech capture, clear spoken answers, responsive cancellation, safe handling of microphone/device loss, and privacy controls that put the user in charge. No screenless or always-on capability should be considered production-ready until the physical-device acceptance checks pass.
-
-For configuration and diagnostics, see [Running AskRex](RUNNING.md#background-rex-runtime-windows-packaged), [voice pipeline diagnostics](docs/voice_pipeline.md), and [troubleshooting](docs/troubleshooting.md).
+[Background runtime](RUNNING.md#background-rex-runtime-windows-packaged) | [Voice diagnostics](docs/voice_pipeline.md) | [Troubleshooting](docs/troubleshooting.md)
 
 ## Features
 
@@ -121,6 +98,9 @@ AskRex is in active development. This repository contains the Python core, the E
 Electron is the current primary GUI. The `rex-gui` entry point is a developer-only Flask/API service. The legacy Tkinter launcher is archived; neither is the supported desktop experience. The [surface inventory](SURFACE-CLASSIFICATION.md) lists supported, developer-only, and legacy entry points. [Security and reporting](SECURITY.md) covers credential handling and private vulnerability disclosure.
 
 ## Capabilities & Status
+
+<details>
+<summary>Compare support for desktop, voice, home automation and developer tools</summary>
 
 This is the high-level release/status view. Surface classifications mirror [SURFACE-CLASSIFICATION.md](SURFACE-CLASSIFICATION.md); integration evidence states mirror [INTEGRATIONS_STATUS.md](INTEGRATIONS_STATUS.md). The complete UI inventory is [docs/UI_SURFACES.md](docs/UI_SURFACES.md), and the backend-to-Electron capability parity and migration inventory is [docs/CAPABILITY-PARITY.md](docs/CAPABILITY-PARITY.md). Lower-level compatibility wrappers remain enumerated only in the detailed surface inventory.
 
@@ -150,6 +130,8 @@ This is the high-level release/status view. Surface classifications mirror [SURF
 No surface is currently classified `removed`; historical/low-level entries remain in the canonical surface inventory.
 
 Home Assistant result wording mirrors the verification evidence. `attempted_unverified` uses **"I tried..."**, `completed` uses **"I asked HA to..."** without claiming state proof, `verified` alone may use **"Confirmed..."**, and a definite dispatch failure uses **"That failed because..."**. See [docs/home_assistant.md](docs/home_assistant.md) for the status and evidence contract.
+
+</details>
 
 ## Requirements
 
@@ -198,11 +180,12 @@ See the [troubleshooting guide](docs/troubleshooting.md) for setup, audio, and G
 
 ## Contributing
 
-Trying AskRex on a different machine, fixing a confusing setup step, and adding a small regression test are all valuable contributions.
+**You can help without installing anything.** Read the [Windows quickstart](README.windows.md). Which instruction would you have to look up? Share that step in the [welcome discussion](https://github.com/Blueibear/AskRex-Assistant/discussions/244).
 
-- [Find a good first issue](https://github.com/Blueibear/AskRex-Assistant/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22) or read the [contributing guide](CONTRIBUTING.md).
-- [Report a bug or suggest a feature](https://github.com/Blueibear/AskRex-Assistant/issues/new/choose). Include your OS, revision, model provider, and the smallest steps that reproduce the problem. Redact keys, personal data, and private conversations.
-- [Report security issues privately](SECURITY.md). If you want to follow development, star the repository or watch for releases.
+- [Test on Windows](https://github.com/Blueibear/AskRex-Assistant/issues/299) or [contribute a fix](CONTRIBUTING.md). For a setup report, include your Windows version, AskRex revision, model provider and the first step that failed.
+- [Report a bug or suggest a feature](https://github.com/Blueibear/AskRex-Assistant/issues/new/choose). Remove keys, names, private URLs and conversations before posting. [Report security concerns privately](SECURITY.md#reporting-a-vulnerability).
+
+To follow the project, star the repository or use **Watch > Custom > Releases** for [release notifications](https://github.com/Blueibear/AskRex-Assistant/releases).
 
 ## License
 
