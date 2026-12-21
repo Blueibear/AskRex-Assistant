@@ -1,30 +1,30 @@
 # AskRex Assistant preview
 
-[Watch the film](AskRex-Voice-and-Apps.mp4?raw=true) (44 seconds, 10 MB) | [English captions](voice-and-apps.vtt) | [Transcript](#transcript) | [Back to AskRex](../../README.md)
+[Watch the film](https://github.com/Blueibear/AskRex-Assistant/blob/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/AskRex-Voice-and-Apps.mp4?raw=true) (44 seconds, 10 MB) | [English captions](voice-and-apps.vtt) | [Transcript](#transcript) | [Back to AskRex](../../README.md)
 
 ## Hands-free voice
 
 “Rex, double this.” When Rex asks how much, you can answer without repeating the wake word. Start the next request with “Rex.” The Windows desktop window can stay closed while Rex Core and the Voice Agent run in the background.
 
-![The cook gives the amount after Rex asks a follow-up question. Rex doubles three quarters of a cup to a cup and a half.](voice.gif)
+![The cook gives the amount after Rex asks a follow-up question. Rex doubles three quarters of a cup to a cup and a half.](https://raw.githubusercontent.com/Blueibear/AskRex-Assistant/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/voice.gif)
 
 ## Windows app
 
-Prefer to type? Ask a follow-up in the same chat. In [AI settings](settings.png), you can choose a local model and set how Rex responds.
+Prefer to type? Ask a follow-up in the same chat. In [AI settings](https://raw.githubusercontent.com/Blueibear/AskRex-Assistant/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/settings.png), you can choose a local model and set how Rex responds.
 
-![The cook asks how to measure a cup and a half with a quarter-cup scoop. Rex replies with six level scoops.](chat.gif)
+![The cook asks how to measure a cup and a half with a quarter-cup scoop. Rex replies with six level scoops.](https://raw.githubusercontent.com/Blueibear/AskRex-Assistant/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/chat.gif)
 
 The Home Assistant view lets you check a device’s state after a request.
 
-![The kitchen pendant changes from on to off in the Home Assistant view.](light.gif)
+![The kitchen pendant changes from on to off in the Home Assistant view.](https://raw.githubusercontent.com/Blueibear/AskRex-Assistant/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/light.gif)
 
 ## iPhone companion preview
 
 Check the lights by room and review sensitive requests before deciding whether to approve them. The example below leaves the front door request pending.
 
 <p>
-  <a href="mobile-home.png"><img src="mobile-home.png" width="300" alt="Smart Home shows room filters, lights, thermostat and door controls"></a>
-  <a href="mobile-approvals.png"><img src="mobile-approvals.png" width="300" alt="A pending request to unlock the front door offers Deny and Approve buttons"></a>
+  <a href="https://raw.githubusercontent.com/Blueibear/AskRex-Assistant/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/mobile-home.png"><img src="https://raw.githubusercontent.com/Blueibear/AskRex-Assistant/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/mobile-home.png" width="300" alt="Smart Home shows room filters, lights, thermostat and door controls"></a>
+  <a href="https://raw.githubusercontent.com/Blueibear/AskRex-Assistant/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/mobile-approvals.png"><img src="https://raw.githubusercontent.com/Blueibear/AskRex-Assistant/b864a53cde88de035effd2e820a81b159ae6aef0/docs/media/mobile-approvals.png" width="300" alt="A pending request to unlock the front door offers Deny and Approve buttons"></a>
 </p>
 
 ## Transcript
