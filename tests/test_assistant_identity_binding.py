@@ -106,6 +106,7 @@ def _wire_fake_dispatch(a, reply_text="dispatched reply", capture=None):
     a._action_dispatcher = ad
     a._llm = MagicMock()
     a._llm.model_name = "m"
+    a._llm.loaded_context_metadata_for_request.return_value = (None, None)
     return ir, ad
 
 
@@ -486,6 +487,7 @@ class TestConcurrentRequestIsolation:
         a._intent_router = ir
         a._llm = MagicMock()
         a._llm.model_name = "m"
+        a._llm.loaded_context_metadata_for_request.return_value = (None, None)
 
         started = {"alice": asyncio.Event(), "bob": asyncio.Event()}
         release = asyncio.Event()
@@ -549,6 +551,7 @@ class TestConcurrentRequestIsolation:
         a._intent_router = ir
         a._llm = MagicMock()
         a._llm.model_name = "m"
+        a._llm.loaded_context_metadata_for_request.return_value = (None, None)
 
         observed_during_request: list[object] = []
         release = asyncio.Event()
