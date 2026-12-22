@@ -19,7 +19,7 @@ openai = "==1.57.0"
 ollama = "==0.4.5"
 # 5.22.2 is outside the reported vulnerable ranges through 5.8.1 and <5.10.0.
 # Keep this aligned with every supported model-install profile.
-transformers = "==5.22.2"
+transformers = "==5.25.0"
 
 # Shared ML utility (compatible with numpy 1.x, no CUDA)
 numpy = "==1.26.4"
