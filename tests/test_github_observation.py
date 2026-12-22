@@ -723,6 +723,104 @@ def test_repository_settlement_discards_a_stale_occurrence_before_handoff(
     runtime.invoke_repository_monitor.assert_not_called()
 
 
+def _archive_journal(case, tmp_path, monkeypatch, failure):
+    def set_workspace(allowed):
+        permissions.set_agent_workspace_grant(
+            "alice", case.agent_selection.workspace_scope, actor_user_id="alice", allowed=allowed
+        )
+
+    workspace_options = {"read_workspaces": case.read_workspaces}
+    if failure == "workspace_handoff":
+        monkeypatch.setattr(permissions, "_get_db_path", lambda: tmp_path / "permissions.db")
+        set_workspace(True)
+        workspace_options = {}
+
+    class Runs(AgentRunStore):
+        renewed = False
+
+        def reconcile_interrupted(self, **kwargs):
+            result = super().reconcile_interrupted(**kwargs)
+            if failure == "workspace_handoff" and not self.renewed:
+                set_workspace(False)
+                set_workspace(True)
+                self.renewed = True
+            return result
+
+        @contextmanager
+        def _connect(self, owner, **kwargs):
+            with super()._connect(owner, **kwargs) as db:
+
+                def retire(statement):
+                    if failure == "recovery_lock" and statement == "BEGIN IMMEDIATE":
+                        case.authority.clear_repository_agent_consent(
+                            owner_user_id="alice",
+                            actor_user_id="alice",
+                            require_current_review=lambda: None,
+                        )
+                    if "status = 'running' ORDER BY rowid" in statement:
+                        self.recovery_reads.append(statement)
+                    if not statement.startswith("INSERT INTO agent_runs"):
+                        return
+                    if failure == "revoke":
+                        case.authority.clear_repository_agent_consent(
+                            owner_user_id="alice",
+                            actor_user_id="alice",
+                            require_current_review=lambda: None,
+                        )
+                    if failure == "rotate":
+                        case.source.registry["github.repo-42"]["ref"] = _REF
+                        case.source.save_registry()
+
+                db.set_trace_callback(retire)
+                yield db
+
+    runs = Runs(root=tmp_path)
+    runs.recovery_reads = []
+    return runs, workspace_options
+
+
+def _fail_first_archive_claim(runs, monkeypatch, failure):
+    original_start = runs.start
+    first_attempt = True
+
+    def start(definition, context, **kwargs):
+        nonlocal first_attempt
+        if first_attempt:
+            first_attempt = False
+            if failure == "journal":
+                raise sqlite3.OperationalError("synthetic temporary journal failure")
+            reason = (
+                "agent_deadline_exceeded" if failure == "admission_deadline" else "explicit_cancel"
+            )
+            context.cancellation.cancel(reason)
+        return original_start(definition, context, **kwargs)
+
+    monkeypatch.setattr(runs, "start", start)
+
+
+async def _poll_archive_transition(case, monitors, scheduler, job, poll, reads, records):
+    monitors.install_callback(asyncio.get_running_loop())
+    assert scheduler.get_job(job).schedule == "interval:60"
+    assert not scheduler.run_job(job, manual=True)
+    assert job in await poll(False)
+    assert not reads and not records()
+    assert job not in await poll(True, seconds=59)
+    assert case.source.connection.request.call_count == 1
+    assert job in await poll(True, seconds=1)
+    return case.source.now
+
+
+def _assert_archive_claimed(case, runs, reads, contexts, records, observed, failure):
+    assert reads == ["alice"]
+    assert len(records()) == 1
+    assert datetime.fromisoformat(records()[0][0]) == observed
+    if failure == "worker_timeout":
+        assert contexts[0].cancellation.reason is None
+        with runs._connect("alice") as db:
+            assert db.execute("SELECT status FROM agent_runs").fetchone()[0] == "failed"
+    assert all(call.kwargs["user_id"] == "alice" for call in case.source.vault_for.call_args_list)
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "failure",
@@ -782,59 +880,7 @@ async def test_resident_archive_poll_uses_private_journal(
             raise TimeoutError("synthetic worker timeout")
         return "done"
 
-    recovery_reads = []
-    renewed = False
-
-    def set_workspace(allowed):
-        permissions.set_agent_workspace_grant(
-            "alice", case.agent_selection.workspace_scope, actor_user_id="alice", allowed=allowed
-        )
-
-    workspace_options = {"read_workspaces": case.read_workspaces}
-    if failure == "workspace_handoff":
-        monkeypatch.setattr(permissions, "_get_db_path", lambda: tmp_path / "permissions.db")
-        set_workspace(True)
-        workspace_options = {}
-
-    class Runs(AgentRunStore):
-        def reconcile_interrupted(self, **kwargs):
-            nonlocal renewed
-            result = super().reconcile_interrupted(**kwargs)
-            if failure == "workspace_handoff" and not renewed:
-                set_workspace(False)
-                set_workspace(True)
-                renewed = True
-            return result
-
-        @contextmanager
-        def _connect(self, owner, **kwargs):
-            with super()._connect(owner, **kwargs) as db:
-
-                def retire(statement):
-                    if failure == "recovery_lock" and statement == "BEGIN IMMEDIATE":
-                        case.authority.clear_repository_agent_consent(
-                            owner_user_id="alice",
-                            actor_user_id="alice",
-                            require_current_review=lambda: None,
-                        )
-                    if "status = 'running' ORDER BY rowid" in statement:
-                        recovery_reads.append(statement)
-                    if not statement.startswith("INSERT INTO agent_runs"):
-                        return
-                    if failure == "revoke":
-                        case.authority.clear_repository_agent_consent(
-                            owner_user_id="alice",
-                            actor_user_id="alice",
-                            require_current_review=lambda: None,
-                        )
-                    if failure == "rotate":
-                        case.source.registry["github.repo-42"]["ref"] = _REF
-                        case.source.save_registry()
-
-                db.set_trace_callback(retire)
-                yield db
-
-    runs = Runs(root=tmp_path)
+    runs, workspace_options = _archive_journal(case, tmp_path, monkeypatch, failure)
     runtime = AgentRuntime(
         definitions=case.definitions,
         runs=runs,
@@ -847,24 +893,7 @@ async def test_resident_archive_poll_uses_private_journal(
         unattended_authority=case.authority,
     )
     if failure in {"journal", "admission_deadline", "explicit_cancel"}:
-        original_start = runs.start
-        first_attempt = True
-
-        def start(definition, context, **kwargs):
-            nonlocal first_attempt
-            if first_attempt:
-                first_attempt = False
-                if failure == "journal":
-                    raise sqlite3.OperationalError("synthetic temporary journal failure")
-                reason = (
-                    "agent_deadline_exceeded"
-                    if failure == "admission_deadline"
-                    else "explicit_cancel"
-                )
-                context.cancellation.cancel(reason)
-            return original_start(definition, context, **kwargs)
-
-        monkeypatch.setattr(runs, "start", start)
+        _fail_first_archive_claim(runs, monkeypatch, failure)
 
     scheduler = Scheduler(jobs_file=tmp_path / "jobs.json", now_func=lambda: case.source.now)
     monitors = OwnerAgentMonitors(
@@ -889,38 +918,23 @@ async def test_resident_archive_poll_uses_private_journal(
             return db.execute("SELECT due_at FROM agent_monitor_occurrences").fetchall()
 
     try:
-        monitors.install_callback(asyncio.get_running_loop())
-        assert scheduler.get_job(job).schedule == "interval:60"
-        assert not scheduler.run_job(job, manual=True)
-        assert job in await poll(False)
-        assert not reads and not records()
-        assert job not in await poll(True, seconds=59)
-        assert case.source.connection.request.call_count == 1
-        assert job in await poll(True, seconds=1)
-        observed = case.source.now
+        observed = await _poll_archive_transition(
+            case, monitors, scheduler, job, poll, reads, records
+        )
         if failure == "workspace_handoff":
-            assert renewed and not records()
+            assert runs.renewed and not records()
         assert reads == (["alice"] if failure in {None, "worker_timeout"} else [])
         assert job in await poll(True)
         if failure in {"revoke", "rotate", "recovery_lock"}:
             assert not reads and not records()
             assert case.source.connection.request.call_count == 2
             if failure == "recovery_lock":
-                assert not recovery_reads
+                assert not runs.recovery_reads
             return
         if failure == "explicit_cancel":
             assert not reads and not records()
             return
-        assert reads == ["alice"]
-        assert len(records()) == 1
-        assert datetime.fromisoformat(records()[0][0]) == observed
-        if failure == "worker_timeout":
-            assert contexts[0].cancellation.reason is None
-            with runs._connect("alice") as db:
-                assert db.execute("SELECT status FROM agent_runs").fetchone()[0] == "failed"
-        assert all(
-            call.kwargs["user_id"] == "alice" for call in case.source.vault_for.call_args_list
-        )
+        _assert_archive_claimed(case, runs, reads, contexts, records, observed, failure)
 
         await poll(False, seconds=116)  # A missed sample requires a silent baseline.
         monitors.install_callback(asyncio.get_running_loop())  # Core restart clears memory.

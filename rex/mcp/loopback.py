@@ -121,6 +121,27 @@ def _read_chunked_body(stream: BinaryIO, limit: int) -> tuple[bytes, bool]:
         data.extend(chunk)
 
 
+def _check_body_framing(response: http.client.HTTPResponse, limit: int) -> None:
+    content_length = _unique_header(response, "Content-Length")
+    transfer = _unique_header(response, "Transfer-Encoding")
+    encoding = _unique_header(response, "Content-Encoding")
+    if (
+        encoding not in {None, "identity"}
+        or (transfer is not None and (transfer.lower() != "chunked" or content_length is not None))
+        or (
+            content_length is not None
+            and (
+                len(content_length) > 16
+                or not content_length.isascii()
+                or not content_length.isdecimal()
+            )
+        )
+    ):
+        raise McpProtocolError("Unsupported MCP HTTP body framing")
+    if response.length is not None and response.length > limit:
+        raise McpProtocolError("MCP HTTP catalog exceeds its byte limit")
+
+
 def _send(
     transport: socket.socket,
     host: str,
@@ -162,27 +183,7 @@ def _send(
             session_id = _unique_header(response, "Mcp-Session-Id")
             if method == "DELETE" or response.status not in {200, 202}:
                 return HttpReply(response.status, content_type, b"", session_id)
-            content_length = _unique_header(response, "Content-Length")
-            transfer = _unique_header(response, "Transfer-Encoding")
-            encoding = _unique_header(response, "Content-Encoding")
-            if (
-                encoding not in {None, "identity"}
-                or (
-                    transfer is not None
-                    and (transfer.lower() != "chunked" or content_length is not None)
-                )
-                or (
-                    content_length is not None
-                    and (
-                        len(content_length) > 16
-                        or not content_length.isascii()
-                        or not content_length.isdecimal()
-                    )
-                )
-            ):
-                raise McpProtocolError("Unsupported MCP HTTP body framing")
-            if response.length is not None and response.length > limit:
-                raise McpProtocolError("MCP HTTP catalog exceeds its byte limit")
+            _check_body_framing(response, limit)
             is_sse = (
                 response.status == 200
                 and content_type.partition(";")[0].strip().lower() == "text/event-stream"

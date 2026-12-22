@@ -15,6 +15,13 @@ from __future__ import annotations
 
 import argparse
 from importlib import import_module
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from flask import Flask
+
+    from rex.config import MobileApiConfig
+    from rex.mobile_api.tls import TlsMaterial
 
 
 def _check_gateway_runtime() -> int:
@@ -42,51 +49,31 @@ def _check_gateway_runtime() -> int:
     return 0
 
 
-def cmd_mobile_api(args: argparse.Namespace) -> int:
-    """Run the mobile API gateway.
-
-    Any non-loopback bind requires usable TLS (S7): ``create_mobile_app``
-    fails closed with ``MobileTlsConfigurationError`` before a socket is ever
-    opened if TLS material cannot be provisioned. Loopback binds stay plain
-    HTTP for local development unless ``mobile_api.require_tls`` opts in.
-    """
-    if getattr(args, "check_runtime", False):
-        return _check_gateway_runtime()
-
+def _gateway_launch_allowed(args: argparse.Namespace, managed: bool) -> bool:
     from rex.credentials import legacy_plaintext_fallback_enabled
 
     # Reject unsafe launches before loading configuration or the gateway stack.
-    managed = getattr(args, "managed", False)
     if managed and any(
         getattr(args, name, None) is not None
         for name in ("host", "port", "advertised_host", "advertised_port")
     ):
         print("Error: use the shared mobile_api configuration for a managed gateway.")
-        return 1
+        return False
     if managed and legacy_plaintext_fallback_enabled():
         print("Error: the managed gateway requires vault-only credentials.")
-        return 1
+        return False
+    return True
 
-    from rex.config import load_config
-    from rex.mobile_api.app import create_mobile_app
-    from rex.mobile_api.auth import MobileAuthConfigurationError
-    from rex.mobile_api.tls import (
-        MobileTlsConfigurationError,
-        host_is_loopback,
-        validate_managed_gateway,
-    )
 
-    settings = load_config()
-    config = settings.mobile_api
-
+def _gateway_config(args: argparse.Namespace, config: MobileApiConfig) -> MobileApiConfig | None:
     # Precedence: explicit CLI flags > typed mobile_api config > safe defaults
     # (the typed config already carries the safe localhost defaults).
     host = args.host if args.host is not None else config.host
     port = args.port if args.port is not None else config.port
     if not 1 <= port <= 65535:
         print(f"Error: invalid port {port}; must be between 1 and 65535.")
-        return 1
-    effective = config.model_copy(
+        return None
+    return config.model_copy(
         update={
             "host": host,
             "port": port,
@@ -102,6 +89,63 @@ def cmd_mobile_api(args: argparse.Namespace) -> int:
             ),
         }
     )
+
+
+def _print_gateway_status(
+    app: Flask, effective: MobileApiConfig, tls_material: TlsMaterial | None, scheme: str
+) -> None:
+    host, port = effective.host, effective.port
+    print("AskRex mobile API gateway")
+    print(f"  Bind:       {host}:{port}")
+    services = app.extensions.get("mobile_api_services")
+    binding = getattr(services, "transport_binding", None)
+    status_origin = binding.server_url if binding is not None else f"{scheme}://{host}:{port}"
+    print(f"  Status URL: {status_origin}/mobile/status")
+    print(f"  API version: {effective.api_version}")
+    if tls_material is not None:
+        print("  TLS: enabled (desktop-owned self-signed certificate)")
+        print(f"  Certificate fingerprint (SHA-256): {tls_material.fingerprint_sha256}")
+        print(
+            f"  SPKI pin (SHA-256/base64): "
+            f"{getattr(tls_material, 'spki_pin_sha256_b64', 'unavailable')}"
+        )
+        print("  Pair mobile devices by QR before they connect.")
+    else:
+        print("  TLS: disabled (loopback development bind)")
+    print("  Press Ctrl+C to stop.")
+
+
+def cmd_mobile_api(args: argparse.Namespace) -> int:
+    """Run the mobile API gateway.
+
+    Any non-loopback bind requires usable TLS (S7): ``create_mobile_app``
+    fails closed with ``MobileTlsConfigurationError`` before a socket is ever
+    opened if TLS material cannot be provisioned. Loopback binds stay plain
+    HTTP for local development unless ``mobile_api.require_tls`` opts in.
+    """
+    if getattr(args, "check_runtime", False):
+        return _check_gateway_runtime()
+
+    managed = getattr(args, "managed", False)
+    if not _gateway_launch_allowed(args, managed):
+        return 1
+
+    from rex.config import load_config
+    from rex.mobile_api.app import create_mobile_app
+    from rex.mobile_api.auth import MobileAuthConfigurationError
+    from rex.mobile_api.tls import (
+        MobileTlsConfigurationError,
+        host_is_loopback,
+        validate_managed_gateway,
+    )
+
+    settings = load_config()
+    config = settings.mobile_api
+
+    effective = _gateway_config(args, config)
+    if effective is None:
+        return 1
+    host, port = effective.host, effective.port
 
     try:
         if managed:
@@ -131,24 +175,7 @@ def cmd_mobile_api(args: argparse.Namespace) -> int:
     if managed and ssl_context is None:
         print("Error: the managed gateway requires TLS.")
         return 1
-    print("AskRex mobile API gateway")
-    print(f"  Bind:       {host}:{port}")
-    services = app.extensions.get("mobile_api_services")
-    binding = getattr(services, "transport_binding", None)
-    status_origin = binding.server_url if binding is not None else f"{scheme}://{host}:{port}"
-    print(f"  Status URL: {status_origin}/mobile/status")
-    print(f"  API version: {effective.api_version}")
-    if tls_material is not None:
-        print("  TLS: enabled (desktop-owned self-signed certificate)")
-        print(f"  Certificate fingerprint (SHA-256): {tls_material.fingerprint_sha256}")
-        print(
-            f"  SPKI pin (SHA-256/base64): "
-            f"{getattr(tls_material, 'spki_pin_sha256_b64', 'unavailable')}"
-        )
-        print("  Pair mobile devices by QR before they connect.")
-    else:
-        print("  TLS: disabled (loopback development bind)")
-    print("  Press Ctrl+C to stop.")
+    _print_gateway_status(app, effective, tls_material, scheme)
 
     run_kwargs: dict = {"host": host, "port": port}
     if ssl_context is not None:

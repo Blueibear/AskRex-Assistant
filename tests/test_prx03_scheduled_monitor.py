@@ -833,75 +833,38 @@ def test_registered_owner_monitor_reloads_and_checks_authority_at_claim(tmp_path
     asyncio.run(_exercise_registered_monitor(tmp_path, change))
 
 
-async def _exercise_registered_monitor(tmp_path, change):
-    now = datetime(2026, 11, 24, 14, tzinfo=UTC)
-
-    def clock():
-        return now
-
-    in_recovery_transaction = False
-    retire_on_workspace_check = False
-    retire_during_workspace_check = change in {
-        "pause-in-final-recovery-workspace-check",
-        "definition-in-final-recovery-workspace-check",
-    }
-
+def _recovery_definitions(tmp_path, in_recovery_transaction, retire_on_workspace_check):
     class Definitions(AgentDefinitionStore):
         def get(self, *args, require_current_access=None, **kwargs):
-            if not in_recovery_transaction or require_current_access is None:
+            if not in_recovery_transaction.is_set() or require_current_access is None:
                 return super().get(*args, require_current_access=require_current_access, **kwargs)
             checks = 0
 
             def observe_readback():
-                nonlocal checks, retire_on_workspace_check
+                nonlocal checks
                 checks += 1
                 if checks == 2:
-                    retire_on_workspace_check = True
+                    retire_on_workspace_check.set()
                 require_current_access()
 
             return super().get(*args, require_current_access=observe_readback, **kwargs)
 
     definitions = Definitions(users_data_dir=tmp_path / "users")
-    policy = {
-        "unsupported-approval-policy": {"approval_policy": {"requires_approval": True}},
-        "invalid-resource-policy": {"resource_policy": {"max_tool_calls": -1}},
-    }.get(change, {})
-    definition = definitions.save(_definition(**policy), actor_user_id=OWNER)
-    authority = UnattendedAuthority(UnattendedGrantStore(tmp_path / "grants"), clock=clock)
-    grant = authority.grant(
-        owner_user_id=OWNER,
-        actor_user_id=OWNER,
-        kind="monitor",
-        source="schedule",
-        lifetime=timedelta(hours=1),
-    )
-    workspaces = {OWNER: frozenset({definition.workspace_scope})}
+    return definitions
 
-    def read_workspaces(owner):
-        nonlocal retire_on_workspace_check, in_recovery_transaction
-        if retire_on_workspace_check:
-            retire_on_workspace_check = False
-            in_recovery_transaction = False
-            if change == "pause-in-final-recovery-workspace-check":
-                management.update_job(job.job_id, enabled=False)
-            else:
-                definitions.save(
-                    replace(definition, instructions="Changed during recovery"), actor_user_id=OWNER
-                )
-        return workspaces.get(owner, frozenset())
 
-    jobs_file = tmp_path / "jobs.json"
-    scheduler = Scheduler(jobs_file, now_func=clock)
-    management = Scheduler(jobs_file, now_func=clock)
-    seen = []
-    recovery_reads = []
-    journal_opens = []
-    recovery_changes = {
-        "pause-during-recovery": lambda: management.update_job(job.job_id, enabled=False),
-        "workspace-during-recovery": workspaces.clear,
-        "grant-during-recovery": lambda: authority.revoke(
-            owner_user_id=OWNER, actor_user_id=OWNER, grant_id=grant.grant_id
-        ),
+def _registered_monitor_journal(
+    tmp_path,
+    change,
+    recovery_changes,
+    in_recovery_transaction,
+    claim_edit,
+    recovery_reads,
+    journal_opens,
+):
+    retire_during_workspace_check = change in {
+        "pause-in-final-recovery-workspace-check",
+        "definition-in-final-recovery-workspace-check",
     }
 
     class Journal(AgentRunStore):
@@ -928,10 +891,9 @@ async def _exercise_registered_monitor(tmp_path, change):
                 if change in recovery_changes or retire_during_workspace_check:
 
                     def trace(statement):
-                        nonlocal in_recovery_transaction
                         if statement == "BEGIN IMMEDIATE":
                             if retire_during_workspace_check:
-                                in_recovery_transaction = True
+                                in_recovery_transaction.set()
                             else:
                                 recovery_changes.pop(change)()
                         if "FROM agent_runs" in statement and "ORDER BY rowid" in statement:
@@ -942,29 +904,14 @@ async def _exercise_registered_monitor(tmp_path, change):
                     claim_edit.pop()()
                 yield connection
 
-    claim_edit = []
-
-    async def pipeline(events, admitted_definition, _authorize):
-        assert admitted_definition == definition
-        seen.append(events.context.user_id)
-
     journal = Journal(root=tmp_path / "runs")
     if change in recovery_changes or retire_during_workspace_check:
         with journal._connect(OWNER):
             pass
-    runtime = AgentRuntime(
-        definitions=definitions,
-        runs=journal,
-        engine=TurnEngine(),
-        registry=CapabilityRegistry(),
-        read_permissions=lambda _owner: frozenset(),
-        read_workspaces=read_workspaces,
-        unattended_authority=authority,
-        pipeline=pipeline,
-    )
-    monitors = OwnerAgentMonitors(
-        scheduler, runtime, definitions, authority, read_workspaces=read_workspaces
-    )
+    return journal
+
+
+def _register_and_check_binding(monitors, scheduler, management, definition, policy):
     with pytest.raises(PermissionError):
         monitors.register(actor_user_id=OTHER, agent_id=definition.agent_id, interval_seconds=60)
     if policy:
@@ -992,6 +939,186 @@ async def _exercise_registered_monitor(tmp_path, change):
     with pytest.raises(MonitorScheduleConflict):
         management.add_job(job_id="unbound", callback_name=AGENT_MONITOR_CALLBACK)
     legacy = management.add_job(name="Legacy", schedule="interval:60", callback_name="legacy")
+    return job, legacy
+
+
+async def _crash_after_claim(change, runtime, definition, job, now, scheduler):
+    class SimulatedCrash(BaseException):
+        pass
+
+    def crash_after_scheduler_claim(_job):
+        if change == "crash-after":
+            future = asyncio.run_coroutine_threadsafe(
+                runtime.invoke_unattended_monitor(
+                    definition.agent_id,
+                    TurnContext.create(
+                        user_id=OWNER,
+                        scope=TurnScope.USER,
+                        source=TurnSource.ASSISTANT,
+                        device_id=None,
+                        response_mode=ResponseMode.AUTOMATION,
+                        authorization=AuthorizationSnapshotRef("agent-monitor", "live-owner-grant"),
+                    ),
+                    workspace_scope=definition.workspace_scope,
+                    source="schedule",
+                    trigger_id=job.job_id,
+                    due_at=now,
+                ),
+                loop,
+            )
+            future.result(timeout=5)
+        raise SimulatedCrash
+
+    loop = asyncio.get_running_loop()
+    scheduler.register_callback(AGENT_MONITOR_CALLBACK, crash_after_scheduler_claim)
+    with pytest.raises(SimulatedCrash):
+        await asyncio.to_thread(scheduler.run_due_jobs, agent_monitors_only=True)
+
+
+def _change_before_claim(
+    change, definitions, definition, workspaces, revoke_grant, claim_edit, management, job
+):
+    if change == "definition":
+        definitions.save(
+            replace(definition, instructions="Changed instructions"), actor_user_id=OWNER
+        )
+    elif change == "workspace":
+        workspaces.clear()
+    elif change == "grant":
+        revoke_grant()
+    else:
+        if change == "pause":
+            claim_edit.append(lambda: management.update_job(job.job_id, enabled=False))
+        if change == "remove":
+            claim_edit.append(lambda: management.remove_job(job.job_id))
+
+
+def _assert_blocked_schedule(
+    change, persisted, now, policy, recovery_reads, journal_opens, restarted
+):
+    assert restarted.get_metrics()["total_runs"] == 0
+    if change in {"pause-during-recovery", "pause-in-final-recovery-workspace-check"}:
+        assert not persisted.enabled
+    if change in {
+        "pause-during-recovery",
+        "workspace-during-recovery",
+        "grant-during-recovery",
+        "pause-in-final-recovery-workspace-check",
+        "definition-in-final-recovery-workspace-check",
+    }:
+        assert not recovery_reads
+    if policy or change in {"workspace", "grant", "definition"}:
+        assert not journal_opens
+    if change != "remove":
+        assert persisted.next_run == now and persisted.run_count == 0
+
+
+def _assert_orphan_scope(journal, current_orphan, other_orphan):
+    current = journal.get(
+        current_orphan.run_id,
+        actor_user_id=OWNER,
+        workspace_scope=current_orphan.workspace_scope,
+    )
+    other = journal.get(
+        other_orphan.run_id, actor_user_id=OWNER, workspace_scope=other_orphan.workspace_scope
+    )
+    assert current is not None and current.status is AgentRunStatus.INTERRUPTED
+    assert other is not None and other.status is AgentRunStatus.RUNNING
+    assert journal.reconcile_interrupted(actor_user_id=OWNER) == (
+        replace(other, status=AgentRunStatus.INTERRUPTED),
+    )
+
+
+async def _check_interrupted_claim(restarted, management, job, now, seen):
+    assert await asyncio.to_thread(restarted.run_due_jobs, agent_monitors_only=True) == []
+    recovered = management.get_job(job.job_id)
+    assert recovered.run_count == 1 and recovered.next_run > now
+    assert recovered.last_interrupted_at == now and seen == [OWNER]
+
+
+async def _exercise_registered_monitor(tmp_path, change):
+    now = datetime(2026, 11, 24, 14, tzinfo=UTC)
+
+    def clock():
+        return now
+
+    in_recovery_transaction = Event()
+    retire_on_workspace_check = Event()
+    definitions = _recovery_definitions(
+        tmp_path, in_recovery_transaction, retire_on_workspace_check
+    )
+    policy = {
+        "unsupported-approval-policy": {"approval_policy": {"requires_approval": True}},
+        "invalid-resource-policy": {"resource_policy": {"max_tool_calls": -1}},
+    }.get(change, {})
+    definition = definitions.save(_definition(**policy), actor_user_id=OWNER)
+    authority = UnattendedAuthority(UnattendedGrantStore(tmp_path / "grants"), clock=clock)
+    grant = authority.grant(
+        owner_user_id=OWNER,
+        actor_user_id=OWNER,
+        kind="monitor",
+        source="schedule",
+        lifetime=timedelta(hours=1),
+    )
+    workspaces = {OWNER: frozenset({definition.workspace_scope})}
+
+    def read_workspaces(owner):
+        if retire_on_workspace_check.is_set():
+            retire_on_workspace_check.clear()
+            in_recovery_transaction.clear()
+            if change == "pause-in-final-recovery-workspace-check":
+                management.update_job(job.job_id, enabled=False)
+            else:
+                definitions.save(
+                    replace(definition, instructions="Changed during recovery"), actor_user_id=OWNER
+                )
+        return workspaces.get(owner, frozenset())
+
+    jobs_file = tmp_path / "jobs.json"
+    scheduler = Scheduler(jobs_file, now_func=clock)
+    management = Scheduler(jobs_file, now_func=clock)
+    seen = []
+    recovery_reads = []
+    journal_opens = []
+
+    def revoke_grant():
+        authority.revoke(owner_user_id=OWNER, actor_user_id=OWNER, grant_id=grant.grant_id)
+
+    recovery_changes = {
+        "pause-during-recovery": lambda: management.update_job(job.job_id, enabled=False),
+        "workspace-during-recovery": workspaces.clear,
+        "grant-during-recovery": revoke_grant,
+    }
+
+    claim_edit = []
+
+    async def pipeline(events, admitted_definition, _authorize):
+        assert admitted_definition == definition
+        seen.append(events.context.user_id)
+
+    journal = _registered_monitor_journal(
+        tmp_path,
+        change,
+        recovery_changes,
+        in_recovery_transaction,
+        claim_edit,
+        recovery_reads,
+        journal_opens,
+    )
+    runtime = AgentRuntime(
+        definitions=definitions,
+        runs=journal,
+        engine=TurnEngine(),
+        registry=CapabilityRegistry(),
+        read_permissions=lambda _owner: frozenset(),
+        read_workspaces=read_workspaces,
+        unattended_authority=authority,
+        pipeline=pipeline,
+    )
+    monitors = OwnerAgentMonitors(
+        scheduler, runtime, definitions, authority, read_workspaces=read_workspaces
+    )
+    job, legacy = _register_and_check_binding(monitors, scheduler, management, definition, policy)
 
     now = job.next_run
     if change == "orphan-in-other-workspace":
@@ -1010,39 +1137,7 @@ async def _exercise_registered_monitor(tmp_path, change):
                 monitor_occurrence=MonitorOccurrence("schedule", "other-schedule", now),
             )
     if change in {"crash-before", "crash-after"}:
-
-        class SimulatedCrash(BaseException):
-            pass
-
-        def crash_after_scheduler_claim(_job):
-            if change == "crash-after":
-                future = asyncio.run_coroutine_threadsafe(
-                    runtime.invoke_unattended_monitor(
-                        definition.agent_id,
-                        TurnContext.create(
-                            user_id=OWNER,
-                            scope=TurnScope.USER,
-                            source=TurnSource.ASSISTANT,
-                            device_id=None,
-                            response_mode=ResponseMode.AUTOMATION,
-                            authorization=AuthorizationSnapshotRef(
-                                "agent-monitor", "live-owner-grant"
-                            ),
-                        ),
-                        workspace_scope=definition.workspace_scope,
-                        source="schedule",
-                        trigger_id=job.job_id,
-                        due_at=now,
-                    ),
-                    loop,
-                )
-                future.result(timeout=5)
-            raise SimulatedCrash
-
-        loop = asyncio.get_running_loop()
-        scheduler.register_callback(AGENT_MONITOR_CALLBACK, crash_after_scheduler_claim)
-        with pytest.raises(SimulatedCrash):
-            await asyncio.to_thread(scheduler.run_due_jobs, agent_monitors_only=True)
+        await _crash_after_claim(change, runtime, definition, job, now, scheduler)
         if change == "crash-after":
             authority.revoke(owner_user_id=OWNER, actor_user_id=OWNER, grant_id=grant.grant_id)
 
@@ -1054,19 +1149,9 @@ async def _exercise_registered_monitor(tmp_path, change):
         "legacy", lambda _job: pytest.fail("monitor runner ran legacy work")
     )
     assert not await asyncio.to_thread(restarted.run_job, job.job_id, force=True)
-    if change == "definition":
-        definitions.save(
-            replace(definition, instructions="Changed instructions"), actor_user_id=OWNER
-        )
-    elif change == "workspace":
-        workspaces.clear()
-    elif change == "grant":
-        authority.revoke(owner_user_id=OWNER, actor_user_id=OWNER, grant_id=grant.grant_id)
-    else:
-        if change == "pause":
-            claim_edit.append(lambda: management.update_job(job.job_id, enabled=False))
-        if change == "remove":
-            claim_edit.append(lambda: management.remove_job(job.job_id))
+    _change_before_claim(
+        change, definitions, definition, workspaces, revoke_grant, claim_edit, management, job
+    )
 
     executed = await asyncio.to_thread(restarted.run_due_jobs, agent_monitors_only=True)
     persisted = management.get_job(job.job_id)
@@ -1085,42 +1170,15 @@ async def _exercise_registered_monitor(tmp_path, change):
             lifetime=timedelta(hours=1),
         )
         now += timedelta(minutes=1)
-        assert await asyncio.to_thread(restarted.run_due_jobs, agent_monitors_only=True) == []
-        recovered = management.get_job(job.job_id)
-        assert recovered.run_count == 1 and recovered.next_run > now
-        assert recovered.last_interrupted_at == now and seen == [OWNER]
+        await _check_interrupted_claim(restarted, management, job, now, seen)
     else:
         assert executed == [] and seen == []
-        assert restarted.get_metrics()["total_runs"] == 0
-        if change in {"pause-during-recovery", "pause-in-final-recovery-workspace-check"}:
-            assert not persisted.enabled
-        if change in {
-            "pause-during-recovery",
-            "workspace-during-recovery",
-            "grant-during-recovery",
-            "pause-in-final-recovery-workspace-check",
-            "definition-in-final-recovery-workspace-check",
-        }:
-            assert not recovery_reads
-        if policy or change in {"workspace", "grant", "definition"}:
-            assert not journal_opens
-        if change != "remove":
-            assert persisted.next_run == now and persisted.run_count == 0
+        _assert_blocked_schedule(
+            change, persisted, now, policy, recovery_reads, journal_opens, restarted
+        )
     assert management.get_job(legacy.job_id).run_count == 0
     if change == "orphan-in-other-workspace":
-        current = journal.get(
-            current_orphan.run_id,
-            actor_user_id=OWNER,
-            workspace_scope=current_orphan.workspace_scope,
-        )
-        other = journal.get(
-            other_orphan.run_id, actor_user_id=OWNER, workspace_scope=other_orphan.workspace_scope
-        )
-        assert current is not None and current.status is AgentRunStatus.INTERRUPTED
-        assert other is not None and other.status is AgentRunStatus.RUNNING
-        assert journal.reconcile_interrupted(actor_user_id=OWNER) == (
-            replace(other, status=AgentRunStatus.INTERRUPTED),
-        )
+        _assert_orphan_scope(journal, current_orphan, other_orphan)
 
 
 def test_failed_schedule_save_preserves_previous_readable_occurrence(tmp_path, monkeypatch):

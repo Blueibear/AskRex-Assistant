@@ -130,26 +130,7 @@ def test_pause_retires_timer_permission_without_retiring_other_grants(timer_case
     assert authority.check(OWNER, UnattendedKind.MONITOR, "schedule").allowed
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize(
-    "retire_at",
-    [
-        None,
-        "service_lookup",
-        "definition_service_lookup",
-        "definition_after_read",
-        "claim_lookup",
-        "recovery_lock",
-        "workspace_handoff",
-        "registration_during_consent",
-        "journal_insert",
-        "worker_timeout",
-        "unsupported_policy",
-    ],
-)
-async def test_resident_timer_recovers_one_committed_read_only_run(
-    tmp_path, monkeypatch, timer_case, retire_at
-):
+def _prepare_committed_timer(timer_case, retire_at, monkeypatch):
     clock, timers, timer, definition, definitions, authority, approve = timer_case
     if retire_at == "unsupported_policy":
         definition = replace(definition, resource_policy={"max_tool_calls": True})
@@ -179,27 +160,15 @@ async def test_resident_timer_recovers_one_committed_read_only_run(
         return timers
 
     monkeypatch.setattr(timer_monitor, "get_timekeeping_service", get_timers)
-    read = Mock(return_value="ready")
-    write = Mock()
-    tools = ToolRegistry()
-    tools.register(Tool("read_status", "Fixture read", [], [], read))
-    tools.register(Tool("write_status", "Fixture write", [], [], write, operation="mutation"))
-    dispatcher = ToolDispatcher(tools)
-    claim_reads = 0
-    recovery_reads = []
+    return definition, approval, retire_consent, replace_definition
+
+
+def _timer_journal(retire_at, retire_consent, recovery_reads):
     retire_on_claim_lookup = retire_at == "claim_lookup"
-    workspace_renewed = False
-
-    def set_workspace(allowed):
-        permissions.set_agent_workspace_grant(
-            OWNER, definition.workspace_scope, actor_user_id=OWNER, allowed=allowed
-        )
-
-    if retire_at == "workspace_handoff":
-        monkeypatch.setattr(permissions, "_get_db_path", lambda: tmp_path / "users.db")
-        set_workspace(True)
 
     class Runs(AgentRunStore):
+        claim_reads = 0
+
         def has_timer_occurrence(self, occurrence, **kwargs):
             nonlocal retire_on_claim_lookup
             if retire_on_claim_lookup:
@@ -212,13 +181,12 @@ async def test_resident_timer_recovers_one_committed_read_only_run(
             with super()._connect(owner, **kwargs) as db:
 
                 def retire(statement):
-                    nonlocal claim_reads
                     if retire_at == "recovery_lock" and statement == "BEGIN IMMEDIATE":
                         retire_consent()
                     if "SELECT run_id, holder_id FROM agent_runs" in statement:
                         recovery_reads.append(statement)
                     if statement.startswith("SELECT 1 FROM agent_monitor_occurrences"):
-                        claim_reads += 1
+                        self.claim_reads += 1
                     if retire_at == "journal_insert" and statement.startswith(
                         "INSERT INTO agent_runs"
                     ):
@@ -227,7 +195,16 @@ async def test_resident_timer_recovers_one_committed_read_only_run(
                 db.set_trace_callback(retire)
                 yield db
 
-    contexts = []
+    return Runs
+
+
+def _timer_tools(retire_at, contexts):
+    read = Mock(return_value="ready")
+    write = Mock()
+    tools = ToolRegistry()
+    tools.register(Tool("read_status", "Fixture read", [], [], read))
+    tools.register(Tool("write_status", "Fixture write", [], [], write, operation="mutation"))
+    dispatcher = ToolDispatcher(tools)
 
     async def pipeline(events, *_args):
         contexts.append(events.context)
@@ -238,6 +215,129 @@ async def test_resident_timer_recovers_one_committed_read_only_run(
             raise TimeoutError("synthetic worker timeout")
         return "ready"
 
+    return read, write, tools, pipeline
+
+
+def _observe_timer_read(monkeypatch, timers, retire_at, replace_definition):
+    get_timer = timers.get_timer
+
+    def read_then_replace(*args, **kwargs):
+        record = get_timer(*args, **kwargs)
+        if retire_at == "definition_after_read":
+            replace_definition()
+        return record
+
+    read_timer = Mock(wraps=read_then_replace)
+    monkeypatch.setattr(timers, "get_timer", read_timer)
+    return read_timer
+
+
+def _check_timer_history(retire_at, contexts, journal, definition, claimed):
+    if retire_at == "worker_timeout":
+        assert contexts[0].cancellation.reason is None
+        with journal._connect(OWNER) as db:
+            assert db.execute("SELECT status FROM agent_runs").fetchone()[0] == "failed"
+    history = journal.recent_for_agent(
+        definition.agent_id,
+        actor_user_id=OWNER,
+        workspace_scope=definition.workspace_scope,
+        is_current_visit=lambda: True,
+    )
+    assert len(history) == int(claimed)
+    if claimed:
+        assert history[0][3] == TIMER_AGENT_SOURCE
+
+
+async def _check_timer_restart(install, clock, occurrence, read, retire_at, definition, ctx):
+    restarted, reopened, _ = install()
+    clock.return_value += timedelta(minutes=1)
+    try:
+        assert TIMER_AGENT_JOB_ID in await asyncio.to_thread(
+            restarted.run_due_jobs, owner_automation_only=True
+        )
+        assert reopened.has_timer_occurrence(occurrence, actor_user_id=OWNER)
+        assert read.call_count == 1
+        if retire_at == "workspace_handoff":
+            clock.return_value += timedelta(minutes=1)
+            await asyncio.to_thread(restarted.run_due_jobs, owner_automation_only=True)
+            assert read.call_count == 1
+        with pytest.raises(AgentOccurrenceClaimed):
+            reopened.start(
+                replace(definition, workspace_scope="new-workspace"),
+                ctx,
+                workspace_scope="new-workspace",
+                monitor_occurrence=replace(occurrence, due_at=clock()),
+                check_admission=lambda: None,
+            )
+    finally:
+        reopened.close()
+
+
+def _check_timer_admission(retire_at, settled, journal, recovery_reads, workspace_read, read_timer):
+    assert (TIMER_AGENT_JOB_ID in settled) == (retire_at != "registration_during_consent")
+    if retire_at in {"claim_lookup", "definition_after_read"}:
+        assert not journal.claim_reads
+    if retire_at == "recovery_lock":
+        assert not recovery_reads
+    if retire_at == "registration_during_consent":
+        workspace_read.assert_not_called()
+        read_timer.assert_not_called()
+
+
+def _pause_timer_after_consent(monkeypatch, authority, approval, scheduler):
+    read_approval = authority.timer_agent_approval
+
+    def pause_after_consent(owner):
+        saved = read_approval(owner)
+        assert saved == approval
+        scheduler.update_job(TIMER_AGENT_JOB_ID, enabled=False)
+        return saved
+
+    monkeypatch.setattr(authority, "timer_agent_approval", pause_after_consent)
+
+
+def _timer_workspace(tmp_path, monkeypatch, definition, retire_at):
+    def set_workspace(allowed):
+        permissions.set_agent_workspace_grant(
+            OWNER, definition.workspace_scope, actor_user_id=OWNER, allowed=allowed
+        )
+
+    if retire_at == "workspace_handoff":
+        monkeypatch.setattr(permissions, "_get_db_path", lambda: tmp_path / "users.db")
+        set_workspace(True)
+    return set_workspace
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "retire_at",
+    [
+        None,
+        "service_lookup",
+        "definition_service_lookup",
+        "definition_after_read",
+        "claim_lookup",
+        "recovery_lock",
+        "workspace_handoff",
+        "registration_during_consent",
+        "journal_insert",
+        "worker_timeout",
+        "unsupported_policy",
+    ],
+)
+async def test_resident_timer_recovers_one_committed_read_only_run(
+    tmp_path, monkeypatch, timer_case, retire_at
+):
+    clock, timers, timer, _, definitions, authority, _ = timer_case
+    definition, approval, retire_consent, replace_definition = _prepare_committed_timer(
+        timer_case, retire_at, monkeypatch
+    )
+    recovery_reads = []
+    Runs = _timer_journal(retire_at, retire_consent, recovery_reads)
+    contexts = []
+    read, write, tools, pipeline = _timer_tools(retire_at, contexts)
+    workspace_renewed = False
+    set_workspace = _timer_workspace(tmp_path, monkeypatch, definition, retire_at)
     db_root = tmp_path / "journal"
 
     def read_workspaces(owner):
@@ -322,39 +422,18 @@ async def test_resident_timer_recovers_one_committed_read_only_run(
             due_at=occurrence.due_at,
         )
     assert not scheduler.run_job(TIMER_AGENT_JOB_ID, manual=True)
-    get_timer = timers.get_timer
-
-    def read_then_replace(*args, **kwargs):
-        record = get_timer(*args, **kwargs)
-        if retire_at == "definition_after_read":
-            replace_definition()
-        return record
-
-    read_timer = Mock(wraps=read_then_replace)
-    monkeypatch.setattr(timers, "get_timer", read_timer)
+    read_timer = _observe_timer_read(monkeypatch, timers, retire_at, replace_definition)
+    workspace_read = None
     if retire_at == "registration_during_consent":
         workspace_read = Mock(wraps=read_workspaces)
-        read_approval = authority.timer_agent_approval
-
-        def pause_after_consent(owner):
-            saved = read_approval(owner)
-            assert saved == approval
-            scheduler.update_job(TIMER_AGENT_JOB_ID, enabled=False)
-            return saved
-
+        _pause_timer_after_consent(monkeypatch, authority, approval, scheduler)
         read_workspaces = workspace_read
-        monkeypatch.setattr(authority, "timer_agent_approval", pause_after_consent)
     clock.return_value += timedelta(minutes=1)
     try:
         settled = await asyncio.to_thread(scheduler.run_due_jobs, owner_automation_only=True)
-        assert (TIMER_AGENT_JOB_ID in settled) == (retire_at != "registration_during_consent")
-        if retire_at in {"claim_lookup", "definition_after_read"}:
-            assert not claim_reads
-        if retire_at == "recovery_lock":
-            assert not recovery_reads
-        if retire_at == "registration_during_consent":
-            workspace_read.assert_not_called()
-            read_timer.assert_not_called()
+        _check_timer_admission(
+            retire_at, settled, journal, recovery_reads, workspace_read, read_timer
+        )
         claimed = retire_at in {None, "worker_timeout"}
         assert journal.has_timer_occurrence(occurrence, actor_user_id=OWNER) == claimed
         assert read.call_count == int(claimed)
@@ -368,44 +447,11 @@ async def test_resident_timer_recovers_one_committed_read_only_run(
             read_timer.assert_called_once()
         elif not claimed:
             return
-        if retire_at == "worker_timeout":
-            assert contexts[0].cancellation.reason is None
-            with journal._connect(OWNER) as db:
-                assert db.execute("SELECT status FROM agent_runs").fetchone()[0] == "failed"
-        history = journal.recent_for_agent(
-            definition.agent_id,
-            actor_user_id=OWNER,
-            workspace_scope=definition.workspace_scope,
-            is_current_visit=lambda: True,
-        )
-        assert len(history) == int(claimed)
-        if claimed:
-            assert history[0][3] == TIMER_AGENT_SOURCE
+        _check_timer_history(retire_at, contexts, journal, definition, claimed)
     finally:
         journal.close()
 
-    restarted, reopened, _ = install()
-    clock.return_value += timedelta(minutes=1)
-    try:
-        assert TIMER_AGENT_JOB_ID in await asyncio.to_thread(
-            restarted.run_due_jobs, owner_automation_only=True
-        )
-        assert reopened.has_timer_occurrence(occurrence, actor_user_id=OWNER)
-        assert read.call_count == 1
-        if retire_at == "workspace_handoff":
-            clock.return_value += timedelta(minutes=1)
-            await asyncio.to_thread(restarted.run_due_jobs, owner_automation_only=True)
-            assert read.call_count == 1
-        with pytest.raises(AgentOccurrenceClaimed):
-            reopened.start(
-                replace(definition, workspace_scope="new-workspace"),
-                ctx,
-                workspace_scope="new-workspace",
-                monitor_occurrence=replace(occurrence, due_at=clock()),
-                check_admission=lambda: None,
-            )
-    finally:
-        reopened.close()
+    await _check_timer_restart(install, clock, occurrence, read, retire_at, definition, ctx)
 
 
 @pytest.mark.anyio

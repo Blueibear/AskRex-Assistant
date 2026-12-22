@@ -44,7 +44,11 @@ from rex.assistant_errors import ConfigurationError
 from rex.ha.configured import HAConnection
 from rex.ha.light_read import read_home_light_state
 from rex.permissions import Permission, get_permissions, list_home_permission_owners
-from rex.proactivity.unattended import HomeLightAgentApproval, UnattendedAuthority
+from rex.proactivity.unattended import (
+    HomeLightAgentApproval,
+    HomeLightAgentTarget,
+    UnattendedAuthority,
+)
 from rex.proactivity.workspace_grant import ResidentWorkspaceGrant
 from rex.runtime.cancellation import TurnCancelledError
 from rex.runtime.turn import (
@@ -113,70 +117,55 @@ def _wait_for_light_read(
     return None
 
 
-def read_approved_home_light(
-    owner: str,
-    approval: HomeLightAgentApproval,
-    *,
-    authority: UnattendedAuthority,
-    agent_is_current: Callable[[], bool],
-    registration_is_current: Callable[[], bool],
-    poll_deadline: float | None = None,
-    is_stopping: Callable[[], bool] | None = None,
-) -> HomeLightObservation | None:
-    """Return a current on/off sample. Any missing evidence breaks observation."""
-    target = approval.grant.home_light_agent_target
-    if approval.grant.owner_user_id != owner or target is None:
-        return None
-    expected_connection = target.connection_digest
+@dataclass(frozen=True, slots=True, repr=False)
+class _LightReadAccess:
+    owner: str
+    approval: HomeLightAgentApproval
+    authority: UnattendedAuthority
+    agent_is_current: Callable[[], bool]
+    registration_is_current: Callable[[], bool]
+    expected_connection: str
 
-    def allowed() -> bool:
+    def allowed(self) -> bool:
         return (
-            registration_is_current()
-            and authority.home_light_agent_approval(owner) == approval
-            and _home_permission_current(owner)
-            and agent_is_current() is True
-            and _home_permission_current(owner)
-            and authority.home_light_agent_approval(owner) == approval
-            and registration_is_current()
-            and _home_permission_current(owner)
-            and registration_is_current()
+            self.registration_is_current()
+            and self.authority.home_light_agent_approval(self.owner) == self.approval
+            and _home_permission_current(self.owner)
+            and self.agent_is_current() is True
+            and _home_permission_current(self.owner)
+            and self.authority.home_light_agent_approval(self.owner) == self.approval
+            and self.registration_is_current()
+            and _home_permission_current(self.owner)
+            and self.registration_is_current()
         )
 
-    def matches(connection: HAConnection | None) -> bool:
+    def matches(self, connection: HAConnection | None) -> bool:
         return connection is not None and hmac.compare_digest(
-            connection.digest(), expected_connection
+            connection.digest(), self.expected_connection
         )
 
-    def connection_current(expected: HAConnection) -> bool:
+    def connection_current(self, expected: HAConnection) -> bool:
         current = HAConnection.read_current()
         return (
             current is not None
             and current.timeout == expected.timeout
-            and matches(current)
-            and _home_permission_current(owner)
-            and registration_is_current()
+            and self.matches(current)
+            and _home_permission_current(self.owner)
+            and self.registration_is_current()
         )
 
-    try:
-        if not allowed():
-            return None
-        connection = HAConnection.read_current()
-        if (
-            connection is None
-            or not matches(connection)
-            or not isfinite(connection.timeout)
-            or connection.timeout <= 0
-        ):
-            return None
-        deadline = monotonic() + min(connection.timeout, _POLL_INTERVAL_SECONDS)
-        if poll_deadline is not None:
-            deadline = min(deadline, poll_deadline)
-
+    def read(
+        self,
+        connection: HAConnection,
+        target: HomeLightAgentTarget,
+        deadline: float,
+        is_stopping: Callable[[], bool] | None,
+    ) -> dict[str, Any] | None:
         def may_dispatch() -> bool:
             return (
                 monotonic() < deadline
-                and allowed()
-                and connection_current(connection)
+                and self.allowed()
+                and self.connection_current(connection)
                 and monotonic() < deadline
             )
 
@@ -195,15 +184,17 @@ def read_approved_home_light(
         if (
             sample is None
             or monotonic() >= deadline
-            or not allowed()
-            or not matches(HAConnection.read_current())
-            or not allowed()
-            or not connection_current(connection)
+            or not self.allowed()
+            or not self.matches(HAConnection.read_current())
+            or not self.allowed()
+            or not self.connection_current(connection)
             or monotonic() >= deadline
         ):
             return None
-    except (ConfigurationError, OSError, ValueError, sqlite3.Error, requests.RequestException):
-        return None
+        return sample
+
+
+def _light_observation(sample: dict[str, Any]) -> HomeLightObservation | None:
     state = sample.get("state")
     changed = sample.get("last_changed")
     if (state != "on" and state != "off") or not isinstance(changed, str) or len(changed) > 40:
@@ -216,6 +207,48 @@ def read_approved_home_light(
     if changed_at.utcoffset() is None or changed_at > sampled_at:
         return None
     return HomeLightObservation(state, changed_at.astimezone(UTC), sampled_at)
+
+
+def read_approved_home_light(
+    owner: str,
+    approval: HomeLightAgentApproval,
+    *,
+    authority: UnattendedAuthority,
+    agent_is_current: Callable[[], bool],
+    registration_is_current: Callable[[], bool],
+    poll_deadline: float | None = None,
+    is_stopping: Callable[[], bool] | None = None,
+) -> HomeLightObservation | None:
+    """Return a current on/off sample. Any missing evidence breaks observation."""
+    target = approval.grant.home_light_agent_target
+    if approval.grant.owner_user_id != owner or target is None:
+        return None
+    access = _LightReadAccess(
+        owner,
+        approval,
+        authority,
+        agent_is_current,
+        registration_is_current,
+        target.connection_digest,
+    )
+    try:
+        if not access.allowed():
+            return None
+        connection = HAConnection.read_current()
+        if (
+            connection is None
+            or not access.matches(connection)
+            or not isfinite(connection.timeout)
+            or connection.timeout <= 0
+        ):
+            return None
+        deadline = monotonic() + min(connection.timeout, _POLL_INTERVAL_SECONDS)
+        if poll_deadline is not None:
+            deadline = min(deadline, poll_deadline)
+        sample = access.read(connection, target, deadline, is_stopping)
+    except (ConfigurationError, OSError, ValueError, sqlite3.Error, requests.RequestException):
+        return None
+    return _light_observation(sample) if sample is not None else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +332,103 @@ def install_resident_home_light_monitor(
     scheduler.register_callback(HOME_LIGHT_AGENT_JOB_ID, poll)
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _LightPollAccess:
+    owner: str
+    target: HomeLightAgentTarget
+    definitions: AgentDefinitionStore
+    workspace: ResidentWorkspaceGrant
+    registration_current: Callable[[], bool]
+    consent_current: Callable[[], bool]
+
+    def access_current(self) -> bool:
+        return (
+            self.registration_current()
+            and self.consent_current()
+            and self.workspace.is_current()
+            and self.registration_current()
+            and self.consent_current()
+            and self.registration_current()
+        )
+
+    def require_access(self) -> None:
+        if not self.access_current():
+            raise PermissionError("Home Assistant light agent access changed")
+
+    def agent_current(self) -> bool:
+        self.require_access()
+        definition = self.definitions.get(
+            self.owner,
+            self.target.agent.agent_id,
+            actor_user_id=self.owner,
+            require_current_access=self.require_access,
+        )
+        return (
+            definition is not None
+            and definition.lifecycle_status is AgentLifecycle.ACTIVE
+            and self.target.agent.workspace_scope == definition.workspace_scope
+            and self.target.agent.definition_digest == definition_revision(definition)
+            and supports_agent_execution_policy(definition)
+            and self.access_current()
+        )
+
+    def source_current(self) -> bool:
+        if not self.access_current():
+            return False
+        connection = HAConnection.read_current()
+        return (
+            connection is not None
+            and hmac.compare_digest(connection.digest(), self.target.connection_digest)
+            and self.access_current()
+        )
+
+
+_SettleLight = Callable[
+    [HomeLightAgentApproval, MonitorOccurrence, Callable[[], bool], ResidentWorkspaceGrant],
+    bool,
+]
+
+
+def _update_light_baseline(
+    baseline: _LightBaseline,
+    previous: _LightBaseline,
+    access: _LightPollAccess,
+    settle: _SettleLight,
+) -> _LightBaseline | None:
+    sample = baseline.observation
+    if (
+        sample.sampled_at <= previous.observation.sampled_at
+        or sample.changed_at < previous.observation.changed_at
+        or (
+            sample.changed_at == previous.observation.changed_at
+            and sample.state != previous.observation.state
+        )
+    ):
+        return None
+    if not 0 < baseline.observed - previous.observed <= _MAX_SAMPLE_GAP_SECONDS:
+        return baseline
+    event = None
+    if sample.changed_at == previous.observation.changed_at:
+        event = previous.pending
+    elif (
+        previous.observation.state != sample.state
+        and previous.observation.sampled_at < sample.changed_at
+        and baseline.approval.grant.created_at < sample.changed_at
+        and access.agent_current()
+    ):
+        key = hashlib.sha256(
+            f"{access.target.binding(access.owner)}:{sample.changed_at.isoformat()}:{sample.state}".encode(
+                "ascii"
+            )
+        ).hexdigest()
+        event = MonitorOccurrence(HOME_LIGHT_AGENT_SOURCE, key, sample.changed_at)
+    if event is not None and not settle(
+        baseline.approval, event, access.source_current, access.workspace
+    ):
+        return replace(baseline, pending=event)
+    return baseline
+
+
 def _poll_owner_light(
     owner: str,
     definitions: AgentDefinitionStore,
@@ -310,10 +440,7 @@ def _poll_owner_light(
     is_stopping: Callable[[], bool],
     poll_deadline: float,
     previous: _LightBaseline | None,
-    settle: Callable[
-        [HomeLightAgentApproval, MonitorOccurrence, Callable[[], bool], ResidentWorkspaceGrant],
-        bool,
-    ],
+    settle: _SettleLight,
 ) -> _LightBaseline | None:
     if not registration_current():
         return None
@@ -336,49 +463,14 @@ def _poll_owner_light(
         return None
     workspace = ResidentWorkspaceGrant(revision, read_revision)
 
-    def access_current() -> bool:
-        return (
-            registration_current()
-            and consent_current()
-            and workspace.is_current()
-            and registration_current()
-            and consent_current()
-            and registration_current()
-        )
-
-    def require_access() -> None:
-        if not access_current():
-            raise PermissionError("Home Assistant light agent access changed")
-
-    def agent_current() -> bool:
-        require_access()
-        definition = definitions.get(
-            owner, target.agent.agent_id, actor_user_id=owner, require_current_access=require_access
-        )
-        return (
-            definition is not None
-            and definition.lifecycle_status is AgentLifecycle.ACTIVE
-            and target.agent.workspace_scope == definition.workspace_scope
-            and target.agent.definition_digest == definition_revision(definition)
-            and supports_agent_execution_policy(definition)
-            and access_current()
-        )
-
-    def source_current() -> bool:
-        if not access_current():
-            return False
-        connection = HAConnection.read_current()
-        return (
-            connection is not None
-            and hmac.compare_digest(connection.digest(), target.connection_digest)
-            and access_current()
-        )
-
+    access = _LightPollAccess(
+        owner, target, definitions, workspace, registration_current, consent_current
+    )
     sample = read_approved_home_light(
         owner,
         approval,
         authority=authority,
-        agent_is_current=agent_current,
+        agent_is_current=access.agent_current,
         registration_is_current=registration_current,
         poll_deadline=poll_deadline,
         is_stopping=is_stopping,
@@ -388,35 +480,7 @@ def _poll_owner_light(
     baseline = _LightBaseline(approval, generation, sample, monotonic())
     if previous is None or previous.approval != approval or previous.generation != generation:
         return baseline
-    if (
-        sample.sampled_at <= previous.observation.sampled_at
-        or sample.changed_at < previous.observation.changed_at
-        or (
-            sample.changed_at == previous.observation.changed_at
-            and sample.state != previous.observation.state
-        )
-    ):
-        return None
-    if not 0 < baseline.observed - previous.observed <= _MAX_SAMPLE_GAP_SECONDS:
-        return baseline
-    event = None
-    if sample.changed_at == previous.observation.changed_at:
-        event = previous.pending
-    elif (
-        previous.observation.state != sample.state
-        and previous.observation.sampled_at < sample.changed_at
-        and approval.grant.created_at < sample.changed_at
-        and agent_current()
-    ):
-        key = hashlib.sha256(
-            f"{target.binding(owner)}:{sample.changed_at.isoformat()}:{sample.state}".encode(
-                "ascii"
-            )
-        ).hexdigest()
-        event = MonitorOccurrence(HOME_LIGHT_AGENT_SOURCE, key, sample.changed_at)
-    if event is not None and not settle(approval, event, source_current, workspace):
-        return replace(baseline, pending=event)
-    return baseline
+    return _update_light_baseline(baseline, previous, access, settle)
 
 
 def _settle_light_occurrence(

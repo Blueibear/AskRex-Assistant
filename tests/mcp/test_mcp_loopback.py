@@ -530,6 +530,137 @@ def test_loopback_legacy_session_is_closed_when_cancellation_arrives_during_init
         assert requests[1][3]["Mcp-Session-Id"] == "exact-session"
 
 
+def _send_resumed_catalog(handler, case, current, replace_draft):
+    if case == "replaced_during_stalled_resume":
+        replace_draft(stall=True)
+    elif case == "redirect":
+        _reply(handler, status=307, headers=(("Location", "/other"),))
+    elif case == "repeat_id":
+        _reply(handler, b"id: catalog-1\ndata:\n\n", media_type="text/event-stream")
+    else:
+        if case == "retired_during_resume":
+            current.clear()
+        elif case == "replaced_during_resume":
+            replace_draft()
+        headers = (
+            (("Mcp-Session-Id", "different-session"),) if case == "changed_resume_session" else ()
+        )
+        data = _result(1, tools=[{"name": "sample_tool", "inputSchema": {"type": "object"}}])
+        _reply(
+            handler,
+            b"id: catalog-2\ndata: " + data + b"\n\n",
+            media_type="text/event-stream",
+            headers=headers,
+        )
+
+
+def _send_interrupted_chunks(handler, case, event, current, release_chunk):
+    if case == "interrupted_chunk_result":
+        event += b"data: " + _result(1, tools=[]) + b"\n\n"
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.send_header("Transfer-Encoding", "chunked")
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    for chunk in (event[:5], event[5:]):
+        handler.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+    if case == "interrupted_chunk_data":
+        handler.wfile.write(b"10\r\ndata:")
+    elif case == "interrupted_chunk_trailer":
+        handler.wfile.write(b"0\r\nX-Test-Trailer: incomplete\r\n")
+    elif case == "interrupted_chunk_cancelled":
+        handler.wfile.write(b"10\r\ndata:")
+        current.clear()
+        release_chunk.wait(timeout=2)
+    elif case == "interrupted_chunk_wire_limit":
+        # Valid trailers consume wire bytes but do not add catalog bytes.
+        handler.wfile.write(b"0\r\n" + (b"X-Test: " + b"a" * 1024 + b"\r\n") * 65)
+        handler.wfile.write(b"\r\n")
+
+
+def _send_initial_catalog(handler, case, current, release_chunk):
+    event = b"id: catalog-1\ndata:\n\n"
+    if case == "invalid_id":
+        event = b"id: catalog\x00-1\ndata:\n\n"
+    elif case == "retry_deadline":
+        event += b"retry: 30000\n\n"
+    if case.startswith("interrupted_chunk"):
+        _send_interrupted_chunks(handler, case, event, current, release_chunk)
+    elif case in {"interrupted_length", "interrupted_result"}:
+        if case == "interrupted_result":
+            event += b"data: " + _result(1, tools=[]) + b"\n\n"
+        else:
+            event += b"id: unfinished\ndata: {"
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Content-Length", str(len(event) + 20))
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        handler.wfile.write(event)
+    else:
+        _reply(handler, event, media_type="text/event-stream")
+
+
+def _assert_resume_outcome(case, review, release_chunk):
+    if case in {"ready", "interrupted_length", "interrupted_chunk"}:
+        snapshot = review()
+        assert snapshot is not None
+        assert (snapshot.owner_user_id, snapshot.workspace_scope) == ("alice", "demo")
+        assert [tool.name for tool in snapshot.tools] == ["sample_tool"]
+    elif case in {"retired", "replaced", "retired_during_resume", "replaced_during_resume"}:
+        with pytest.raises(McpCancelledError):
+            review()
+    elif case in {
+        "interrupted_chunk_cancelled",
+        "replaced_during_stalled_list",
+        "replaced_during_stalled_resume",
+    }:
+        try:
+            with pytest.raises(McpCancelledError):
+                review()
+        finally:
+            release_chunk.set()
+    elif case == "interrupted_chunk_wire_limit":
+        with pytest.raises(McpProtocolError, match="wire byte limit"):
+            review()
+    elif case == "retry_deadline":
+        with pytest.raises(McpTimeoutError, match="retry exceeds"):
+            review()
+    elif case == "changed_resume_session":
+        with pytest.raises(McpProtocolError, match="session identity changed"):
+            review()
+    else:
+        with pytest.raises(McpProtocolError):
+            review()
+
+
+def _assert_resume_requests(case, requests):
+    methods = [method for method, *_ in requests]
+    if case == "modern":
+        assert methods == ["POST"]
+    elif case in {
+        "ready",
+        "interrupted_length",
+        "interrupted_chunk",
+        "repeat_id",
+        "redirect",
+        "retired_during_resume",
+        "replaced_during_resume",
+        "replaced_during_stalled_resume",
+        "changed_resume_session",
+    }:
+        assert methods == ["POST", "POST", "POST", "GET", "DELETE"]
+        _, path, body, headers = requests[3]
+        assert path == "/mcp" and body is None
+        assert headers["Mcp-Session-Id"] == "exact-session"
+        assert headers["MCP-Protocol-Version"] == "2025-11-25"
+        assert headers["Last-Event-ID"] == "catalog-1"
+        assert headers["Accept"] == "text/event-stream"
+        assert headers.get("Authorization") is None
+    else:
+        assert methods == ["POST", "POST", "POST", "DELETE"]
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -563,39 +694,16 @@ def test_saved_loopback_resume_uses_exact_session_and_current_draft(tmp_path, ca
     current.set()
     release_chunk = threading.Event()
 
-    def stall_after_replacement():
+    def replace_draft(*, stall=False):
         store.save(replace(draft, max_message_bytes=2048), **scope)
-        release_chunk.wait(timeout=3)
+        if stall:
+            release_chunk.wait(timeout=3)
 
     def reply(handler, body):
         if handler.command == "DELETE":
             _reply(handler, status=204)
         elif handler.command == "GET":
-            if case == "replaced_during_stalled_resume":
-                stall_after_replacement()
-            elif case == "redirect":
-                _reply(handler, status=307, headers=(("Location", "/other"),))
-            elif case == "repeat_id":
-                _reply(handler, b"id: catalog-1\ndata:\n\n", media_type="text/event-stream")
-            else:
-                if case == "retired_during_resume":
-                    current.clear()
-                elif case == "replaced_during_resume":
-                    store.save(replace(draft, max_message_bytes=2048), **scope)
-                headers = (
-                    (("Mcp-Session-Id", "different-session"),)
-                    if case == "changed_resume_session"
-                    else ()
-                )
-                data = _result(
-                    1, tools=[{"name": "sample_tool", "inputSchema": {"type": "object"}}]
-                )
-                _reply(
-                    handler,
-                    b"id: catalog-2\ndata: " + data + b"\n\n",
-                    media_type="text/event-stream",
-                    headers=headers,
-                )
+            _send_resumed_catalog(handler, case, current, replace_draft)
         elif body["method"] == "initialize":
             _reply(
                 handler,
@@ -610,52 +718,13 @@ def test_saved_loopback_resume_uses_exact_session_and_current_draft(tmp_path, ca
         elif body["method"] == "notifications/initialized":
             _reply(handler, status=202)
         elif case == "replaced_during_stalled_list":
-            stall_after_replacement()
+            replace_draft(stall=True)
         else:
             if case == "retired":
                 current.clear()
             elif case == "replaced":
-                store.save(replace(draft, max_message_bytes=2048), **scope)
-            event = b"id: catalog-1\ndata:\n\n"
-            if case == "invalid_id":
-                event = b"id: catalog\x00-1\ndata:\n\n"
-            elif case == "retry_deadline":
-                event += b"retry: 30000\n\n"
-            if case.startswith("interrupted_chunk"):
-                if case == "interrupted_chunk_result":
-                    event += b"data: " + _result(1, tools=[]) + b"\n\n"
-                handler.send_response(200)
-                handler.send_header("Content-Type", "text/event-stream")
-                handler.send_header("Transfer-Encoding", "chunked")
-                handler.send_header("Connection", "close")
-                handler.end_headers()
-                for chunk in (event[:5], event[5:]):
-                    handler.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
-                if case == "interrupted_chunk_data":
-                    handler.wfile.write(b"10\r\ndata:")
-                elif case == "interrupted_chunk_trailer":
-                    handler.wfile.write(b"0\r\nX-Test-Trailer: incomplete\r\n")
-                elif case == "interrupted_chunk_cancelled":
-                    handler.wfile.write(b"10\r\ndata:")
-                    current.clear()
-                    release_chunk.wait(timeout=2)
-                elif case == "interrupted_chunk_wire_limit":
-                    # Valid trailers consume wire bytes but do not add catalog bytes.
-                    handler.wfile.write(b"0\r\n" + (b"X-Test: " + b"a" * 1024 + b"\r\n") * 65)
-                    handler.wfile.write(b"\r\n")
-            elif case in {"interrupted_length", "interrupted_result"}:
-                if case == "interrupted_result":
-                    event += b"data: " + _result(1, tools=[]) + b"\n\n"
-                else:
-                    event += b"id: unfinished\ndata: {"
-                handler.send_response(200)
-                handler.send_header("Content-Type", "text/event-stream")
-                handler.send_header("Content-Length", str(len(event) + 20))
-                handler.send_header("Connection", "close")
-                handler.end_headers()
-                handler.wfile.write(event)
-            else:
-                _reply(handler, event, media_type="text/event-stream")
+                replace_draft()
+            _send_initial_catalog(handler, case, current, release_chunk)
 
     with _fixture(reply) as (draft, requests):
         store.save(draft, **scope)
@@ -682,61 +751,8 @@ def test_saved_loopback_resume_uses_exact_session_and_current_draft(tmp_path, ca
         )
         assert requests == []
 
-        if case in {"ready", "interrupted_length", "interrupted_chunk"}:
-            snapshot = review()
-            assert snapshot is not None
-            assert (snapshot.owner_user_id, snapshot.workspace_scope) == ("alice", "demo")
-            assert [tool.name for tool in snapshot.tools] == ["sample_tool"]
-        elif case in {"retired", "replaced", "retired_during_resume", "replaced_during_resume"}:
-            with pytest.raises(McpCancelledError):
-                review()
-        elif case in {
-            "interrupted_chunk_cancelled",
-            "replaced_during_stalled_list",
-            "replaced_during_stalled_resume",
-        }:
-            try:
-                with pytest.raises(McpCancelledError):
-                    review()
-            finally:
-                release_chunk.set()
-        elif case == "interrupted_chunk_wire_limit":
-            with pytest.raises(McpProtocolError, match="wire byte limit"):
-                review()
-        elif case == "retry_deadline":
-            with pytest.raises(McpTimeoutError, match="retry exceeds"):
-                review()
-        elif case == "changed_resume_session":
-            with pytest.raises(McpProtocolError, match="session identity changed"):
-                review()
-        else:
-            with pytest.raises(McpProtocolError):
-                review()
-
-        methods = [method for method, *_ in requests]
-        if case == "modern":
-            assert methods == ["POST"]
-        elif case in {
-            "ready",
-            "interrupted_length",
-            "interrupted_chunk",
-            "repeat_id",
-            "redirect",
-            "retired_during_resume",
-            "replaced_during_resume",
-            "replaced_during_stalled_resume",
-            "changed_resume_session",
-        }:
-            assert methods == ["POST", "POST", "POST", "GET", "DELETE"]
-            _, path, body, headers = requests[3]
-            assert path == "/mcp" and body is None
-            assert headers["Mcp-Session-Id"] == "exact-session"
-            assert headers["MCP-Protocol-Version"] == "2025-11-25"
-            assert headers["Last-Event-ID"] == "catalog-1"
-            assert headers["Accept"] == "text/event-stream"
-            assert headers.get("Authorization") is None
-        else:
-            assert methods == ["POST", "POST", "POST", "DELETE"]
+        _assert_resume_outcome(case, review, release_chunk)
+        _assert_resume_requests(case, requests)
         if case != "modern":
             assert requests[-1][3]["Mcp-Session-Id"] == "exact-session"
             assert requests[-1][3].get("Last-Event-ID") is None

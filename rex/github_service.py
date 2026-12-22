@@ -17,7 +17,7 @@ import logging
 import re
 import subprocess
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -740,6 +740,45 @@ class GitHubService:
         except Exception:
             logger.warning("GitHub write audit unavailable")
 
+    def _check_request_authority(self, method: str, decision: GitHubDecision | None) -> bool:
+        """Validate the request and return whether it must be sent as a single write."""
+        is_write = method.upper() != "GET"
+        if decision is not None and not (decision.allowed and decision.credential_ref):
+            raise GitHubAuthorizationError(decision)
+        if is_write and decision is None:
+            raise GitHubAuthorizationError(
+                GitHubDecision(
+                    Decision.DENY, "write_without_authorization", GitHubOperation.READ, None
+                )
+            )
+        if decision is not None and self.api_base != _GITHUB_API:
+            raise _WriteAccessError("GitHub write credentials require the GitHub.com API")
+        return is_write
+
+    def _request_headers(
+        self, decision: GitHubDecision | None, legacy_token: str | None
+    ) -> dict[str, str]:
+        if decision is not None:
+            self._require_current_write_grant(decision)
+        token = self._get_grant_token(decision) if decision is not None else legacy_token
+        return {
+            "Authorization": f"token {token}",
+            "Accept": "application/vnd.github.v3+json",
+        }
+
+    @staticmethod
+    def _response_payload(response: requests.Response, *, scoped: bool) -> dict[str, Any]:
+        if scoped and not 200 <= response.status_code < 300:
+            raise requests.exceptions.HTTPError(
+                "Unexpected GitHub response to a scoped request", response=response
+            )
+        response.raise_for_status()
+
+        if response.status_code == 204:  # No content
+            return {"status": "success"}
+
+        return response.json()  # type: ignore[no-any-return]
+
     def _make_request(
         self,
         method: str,
@@ -774,30 +813,14 @@ class GitHubService:
                 return self._mock_data[mock_key]  # type: ignore[no-any-return]
             return {"message": "Mock data not found"}
 
-        is_write = method.upper() != "GET"
-        if decision is not None and not (decision.allowed and decision.credential_ref):
-            raise GitHubAuthorizationError(decision)
-        if is_write and decision is None:
-            raise GitHubAuthorizationError(
-                GitHubDecision(
-                    Decision.DENY, "write_without_authorization", GitHubOperation.READ, None
-                )
-            )
-        if decision is not None and self.api_base != _GITHUB_API:
-            raise _WriteAccessError("GitHub write credentials require the GitHub.com API")
+        is_write = self._check_request_authority(method, decision)
         url = f"{self.api_base}{endpoint}"
         legacy_token = self._get_token() if decision is None else None
         write_pending = False
 
         def _do_request() -> dict[str, Any]:
             nonlocal write_pending
-            if decision is not None:
-                self._require_current_write_grant(decision)
-            token = self._get_grant_token(decision) if decision is not None else legacy_token
-            headers = {
-                "Authorization": f"token {token}",
-                "Accept": "application/vnd.github.v3+json",
-            }
+            headers = self._request_headers(decision, legacy_token)
             if decision is None:
                 response = requests.request(
                     method=method, url=url, headers=headers, json=data, params=params, timeout=30
@@ -830,16 +853,7 @@ class GitHubService:
                     if is_write and _rejected(response.status_code):
                         write_pending = False
                         raise requests.exceptions.HTTPError("GitHub rejected the write")
-                if not 200 <= response.status_code < 300:
-                    raise requests.exceptions.HTTPError(
-                        "Unexpected GitHub response to a scoped request", response=response
-                    )
-            response.raise_for_status()
-
-            if response.status_code == 204:  # No content
-                return {"status": "success"}
-
-            return response.json()  # type: ignore[no-any-return]
+            return self._response_payload(response, scoped=decision is not None)
 
         retry_policy = RetryPolicy(
             attempts=3,
@@ -861,9 +875,15 @@ class GitHubService:
                     raise RuntimeError("GitHub API request failed") from None
                 raise
 
+        return self._retry_read(_do_request, retry_policy, scoped=decision is not None)
+
+    @staticmethod
+    def _retry_read(
+        request: Callable[[], dict[str, Any]], retry_policy: RetryPolicy, *, scoped: bool
+    ) -> dict[str, Any]:
         try:
             return retry_call(
-                _do_request,
+                request,
                 policy=retry_policy,
                 on_retry=lambda attempt, _exc, delay: logger.warning(
                     "GitHub request failed (attempt %d/%d). Retrying in %.1fs",
@@ -873,7 +893,7 @@ class GitHubService:
                 ),
             )
         except requests.exceptions.RequestException as e:
-            if decision is not None:
+            if scoped:
                 raise RuntimeError("GitHub API request failed") from None
             raise RuntimeError(f"GitHub API request failed: {str(e)}") from e
 

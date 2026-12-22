@@ -91,6 +91,72 @@ def test_observation_target_is_one_exact_light(consent, entity_id):
         replace(consent[4]["target"], entity_id=entity_id)
 
 
+def _retire_on_approval_recheck(
+    monkeypatch,
+    scenario,
+    consent,
+    current_connection,
+    dispatch_reads,
+    permissions,
+    registration_current,
+):
+    authority, _, _, connection, _, _ = consent
+    read_approval = authority.home_light_agent_approval
+    checks_since_connection_read = 0
+
+    def read_and_retire(owner):
+        nonlocal checks_since_connection_read
+        result = read_approval(owner)
+        before_dispatch = not dispatch_reads() and current_connection.called
+        before_return = dispatch_reads() > 0 and current_connection.call_count > dispatch_reads()
+        if (scenario.endswith("-before-dispatch") and before_dispatch) or (
+            scenario.endswith("-before-return") and before_return
+        ):
+            checks_since_connection_read += 1
+            if checks_since_connection_read == 2:
+                if scenario.startswith("permission"):
+                    permissions.return_value = []
+                elif scenario.startswith("registration"):
+                    registration_current.return_value = False
+                else:
+                    current_connection.return_value = replace(connection, token="rotated")
+        return result
+
+    monkeypatch.setattr(authority, "home_light_agent_approval", read_and_retire)
+
+
+def _read_light_state(scenario, consent, permissions, current_connection, elapsed, before):
+    authority, _, clock, connection, _, _ = consent
+    if scenario == "timeout":
+        raise requests.Timeout()
+    if scenario == "late-sample":
+        elapsed.return_value = connection.timeout + 0.01
+    if scenario == "permission-withdrawn-during-read":
+        permissions.return_value = []
+    if scenario == "connection-replaced-during-read":
+        current_connection.return_value = replace(connection, token="rotated")
+    if scenario == "expired-during-read":
+        clock.return_value += timedelta(hours=24)
+    if scenario == "revoked-during-read":
+        authority.clear_home_light_agent_consent(
+            owner_user_id=OWNER, actor_user_id=OWNER, require_current_review=lambda: None
+        )
+    return Mock(
+        status_code=200,
+        **{
+            "json.return_value": {
+                "entity_id": "light.other" if scenario == "other-entity" else "light.desk",
+                "state": "unavailable" if scenario == "unknown" else "on",
+                "last_changed": {
+                    "missing-change-time": None,
+                    "future-change-time": (before + timedelta(days=1)).isoformat(),
+                    "naive-change-time": before.replace(tzinfo=None).isoformat(),
+                }.get(scenario, before.isoformat()),
+            }
+        },
+    )
+
+
 @pytest.mark.parametrize(
     ("scenario", "observed", "reads"),
     [
@@ -119,7 +185,7 @@ def test_observation_target_is_one_exact_light(consent, entity_id):
     ],
 )
 def test_observation_rechecks_live_authority(consent, monkeypatch, scenario, observed, reads):
-    authority, _, clock, connection, request, digest = consent
+    authority, _, _, connection, request, digest = consent
     current_connection = Mock(return_value=connection)
     permissions = Mock(return_value=[Permission.ha_control])
     registration_current = Mock(return_value=True)
@@ -140,64 +206,23 @@ def test_observation_rechecks_live_authority(consent, monkeypatch, scenario, obs
     connection_reads_at_dispatch = 0
 
     if scenario.endswith(("-before-dispatch", "-before-return")):
-        read_approval = authority.home_light_agent_approval
-        checks_since_connection_read = 0
-
-        def read_and_retire(owner):
-            nonlocal checks_since_connection_read
-            result = read_approval(owner)
-            before_dispatch = not connection_reads_at_dispatch and current_connection.called
-            before_return = (
-                connection_reads_at_dispatch > 0
-                and current_connection.call_count > connection_reads_at_dispatch
-            )
-            if (scenario.endswith("-before-dispatch") and before_dispatch) or (
-                scenario.endswith("-before-return") and before_return
-            ):
-                checks_since_connection_read += 1
-                if checks_since_connection_read == 2:
-                    if scenario.startswith("permission"):
-                        permissions.return_value = []
-                    elif scenario.startswith("registration"):
-                        registration_current.return_value = False
-                    else:
-                        current_connection.return_value = replace(connection, token="rotated")
-            return result
-
-        monkeypatch.setattr(authority, "home_light_agent_approval", read_and_retire)
+        _retire_on_approval_recheck(
+            monkeypatch,
+            scenario,
+            consent,
+            current_connection,
+            lambda: connection_reads_at_dispatch,
+            permissions,
+            registration_current,
+        )
 
     def get(url, **options):
         nonlocal connection_reads_at_dispatch
         connection_reads_at_dispatch = current_connection.call_count
         assert url == "https://home.example/api/states/light.desk"
         assert options["allow_redirects"] is False
-        if scenario == "timeout":
-            raise requests.Timeout()
-        if scenario == "late-sample":
-            elapsed.return_value = connection.timeout + 0.01
-        if scenario == "permission-withdrawn-during-read":
-            permissions.return_value = []
-        if scenario == "connection-replaced-during-read":
-            current_connection.return_value = replace(connection, token="rotated")
-        if scenario == "expired-during-read":
-            clock.return_value += timedelta(hours=24)
-        if scenario == "revoked-during-read":
-            authority.clear_home_light_agent_consent(
-                owner_user_id=OWNER, actor_user_id=OWNER, require_current_review=lambda: None
-            )
-        return Mock(
-            status_code=200,
-            **{
-                "json.return_value": {
-                    "entity_id": "light.other" if scenario == "other-entity" else "light.desk",
-                    "state": "unavailable" if scenario == "unknown" else "on",
-                    "last_changed": {
-                        "missing-change-time": None,
-                        "future-change-time": (before + timedelta(days=1)).isoformat(),
-                        "naive-change-time": before.replace(tzinfo=None).isoformat(),
-                    }.get(scenario, before.isoformat()),
-                }
-            },
+        return _read_light_state(
+            scenario, consent, permissions, current_connection, elapsed, before
         )
 
     reader = Mock(side_effect=get)

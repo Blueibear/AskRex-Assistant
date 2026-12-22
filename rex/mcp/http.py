@@ -90,9 +90,34 @@ def _sse_events(body: bytes, position: _StreamPosition | None) -> Iterator[bytes
             position.retry_ms = int(delay) if len(delay) <= 9 else 1_000_000_000
 
 
-def _catalog_result(
-    reply: HttpReply, request_id: int, *, position: _StreamPosition | None = None
+def _catalog_frame_result(
+    frame: bytes, request_id: int, *, is_stream: bool
 ) -> dict[str, Any] | None:
+    """Return a matching result, ignoring only SSE notifications."""
+    try:
+        message = decode_message(frame)
+    except ValueError as exc:
+        raise McpProtocolError(str(exc)) from None
+    if "method" in message:
+        if (
+            is_stream
+            and isinstance(message["method"], str)
+            and not {"id", "result", "error"}.intersection(message)
+        ):
+            return None
+        raise McpProtocolError("Unexpected MCP HTTP server request")
+    result = message.get("result")
+    if (
+        type(message.get("id")) is not int
+        or message["id"] != request_id
+        or "error" in message
+        or not isinstance(result, dict)
+    ):
+        raise McpProtocolError("MCP HTTP response does not match the catalog request")
+    return result
+
+
+def _catalog_is_stream(reply: HttpReply, position: _StreamPosition | None) -> bool:
     if reply.status != 200:
         raise McpProtocolError("MCP HTTP catalog request was refused")
     media_type = reply.content_type.partition(";")[0].strip().lower()
@@ -101,6 +126,13 @@ def _catalog_result(
     is_stream = media_type == "text/event-stream"
     if not reply.complete and (position is None or not is_stream):
         raise McpProtocolError("MCP HTTP catalog body ended prematurely")
+    return is_stream
+
+
+def _catalog_result(
+    reply: HttpReply, request_id: int, *, position: _StreamPosition | None = None
+) -> dict[str, Any] | None:
+    is_stream = _catalog_is_stream(reply, position)
     if position is not None:
         position.event_id = None
     frames = _sse_events(reply.body, position) if is_stream else iter((reply.body,))
@@ -108,26 +140,9 @@ def _catalog_result(
     for frame in frames:
         if is_stream and not frame:
             continue  # Older Streamable HTTP can start an SSE stream with empty data.
-        try:
-            message = decode_message(frame)
-        except ValueError as exc:
-            raise McpProtocolError(str(exc)) from None
-        if "method" in message:
-            if (
-                is_stream
-                and isinstance(message["method"], str)
-                and not {"id", "result", "error"}.intersection(message)
-            ):
-                continue
-            raise McpProtocolError("Unexpected MCP HTTP server request")
-        result = message.get("result")
-        if (
-            type(message.get("id")) is not int
-            or message["id"] != request_id
-            or "error" in message
-            or not isinstance(result, dict)
-        ):
-            raise McpProtocolError("MCP HTTP response does not match the catalog request")
+        result = _catalog_frame_result(frame, request_id, is_stream=is_stream)
+        if result is None:
+            continue
         if matched_result is not None:
             raise McpProtocolError("MCP HTTP stream repeated the catalog response")
         matched_result = result

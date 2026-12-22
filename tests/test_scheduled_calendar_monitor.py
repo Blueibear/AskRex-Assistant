@@ -512,6 +512,87 @@ def test_resident_calendar_runs_only_the_preset_poll_and_preserves_its_schedule(
     assert not restarted.get_job(CALENDAR_MONITOR_JOB_ID).enabled
 
 
+def _calendar_recovery_store(retire, revoke_monitor, pause_during_workspace_check, recovery_reads):
+    from rex.agents.run import AgentRunStore
+
+    class Runs(AgentRunStore):
+        @contextmanager
+        def _connect(self, owner, **kwargs):
+            with super()._connect(owner, **kwargs) as db:
+                if retire in {"recovery_lock", "definition_during_recovery", "unsupported_policy"}:
+
+                    def trace(statement):
+                        if statement == "BEGIN IMMEDIATE":
+                            if retire == "recovery_lock":
+                                revoke_monitor()
+                            elif retire == "definition_during_recovery":
+                                pause_during_workspace_check.set()
+                        if "SELECT run_id, holder_id FROM agent_runs" in statement:
+                            recovery_reads.append(statement)
+
+                    db.set_trace_callback(trace)
+                yield db
+
+    return Runs
+
+
+def _retire_calendar_authority(
+    monkeypatch,
+    retire,
+    runtime,
+    definition,
+    revoke_monitor,
+    lookups,
+    set_workspace,
+    workspace_renewed,
+):
+    if retire == "workspace_renewed_before_admission":
+        invoke = runtime.invoke_calendar_monitor
+
+        async def renew_then_invoke(*args, **kwargs):
+            if not workspace_renewed.is_set():
+                set_workspace(False)
+                set_workspace(True)
+                workspace_renewed.set()
+            return await invoke(*args, **kwargs)
+
+        monkeypatch.setattr(runtime, "invoke_calendar_monitor", renew_then_invoke)
+    if retire == "recovery":
+        reconcile = runtime.reconcile_interrupted
+
+        def reconcile_then_revoke(owner, *, workspace_scope, require_current):
+            assert workspace_scope == definition.workspace_scope
+            reconcile(owner, workspace_scope=workspace_scope, require_current=require_current)
+            revoke_monitor()
+
+        monkeypatch.setattr(runtime, "reconcile_interrupted", reconcile_then_revoke)
+    if retire in {"recovery", "claim_lookup"}:
+
+        def lookup(occurrence, **_scope):
+            lookups.append(occurrence)
+            if retire == "claim_lookup" and len(lookups) == 1:
+                revoke_monitor()
+            return True
+
+        monkeypatch.setattr(runtime, "monitor_was_claimed", lookup)
+
+
+def _install_calendar_poll(scheduler, monitors, retire, source):
+    on_events = partial(monitors.run_calendar_events, asyncio.get_running_loop())
+
+    def poll_agent(*args):
+        if retire == "feed":
+            source["source"] += ".replacement.ics"
+        if retire == "registration":
+            scheduler.update_job(CALENDAR_MONITOR_JOB_ID, enabled=False)
+        on_events(*args)
+
+    calendar_monitor.install_resident_calendar_monitor(
+        scheduler, is_stopping=lambda: False, run_agent=poll_agent
+    )
+    return scheduler
+
+
 @pytest.mark.parametrize(
     "retire",
     [
@@ -584,8 +665,8 @@ def test_resident_calendar_dispatch_replay_and_retirement(
     executed = []
     lookups = []
     recovery_reads = []
-    pause_during_workspace_check = False
-    workspace_renewed = False
+    pause_during_workspace_check = Event()
+    workspace_renewed = Event()
 
     def set_workspace(allowed):
         permissions.set_agent_workspace_grant(
@@ -601,24 +682,9 @@ def test_resident_calendar_dispatch_replay_and_retirement(
             owner_user_id="alice", actor_user_id="alice", grant_id=read_ticket.grant_id
         )
 
-    class Runs(AgentRunStore):
-        @contextmanager
-        def _connect(self, owner, **kwargs):
-            with super()._connect(owner, **kwargs) as db:
-                if retire in {"recovery_lock", "definition_during_recovery", "unsupported_policy"}:
-
-                    def trace(statement):
-                        nonlocal pause_during_workspace_check
-                        if statement == "BEGIN IMMEDIATE":
-                            if retire == "recovery_lock":
-                                revoke_monitor()
-                            elif retire == "definition_during_recovery":
-                                pause_during_workspace_check = True
-                        if "SELECT run_id, holder_id FROM agent_runs" in statement:
-                            recovery_reads.append(statement)
-
-                    db.set_trace_callback(trace)
-                yield db
+    Runs = _calendar_recovery_store(
+        retire, revoke_monitor, pause_during_workspace_check, recovery_reads
+    )
 
     async def run():
         async def pipeline(events, active, _authorize):
@@ -629,9 +695,8 @@ def test_resident_calendar_dispatch_replay_and_retirement(
             scheduler = Scheduler(jobs, now_func=lambda: now)
 
             def read_workspaces(_owner):
-                nonlocal pause_during_workspace_check
-                if pause_during_workspace_check:
-                    pause_during_workspace_check = False
+                if pause_during_workspace_check.is_set():
+                    pause_during_workspace_check.clear()
                     definitions.restrict_definition(
                         definition,
                         actor_user_id="alice",
@@ -656,54 +721,20 @@ def test_resident_calendar_dispatch_replay_and_retirement(
                 unattended_authority=authority,
                 **workspace_options,
             )
-            if retire == "workspace_renewed_before_admission":
-                invoke = runtime.invoke_calendar_monitor
-
-                async def renew_then_invoke(*args, **kwargs):
-                    nonlocal workspace_renewed
-                    if not workspace_renewed:
-                        set_workspace(False)
-                        set_workspace(True)
-                        workspace_renewed = True
-                    return await invoke(*args, **kwargs)
-
-                monkeypatch.setattr(runtime, "invoke_calendar_monitor", renew_then_invoke)
-            if retire == "recovery":
-                reconcile = runtime.reconcile_interrupted
-
-                def reconcile_then_revoke(owner, *, workspace_scope, require_current):
-                    assert workspace_scope == definition.workspace_scope
-                    reconcile(
-                        owner, workspace_scope=workspace_scope, require_current=require_current
-                    )
-                    revoke_monitor()
-
-                monkeypatch.setattr(runtime, "reconcile_interrupted", reconcile_then_revoke)
-            if retire in {"recovery", "claim_lookup"}:
-
-                def lookup(occurrence, **_scope):
-                    lookups.append(occurrence)
-                    if retire == "claim_lookup" and len(lookups) == 1:
-                        revoke_monitor()
-                    return True
-
-                monkeypatch.setattr(runtime, "monitor_was_claimed", lookup)
+            _retire_calendar_authority(
+                monkeypatch,
+                retire,
+                runtime,
+                definition,
+                revoke_monitor,
+                lookups,
+                set_workspace,
+                workspace_renewed,
+            )
             monitors = OwnerAgentMonitors(
                 scheduler, runtime, definitions, authority, **workspace_options
             )
-            on_events = partial(monitors.run_calendar_events, asyncio.get_running_loop())
-
-            def poll_agent(*args):
-                if retire == "feed":
-                    source["source"] += ".replacement.ics"
-                if retire == "registration":
-                    scheduler.update_job(CALENDAR_MONITOR_JOB_ID, enabled=False)
-                on_events(*args)
-
-            calendar_monitor.install_resident_calendar_monitor(
-                scheduler, is_stopping=lambda: False, run_agent=poll_agent
-            )
-            return scheduler
+            return _install_calendar_poll(scheduler, monitors, retire, source)
 
         nonlocal now
         with closing(Runs(root=paths)) as runs:
@@ -711,7 +742,7 @@ def test_resident_calendar_dispatch_replay_and_retirement(
             now += timedelta(minutes=5)
             await asyncio.to_thread(scheduler.run_due_jobs, owner_automation_only=True)
             if retire == "workspace_renewed_before_admission":
-                assert workspace_renewed and executed == []
+                assert workspace_renewed.is_set() and executed == []
                 with runs._connect("alice") as db:
                     assert db.execute("SELECT 1 FROM agent_monitor_occurrences").fetchall() == []
         if retire in {None, "resume", "workspace_renewed_before_admission"}:
@@ -741,54 +772,8 @@ def test_resident_calendar_dispatch_replay_and_retirement(
     assert inbox("alice").get_unread() == []
 
 
-@pytest.mark.parametrize(
-    "retire",
-    [
-        "replacement",
-        "pause",
-        "pause-resume",
-        "replace-job",
-        "source",
-        "source-reenabled",
-        "opt-out",
-        "revoke",
-        "resolve",
-        "multiple-conflicts",
-        "expiry",
-        "quiet-hours-during-review",
-        "opt-out-during-review",
-        "shutdown-during-registration-read",
-        "shutdown-during-source-read",
-    ],
-)
-def test_resident_calendar_reuses_one_authorized_read_for_passive_overlap_review(
-    calendar_monitor_setup, tmp_path, monkeypatch, retire
-):
+def _overlap_feed(raw, retire):
     from pathlib import Path
-    from types import SimpleNamespace
-
-    import rex.assistant as assistant_module
-    from rex.assistant import Assistant
-    from rex.context.privacy import ContextPrivacyPreferenceStore
-    from rex.context.source_policy import ContextSourcePolicyStore, ContextSourceType
-    from rex.output_routing import runtime as routing_runtime
-    from rex.suggestions.engine import SuggestionEngine
-
-    authority, raw, inbox = calendar_monitor_setup
-    now = datetime(2030, 1, 5, 11, 55, tzinfo=UTC)
-    quiet = False
-    stopping = False
-
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return now
-
-    monkeypatch.setattr(calendar_monitor, "datetime", Clock)
-    monkeypatch.setattr(assistant_module, "datetime", Clock)
-    monkeypatch.setattr(routing_runtime, "optional_output_in_quiet_hours", lambda _owner: quiet)
-    read = Mock(wraps=calendar_monitor.read_scheduled_ics_file)
-    monkeypatch.setattr(calendar_monitor, "read_scheduled_ics_file", read)
 
     feed = Path(raw["calendar"]["accounts"][0]["ics"]["source"])
     original = feed.read_text(encoding="utf-8")
@@ -813,7 +798,46 @@ def test_resident_calendar_reuses_one_authorized_read_for_passive_overlap_review
         original.replace("END:VCALENDAR", additional_events + "END:VCALENDAR"),
         encoding="utf-8",
     )
-    monitor = _grant(authority, "monitor")
+    return feed, original, expected
+
+
+def _assert_initial_overlap(scheduler, assistant, expected, engine, inbox, read):
+    assert scheduler.run_due_jobs(owner_automation_only=True) == [CALENDAR_MONITOR_JOB_ID]
+    assert assistant.review_deferred_contextual_suggestions("alice") == (expected,)
+    assert assistant.review_deferred_contextual_suggestions("bob") == ()
+    assert engine.take_contextual_text("alice") is None
+    assert inbox("alice").get_unread() == []
+    read.assert_called_once()
+
+
+def _change_calendar_registration(retire, raw, scheduler, assistant, policy):
+    if retire == "replacement":
+        raw["calendar"]["accounts"][0]["ics"]["source"] += ".replacement"
+    elif retire == "pause":
+        scheduler.update_job(CALENDAR_MONITOR_JOB_ID, enabled=False)
+    elif retire == "pause-resume":
+        scheduler.update_job(CALENDAR_MONITOR_JOB_ID, enabled=False)
+        scheduler.update_job(CALENDAR_MONITOR_JOB_ID, enabled=True)
+    elif retire == "replace-job":
+        assert scheduler.remove_job(CALENDAR_MONITOR_JOB_ID)
+        calendar_monitor.install_resident_calendar_monitor(
+            scheduler, is_stopping=lambda: False, record_review=assistant.record_calendar_review
+        )
+    elif retire == "source":
+        policy.set_context_enabled("alice", "integration:calendar", False)
+    elif retire == "source-reenabled":
+        policy.set_context_enabled("alice", "integration:calendar", False)
+        policy.set_context_enabled("alice", "integration:calendar", True)
+
+
+def _setup_overlap_review(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from rex.assistant import Assistant
+    from rex.context.privacy import ContextPrivacyPreferenceStore
+    from rex.context.source_policy import ContextSourcePolicyStore, ContextSourceType
+    from rex.suggestions.engine import SuggestionEngine
+
     policy = ContextSourcePolicyStore(tmp_path / "policy")
     policy.register_source(
         "integration:calendar", ContextSourceType.INTEGRATION, owner_user_id="alice"
@@ -832,36 +856,71 @@ def test_resident_calendar_reuses_one_authorized_read_for_passive_overlap_review
     assistant._suggestion_engine = engine
     assert engine._contextual_slot("alice", key="another-suggestion", reserve=True)
     assert not engine.can_offer_contextual_suggestion("alice")
+    return assistant, policy, preferences, engine
+
+
+@pytest.mark.parametrize(
+    "retire",
+    [
+        "replacement",
+        "pause",
+        "pause-resume",
+        "replace-job",
+        "source",
+        "source-reenabled",
+        "opt-out",
+        "revoke",
+        "resolve",
+        "multiple-conflicts",
+        "expiry",
+        "quiet-hours-during-review",
+        "opt-out-during-review",
+        "shutdown-during-registration-read",
+        "shutdown-during-source-read",
+    ],
+)
+def test_resident_calendar_reuses_one_authorized_read_for_passive_overlap_review(
+    calendar_monitor_setup, tmp_path, monkeypatch, retire
+):
+    import rex.assistant as assistant_module
+    from rex.output_routing import runtime as routing_runtime
+
+    authority, raw, inbox = calendar_monitor_setup
+    now = datetime(2030, 1, 5, 11, 55, tzinfo=UTC)
+    quiet = False
+    stopping = False
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(calendar_monitor, "datetime", Clock)
+    monkeypatch.setattr(assistant_module, "datetime", Clock)
+    monkeypatch.setattr(routing_runtime, "optional_output_in_quiet_hours", lambda _owner: quiet)
+    read = Mock(wraps=calendar_monitor.read_scheduled_ics_file)
+    monkeypatch.setattr(calendar_monitor, "read_scheduled_ics_file", read)
+
+    feed, original, expected = _overlap_feed(raw, retire)
+    monitor = _grant(authority, "monitor")
+    assistant, policy, preferences, engine = _setup_overlap_review(tmp_path, monkeypatch)
 
     scheduler = Scheduler(tmp_path / "scheduler.json", now_func=lambda: now)
     calendar_monitor.install_resident_calendar_monitor(
         scheduler, is_stopping=lambda: stopping, record_review=assistant.record_calendar_review
     )
     now += timedelta(minutes=5)
-    assert scheduler.run_due_jobs(owner_automation_only=True) == [CALENDAR_MONITOR_JOB_ID]
-    assert assistant.review_deferred_contextual_suggestions("alice") == (expected,)
-    assert assistant.review_deferred_contextual_suggestions("bob") == ()
-    assert engine.take_contextual_text("alice") is None
-    assert inbox("alice").get_unread() == []
-    read.assert_called_once()
+    _assert_initial_overlap(scheduler, assistant, expected, engine, inbox, read)
 
-    if retire == "replacement":
-        raw["calendar"]["accounts"][0]["ics"]["source"] += ".replacement"
-    elif retire == "pause":
-        scheduler.update_job(CALENDAR_MONITOR_JOB_ID, enabled=False)
-    elif retire == "pause-resume":
-        scheduler.update_job(CALENDAR_MONITOR_JOB_ID, enabled=False)
-        scheduler.update_job(CALENDAR_MONITOR_JOB_ID, enabled=True)
-    elif retire == "replace-job":
-        assert scheduler.remove_job(CALENDAR_MONITOR_JOB_ID)
-        calendar_monitor.install_resident_calendar_monitor(
-            scheduler, is_stopping=lambda: False, record_review=assistant.record_calendar_review
-        )
-    elif retire == "source":
-        policy.set_context_enabled("alice", "integration:calendar", False)
-    elif retire == "source-reenabled":
-        policy.set_context_enabled("alice", "integration:calendar", False)
-        policy.set_context_enabled("alice", "integration:calendar", True)
+    if retire in {
+        "replacement",
+        "pause",
+        "pause-resume",
+        "replace-job",
+        "source",
+        "source-reenabled",
+    }:
+        _change_calendar_registration(retire, raw, scheduler, assistant, policy)
     elif retire == "opt-out":
         preferences.set_proactive_assistance(
             owner_user_id="alice", enabled=False, actor_user_id="alice"
@@ -920,9 +979,13 @@ def test_resident_calendar_reuses_one_authorized_read_for_passive_overlap_review
     restored = {"source-reenabled", "pause-resume", "replace-job"}
     if retire in restored:
         now += timedelta(minutes=5)
-        assert scheduler.run_due_jobs(owner_automation_only=True) == [CALENDAR_MONITOR_JOB_ID]
-        assert assistant.review_deferred_contextual_suggestions("alice") == (expected,)
+        _assert_overlap_restored(scheduler, assistant, expected)
     assert read.call_count == (2 if retire in restored | {"resolve"} else 1)
+
+
+def _assert_overlap_restored(scheduler, assistant, expected):
+    assert scheduler.run_due_jobs(owner_automation_only=True) == [CALENDAR_MONITOR_JOB_ID]
+    assert assistant.review_deferred_contextual_suggestions("alice") == (expected,)
 
 
 @pytest.mark.parametrize(

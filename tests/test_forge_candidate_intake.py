@@ -583,52 +583,7 @@ def test_forge_offline_read_refuses_changed_input(tmp_path, monkeypatch, change)
         offline_review._read_input(path, 1024)
 
 
-@pytest.mark.parametrize(
-    ("variant", "expected_code"),
-    [
-        ("standard_library", 0),
-        ("absent_manifest", 1),
-        ("unsupported_manifest", 1),
-        ("undeclared_import", 1),
-        ("bundled_import_present", 0),
-        ("bundled_import_missing", 1),
-        ("bundled_from_module_missing", 1),
-        ("bundled_namespace_child_present", 0),
-        ("bundled_namespace_child_missing", 1),
-        ("bundled_namespace_metadata", 0),
-        ("bundled_namespace_special_child_missing", 1),
-        ("bundled_namespace_special_child_present", 0),
-        ("bundled_import_case_mismatch", 1),
-        ("bundled_module_is_not_package", 1),
-        ("relative_module_present", 0),
-        ("relative_module_missing", 1),
-        ("relative_module_case_mismatch", 1),
-        ("relative_parent_present", 0),
-        ("relative_parent_attribute", 0),
-        ("relative_namespace_child_missing", 1),
-        ("relative_named_namespace_child_present", 0),
-        ("relative_named_namespace_child_missing", 1),
-        ("relative_regular_package_attribute", 0),
-        ("relative_above_root", 1),
-        ("relative_top_level", 1),
-        ("non_wheel_entry", 0),
-        ("wheel_directory_limit", 2),
-        ("unexpected_wheel", 2),
-        ("changed_review", 2),
-        ("matching_examples", 0),
-        ("mismatched_example", 1),
-        ("invalid_example", 1),
-        ("oversized_example", 2),
-        ("changed_input_example", 2),
-        ("changed_output_example", 2),
-        ("rewritten_input_example", 2),
-        ("rewritten_output_example", 2),
-        ("wheel_added_during_example_check", 2),
-    ],
-)
-def test_offline_review_of_explicitly_empty_dependency_set(
-    tmp_path, capsys, monkeypatch, variant, expected_code
-):
+def _empty_dependency_files(variant):
     files = {**package(), "capability.py": b"import re\n" + package()["capability.py"]}
     if variant != "absent_manifest":
         files["requirements.txt"] = b"# No third-party dependencies.\n"
@@ -698,56 +653,10 @@ def test_offline_review_of_explicitly_empty_dependency_set(
         files["fixture_bundle/nested/member.py"] = b"value = 1\n"
     if variant == "relative_regular_package_attribute":
         files["fixture_bundle/__init__.py"] = b"package_value = 1\n"
-    example_statuses = {
-        "matching_examples": ("matches", "matches"),
-        "mismatched_example": ("matches", "mismatch"),
-        "invalid_example": ("invalid_document", "matches"),
-        "oversized_example": None,
-        "changed_input_example": None,
-        "changed_output_example": None,
-        "rewritten_input_example": None,
-        "rewritten_output_example": None,
-        "wheel_added_during_example_check": None,
-    }
-    example_args: list[str] = []
-    if variant in example_statuses:
-        files["output.json"] = b'{"type":"object","properties":{"count":{"type":"integer"}}}'
-        input_example = tmp_path / "input-example.json"
-        output_example = tmp_path / "output-example.json"
-        input_example.write_bytes(
-            {
-                "invalid_example": b'{"private-example":}',
-                "oversized_example": b" " * 100_000,
-            }.get(variant, b'{"literal":"private-example"}')
-        )
-        output_example.write_bytes(
-            b'{"count":"private-example"}' if variant == "mismatched_example" else b'{"count":3}'
-        )
-        example_args = [
-            "--input-example",
-            str(input_example),
-            "--output-example",
-            str(output_example),
-        ]
-    users = tmp_path / "users"
-    store = ForgeCandidateStore(root=users)
-    candidate = seal(files)
-    scope = {"actor_user_id": candidate.owner_user_id, "workspace_scope": candidate.workspace_scope}
-    store.save(candidate, **scope)
-    wheels = tmp_path / "wheels"
-    wheels.mkdir()
-    if variant in {"non_wheel_entry", "wheel_directory_limit"}:
-        monkeypatch.setattr(offline_review, "_MAX_WHEEL_SET_PATHS", 1)
-        (wheels / "notes.txt").write_text("Synthetic reviewer notes", encoding="utf-8")
-    if variant == "wheel_directory_limit":
-        (wheels / "other.txt").touch()
-    if variant == "unexpected_wheel":
-        (wheels / "fixture-1-py3-none-any.whl").write_bytes(b"unexpected fixture bytes")
-    document = tmp_path / "independent-review.json"
-    review = json.dumps(
-        {"schema_version": 1, "candidate_digest": candidate.digest, "artifacts": {}}
-    ).encode()
-    document.write_bytes(review + (b" " if variant == "changed_review" else b""))
+    return files, variant in bundled_imports or variant in relative_imports
+
+
+def _change_example_review_inputs(monkeypatch, variant, input_example, output_example, wheels):
     if variant.startswith(("changed_", "rewritten_")) and variant.endswith("_example"):
         changed = input_example if variant.endswith("input_example") else output_example
         load_candidate = ForgeCandidateStore.get
@@ -787,6 +696,142 @@ def test_offline_review_of_explicitly_empty_dependency_set(
 
         monkeypatch.setattr(offline_review, "_current_input", add_wheel_during_final_example_check)
 
+
+def _assert_example_report(report, result, example_status):
+    assert "private-example" not in report
+    assert "input-example.json" not in report
+    if example_status is None:
+        assert "input_example_status" not in result and "output_example_status" not in result
+    else:
+        assert (result["input_example_status"], result["output_example_status"]) == example_status
+
+
+def _assert_empty_dependency_intake(result, variant, expected_code):
+    assert ("review_inputs_sha256" in result) == (expected_code == 0)
+    if expected_code != 2:
+        assert result["dependency_manifest_status"] == {
+            "absent_manifest": "manifest_absent",
+            "unsupported_manifest": "unsupported_manifest",
+        }.get(variant, "empty_manifest")
+        assert result["wheel_metadata_status_counts"] == {}
+    if variant == "wheel_directory_limit":
+        assert result["reason"] == "Forge review wheel directory exceeds its entry limit"
+    if variant.startswith(("changed_", "rewritten_")) and variant.endswith("_example"):
+        assert result["reason"] == "Forge schema example changed during intake"
+    if variant == "wheel_added_during_example_check":
+        assert result["reason"] == "Forge review wheel directory changed during intake"
+
+
+def _assert_empty_dependency_sources(result, expected_code, uses_bundle):
+    if uses_bundle:
+        assert result["unmatched_bundled_import_count"] == expected_code
+        assert result["unmatched_source_import_count"] == 0
+        assert result["source_status"] == "parsed"
+    if expected_code == 0:
+        assert result["dependency_free_reviewed"] is True
+        assert result["approved_publishers_closed"] is False
+        assert result["status"] == "quarantined"
+
+
+@pytest.mark.parametrize(
+    ("variant", "expected_code"),
+    [
+        ("standard_library", 0),
+        ("absent_manifest", 1),
+        ("unsupported_manifest", 1),
+        ("undeclared_import", 1),
+        ("bundled_import_present", 0),
+        ("bundled_import_missing", 1),
+        ("bundled_from_module_missing", 1),
+        ("bundled_namespace_child_present", 0),
+        ("bundled_namespace_child_missing", 1),
+        ("bundled_namespace_metadata", 0),
+        ("bundled_namespace_special_child_missing", 1),
+        ("bundled_namespace_special_child_present", 0),
+        ("bundled_import_case_mismatch", 1),
+        ("bundled_module_is_not_package", 1),
+        ("relative_module_present", 0),
+        ("relative_module_missing", 1),
+        ("relative_module_case_mismatch", 1),
+        ("relative_parent_present", 0),
+        ("relative_parent_attribute", 0),
+        ("relative_namespace_child_missing", 1),
+        ("relative_named_namespace_child_present", 0),
+        ("relative_named_namespace_child_missing", 1),
+        ("relative_regular_package_attribute", 0),
+        ("relative_above_root", 1),
+        ("relative_top_level", 1),
+        ("non_wheel_entry", 0),
+        ("wheel_directory_limit", 2),
+        ("unexpected_wheel", 2),
+        ("changed_review", 2),
+        ("matching_examples", 0),
+        ("mismatched_example", 1),
+        ("invalid_example", 1),
+        ("oversized_example", 2),
+        ("changed_input_example", 2),
+        ("changed_output_example", 2),
+        ("rewritten_input_example", 2),
+        ("rewritten_output_example", 2),
+        ("wheel_added_during_example_check", 2),
+    ],
+)
+def test_offline_review_of_explicitly_empty_dependency_set(
+    tmp_path, capsys, monkeypatch, variant, expected_code
+):
+    files, uses_bundle = _empty_dependency_files(variant)
+    example_statuses = {
+        "matching_examples": ("matches", "matches"),
+        "mismatched_example": ("matches", "mismatch"),
+        "invalid_example": ("invalid_document", "matches"),
+        "oversized_example": None,
+        "changed_input_example": None,
+        "changed_output_example": None,
+        "rewritten_input_example": None,
+        "rewritten_output_example": None,
+        "wheel_added_during_example_check": None,
+    }
+    example_args: list[str] = []
+    input_example = tmp_path / "input-example.json"
+    output_example = tmp_path / "output-example.json"
+    if variant in example_statuses:
+        files["output.json"] = b'{"type":"object","properties":{"count":{"type":"integer"}}}'
+        input_example.write_bytes(
+            {
+                "invalid_example": b'{"private-example":}',
+                "oversized_example": b" " * 100_000,
+            }.get(variant, b'{"literal":"private-example"}')
+        )
+        output_example.write_bytes(
+            b'{"count":"private-example"}' if variant == "mismatched_example" else b'{"count":3}'
+        )
+        example_args = [
+            "--input-example",
+            str(input_example),
+            "--output-example",
+            str(output_example),
+        ]
+    users = tmp_path / "users"
+    store = ForgeCandidateStore(root=users)
+    candidate = seal(files)
+    scope = {"actor_user_id": candidate.owner_user_id, "workspace_scope": candidate.workspace_scope}
+    store.save(candidate, **scope)
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    if variant in {"non_wheel_entry", "wheel_directory_limit"}:
+        monkeypatch.setattr(offline_review, "_MAX_WHEEL_SET_PATHS", 1)
+        (wheels / "notes.txt").write_text("Synthetic reviewer notes", encoding="utf-8")
+    if variant == "wheel_directory_limit":
+        (wheels / "other.txt").touch()
+    if variant == "unexpected_wheel":
+        (wheels / "fixture-1-py3-none-any.whl").write_bytes(b"unexpected fixture bytes")
+    document = tmp_path / "independent-review.json"
+    review = json.dumps(
+        {"schema_version": 1, "candidate_digest": candidate.digest, "artifacts": {}}
+    ).encode()
+    document.write_bytes(review + (b" " if variant == "changed_review" else b""))
+    _change_example_review_inputs(monkeypatch, variant, input_example, output_example, wheels)
+
     code = offline_review.main(
         [
             "--users-dir",
@@ -809,34 +854,9 @@ def test_offline_review_of_explicitly_empty_dependency_set(
     report = capsys.readouterr().out
     result = json.loads(report)
     assert code == expected_code
-    assert "private-example" not in report
-    assert "input-example.json" not in report
-    example_status = example_statuses.get(variant)
-    if example_status is None:
-        assert "input_example_status" not in result and "output_example_status" not in result
-    else:
-        assert (result["input_example_status"], result["output_example_status"]) == example_status
-    assert ("review_inputs_sha256" in result) == (expected_code == 0)
-    if expected_code != 2:
-        assert result["dependency_manifest_status"] == {
-            "absent_manifest": "manifest_absent",
-            "unsupported_manifest": "unsupported_manifest",
-        }.get(variant, "empty_manifest")
-        assert result["wheel_metadata_status_counts"] == {}
-    if variant == "wheel_directory_limit":
-        assert result["reason"] == "Forge review wheel directory exceeds its entry limit"
-    if variant.startswith(("changed_", "rewritten_")) and variant.endswith("_example"):
-        assert result["reason"] == "Forge schema example changed during intake"
-    if variant == "wheel_added_during_example_check":
-        assert result["reason"] == "Forge review wheel directory changed during intake"
-    if variant in bundled_imports or variant in relative_imports:
-        assert result["unmatched_bundled_import_count"] == expected_code
-        assert result["unmatched_source_import_count"] == 0
-        assert result["source_status"] == "parsed"
-    if expected_code == 0:
-        assert result["dependency_free_reviewed"] is True
-        assert result["approved_publishers_closed"] is False
-        assert result["status"] == "quarantined"
+    _assert_example_report(report, result, example_statuses.get(variant))
+    _assert_empty_dependency_intake(result, variant, expected_code)
+    _assert_empty_dependency_sources(result, expected_code, uses_bundle)
     assert store.get(candidate.digest, **scope) == candidate
 
 

@@ -88,6 +88,53 @@ def build_voice_agent(
     return VoiceAgentRuntime(proxy=proxy, loop=loop)
 
 
+@dataclass(slots=True)
+class _VoiceAgentHealth:
+    """Keep diagnostics and the wake progress deadline local to one voice loop."""
+
+    paths: BackgroundPaths
+    state: HealthState
+    terminal_detail_code: str | None = None
+    wake_progress_deadline: float | None = None
+
+    def publish(self) -> None:
+        if (
+            self.state is HealthState.READY
+            and self.wake_progress_deadline is not None
+            and monotonic() >= self.wake_progress_deadline
+            and not self.paths.stop_file.exists()
+        ):
+            raise _WakeDetectionStalled
+        _publish_health(self.paths, self.state, self.terminal_detail_code)
+
+    def runtime_diagnostic(self, diagnostic: dict[str, object]) -> None:
+        code = diagnostic.get("code")
+        if not isinstance(code, str) or code not in _RUNTIME_AUDIO_DETAIL_CODES:
+            return
+        self.state, self.terminal_detail_code = HealthState.UNAVAILABLE, code
+        self.publish()
+
+    def wake_event(self, event: dict[str, object]) -> None:
+        extra = event.get("extra")
+        if not isinstance(extra, dict):
+            return
+        kind = extra.get("event")
+        completed_frame = kind == "wakeword_attempt" and extra.get("detector_ready") is True
+        if (
+            self.state is HealthState.STARTING
+            and completed_frame
+            and not self.paths.stop_file.exists()
+        ):
+            self.state = HealthState.READY
+            self.wake_progress_deadline = monotonic() + _WAKE_PROGRESS_TIMEOUT_SECONDS
+            self.publish()
+        elif self.state is HealthState.READY:
+            if kind == "wakeword_listening_cycle_ended":
+                self.wake_progress_deadline = None
+            elif completed_frame or kind == "wakeword_listening_cycle_started":
+                self.wake_progress_deadline = monotonic() + _WAKE_PROGRESS_TIMEOUT_SECONDS
+
+
 async def run_voice_agent(
     user_id: str,
     paths: BackgroundPaths,
@@ -108,52 +155,15 @@ async def run_voice_agent(
         return _publish_health(paths, HealthState.PAUSED, "listening_paused")
 
     state = HealthState.STARTING if activation_mode == "wake-word" else HealthState.READY
-    terminal_detail_code: str | None = None
-    wake_progress_deadline: float | None = None
-
-    def _publish_current_health() -> None:
-        if (
-            state is HealthState.READY
-            and wake_progress_deadline is not None
-            and monotonic() >= wake_progress_deadline
-            and not paths.stop_file.exists()
-        ):
-            raise _WakeDetectionStalled
-        _publish_health(paths, state, terminal_detail_code)
-
-    def _handle_runtime_diagnostic(diagnostic: dict[str, object]) -> None:
-        nonlocal state, terminal_detail_code
-        code = diagnostic.get("code")
-        if not isinstance(code, str) or code not in _RUNTIME_AUDIO_DETAIL_CODES:
-            return
-        state, terminal_detail_code = HealthState.UNAVAILABLE, code
-        _publish_current_health()
-
-    def _handle_wake_event(event: dict[str, object]) -> None:
-        nonlocal state, wake_progress_deadline
-        extra = event.get("extra")
-        if not isinstance(extra, dict):
-            return
-        kind = extra.get("event")
-        completed_frame = kind == "wakeword_attempt" and extra.get("detector_ready") is True
-        if state is HealthState.STARTING and completed_frame and not paths.stop_file.exists():
-            state = HealthState.READY
-            wake_progress_deadline = monotonic() + _WAKE_PROGRESS_TIMEOUT_SECONDS
-            _publish_current_health()
-        elif state is HealthState.READY:
-            if kind == "wakeword_listening_cycle_ended":
-                wake_progress_deadline = None
-            elif completed_frame or kind == "wakeword_listening_cycle_started":
-                wake_progress_deadline = monotonic() + _WAKE_PROGRESS_TIMEOUT_SECONDS
-
+    health = _VoiceAgentHealth(paths, state)
     try:
         runtime = build_voice_agent(
             user_id,
             paths,
             activation_mode=activation_mode,
             origin_device_id=origin_device_id,
-            diagnostic_callback=_handle_runtime_diagnostic,
-            wake_event_callback=_handle_wake_event if activation_mode == "wake-word" else None,
+            diagnostic_callback=health.runtime_diagnostic,
+            wake_event_callback=health.wake_event if activation_mode == "wake-word" else None,
             track_foreground=track_foreground,
         )
     except _CoreUnavailable:
@@ -169,9 +179,9 @@ async def run_voice_agent(
     if not background_listening_allowed(paths):
         return _publish_health(paths, HealthState.PAUSED, "listening_paused")
 
-    _publish_current_health()
+    health.publish()
     try:
-        await _run_loop_with_health_heartbeat(runtime.loop, paths, _publish_current_health)
+        await _run_loop_with_health_heartbeat(runtime.loop, paths, health.publish)
     except _WakeDetectionStalled:
         # Cancelling an asyncio wait does not stop a native detector thread.
         # Publish before asyncio.run() joins the executor so the supervisor can
@@ -179,8 +189,8 @@ async def run_voice_agent(
         return _publish_health(paths, HealthState.FAILED, "wakeword_unavailable")
     except WakeWordInferenceError:
         return _publish_health(paths, HealthState.UNAVAILABLE, "wakeword_unavailable")
-    if terminal_detail_code is not None:
-        return _publish_health(paths, HealthState.UNAVAILABLE, terminal_detail_code)
+    if health.terminal_detail_code is not None:
+        return _publish_health(paths, HealthState.UNAVAILABLE, health.terminal_detail_code)
     return _publish_health(paths, HealthState.STOPPED, None)
 
 

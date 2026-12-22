@@ -3718,6 +3718,45 @@ def _saved_draft_response(
     return {"status": "draft_ready", "draft": _draft_summary(saved)}
 
 
+def _current_draft_grant(owner: str, workspace: str, visit_open: Callable[[], bool]) -> str:
+    if not visit_open():
+        raise PermissionError("Agent draft workspace access is unavailable")
+    revision = read_agent_workspace_grant_revision(owner, workspace)
+    if revision is None or not visit_open():
+        raise PermissionError("Agent draft workspace access is unavailable")
+    return revision
+
+
+def _valid_draft_confirmation(action: str, payload: dict[str, Any]) -> bool:
+    if action in {"activate_agent_draft", "resume_agent"}:
+        digest = payload["confirmed_activation"]
+    elif action in {"approve_agent_draft", "reapprove_agent"}:
+        digest = payload["confirmed_approval"]
+    else:
+        return True
+    return isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+
+
+def _matches_draft_revision(
+    action: str, draft: AgentDefinition, workspace: str, revision: str
+) -> bool:
+    if action in {"get_validated_agent_draft", "approve_agent_draft"}:
+        expected_status = AgentLifecycle.VALIDATED
+    elif action in {"get_approved_agent_draft", "activate_agent_draft"}:
+        expected_status = AgentLifecycle.APPROVED
+    elif action in {"get_paused_agent_draft", "resume_agent"}:
+        expected_status = AgentLifecycle.PAUSED
+    elif action in {"get_revoked_agent_draft", "reapprove_agent"}:
+        expected_status = AgentLifecycle.REVOKED
+    else:
+        expected_status = AgentLifecycle.DRAFT
+    return (
+        draft.workspace_scope == workspace
+        and draft.lifecycle_status is expected_status
+        and definition_revision(draft) == revision
+    )
+
+
 def _manage_agent_draft(
     action: str,
     owner: str,
@@ -3727,11 +3766,9 @@ def _manage_agent_draft(
     inspect_resident: Callable[[AgentDefinition, str, Callable[[], bool]], str] | None,
 ) -> dict[str, object]:
     workspace = validate_workspace_scope(payload["workspace"])
-    if visit_open is None or not visit_open():
+    if visit_open is None:
         raise PermissionError("Agent draft workspace access is unavailable")
-    workspace_revision = read_agent_workspace_grant_revision(owner, workspace)
-    if workspace_revision is None or not visit_open():
-        raise PermissionError("Agent draft workspace access is unavailable")
+    workspace_revision = _current_draft_grant(owner, workspace, visit_open)
     if (
         action in REVIEWED_DRAFT_WRITES
         and payload["workspace_grant_revision"] != workspace_revision
@@ -3755,15 +3792,7 @@ def _manage_agent_draft(
     if created is not None:
         return created
     revision, model_digest, values = _validate_draft_edit_fields(action, payload)
-    if action in {"activate_agent_draft", "resume_agent"} and (
-        not isinstance(payload["confirmed_activation"], str)
-        or re.fullmatch(r"[0-9a-f]{64}", payload["confirmed_activation"]) is None
-    ):
-        return {"status": "draft_conflict"}
-    if action in {"approve_agent_draft", "reapprove_agent"} and (
-        not isinstance(payload["confirmed_approval"], str)
-        or re.fullmatch(r"[0-9a-f]{64}", payload["confirmed_approval"]) is None
-    ):
+    if not _valid_draft_confirmation(action, payload):
         return {"status": "draft_conflict"}
     require_draft_access()
     draft = definitions.get(
@@ -3787,22 +3816,7 @@ def _manage_agent_draft(
     )
     if special is not None:
         return special
-    if action in {"get_validated_agent_draft", "approve_agent_draft"}:
-        expected_status = AgentLifecycle.VALIDATED
-    elif action in {"get_approved_agent_draft", "activate_agent_draft"}:
-        expected_status = AgentLifecycle.APPROVED
-    elif action in {"get_paused_agent_draft", "resume_agent"}:
-        expected_status = AgentLifecycle.PAUSED
-    elif action in {"get_revoked_agent_draft", "reapprove_agent"}:
-        expected_status = AgentLifecycle.REVOKED
-    else:
-        expected_status = AgentLifecycle.DRAFT
-    if (
-        draft is None
-        or draft.workspace_scope != workspace
-        or draft.lifecycle_status is not expected_status
-        or definition_revision(draft) != revision
-    ):
+    if draft is None or not _matches_draft_revision(action, draft, workspace, revision):
         return {"status": "draft_conflict"}
     details = _read_agent_draft_details(
         action,

@@ -13,6 +13,7 @@ import { planElectronStartup } from './firstRunStartup'
 import { registerAuthenticatedIpcHandlers } from './ipc'
 import {
   AmbiguousElectronIdentityError,
+  type ElectronSessionIdentity,
   resolveElectronSessionIdentity,
   selectElectronSessionUser
 } from './sessionIdentity'
@@ -104,14 +105,9 @@ app.whenReady().then(async () => {
   let authenticatedBootstrapped = false
   let authenticatedBootstrap: Promise<BrowserWindow | null> | undefined
 
-  const startAuthenticatedRuntime = async (
-    forceArtifactBackground: boolean
-  ): Promise<BrowserWindow | null> => {
-    if (authenticatedBootstrapped) return mainWindow
-
-    let sessionIdentity
+  function resolveStartupIdentity(): ElectronSessionIdentity | null {
     try {
-      sessionIdentity = resolveElectronSessionIdentity()
+      return resolveElectronSessionIdentity()
     } catch (error) {
       if (error instanceof AmbiguousElectronIdentityError) {
         const chosenUserId = promptForActiveUser(error.knownUserIds)
@@ -122,7 +118,7 @@ app.whenReady().then(async () => {
           return null
         }
         try {
-          sessionIdentity = selectElectronSessionUser(chosenUserId)
+          return selectElectronSessionUser(chosenUserId)
         } catch (selectionError) {
           const message =
             selectionError instanceof Error ? selectionError.message : String(selectionError)
@@ -143,21 +139,9 @@ app.whenReady().then(async () => {
         return null
       }
     }
+  }
 
-    let backgroundVoiceEnabled: boolean | undefined
-    try {
-      // Profile selection can outlast the initial setup snapshot.
-      const currentStatus = await readSetupStatus()
-      if (currentStatus.needs_setup) return null
-      backgroundVoiceEnabled = currentStatus.background_voice_enabled || forceArtifactBackground
-    } catch {
-      appendElectronLog('WARNING', 'Background listening preference could not be checked', {
-        event: 'background_runtime_preference_unavailable'
-      })
-      if (startupPlan.mode === 'setup') return null
-    }
-    if (mainWindow?.isDestroyed()) return null
-
+  function reconcileBackgroundVoice(sessionIdentity: ElectronSessionIdentity, backgroundVoiceEnabled: boolean | undefined): void {
     if (backgroundVoiceEnabled) {
       try {
         const background = ensureBackgroundRuntime(sessionIdentity)
@@ -191,6 +175,31 @@ app.whenReady().then(async () => {
         }
       )
     }
+  }
+
+  const startAuthenticatedRuntime = async (
+    forceArtifactBackground: boolean
+  ): Promise<BrowserWindow | null> => {
+    if (authenticatedBootstrapped) return mainWindow
+
+    const sessionIdentity = resolveStartupIdentity()
+    if (!sessionIdentity) return null
+
+    let backgroundVoiceEnabled: boolean | undefined
+    try {
+      // Profile selection can outlast the initial setup snapshot.
+      const currentStatus = await readSetupStatus()
+      if (currentStatus.needs_setup) return null
+      backgroundVoiceEnabled = currentStatus.background_voice_enabled || forceArtifactBackground
+    } catch {
+      appendElectronLog('WARNING', 'Background listening preference could not be checked', {
+        event: 'background_runtime_preference_unavailable'
+      })
+      if (startupPlan.mode === 'setup') return null
+    }
+    if (mainWindow?.isDestroyed()) return null
+
+    reconcileBackgroundVoice(sessionIdentity, backgroundVoiceEnabled)
 
     // The authenticated renderer can call private IPC as soon as it loads.
     mainWindow ??= createWindow()

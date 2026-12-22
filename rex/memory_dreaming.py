@@ -12,7 +12,7 @@ from itertools import pairwise
 from pathlib import Path
 from threading import Lock
 from time import monotonic
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
@@ -249,6 +249,16 @@ def _retain_unchanged_prefix(
     ]
 
 
+def _review_is_current(checkpoint: _Checkpoint, policy_revision: int | None, now: datetime) -> bool:
+    return (
+        checkpoint.policy_revision == policy_revision
+        and checkpoint.first_structured is not None
+        and checkpoint.scanned_at is not None
+        and now >= checkpoint.scanned_at
+        and (checkpoint.refresh_at is None or now < checkpoint.refresh_at)
+    )
+
+
 def review_dreaming_conflicts(
     *,
     user_id: str,
@@ -291,13 +301,7 @@ def review_dreaming_conflicts(
         if checkpoint.owner_user_id != owner:
             raise PermissionError("Private memory rehearsal belongs to another owner")
         now = memory._utc_now()
-        if (
-            checkpoint.policy_revision != consent.policy_revision
-            or checkpoint.first_structured is None
-            or checkpoint.scanned_at is None
-            or now < checkpoint.scanned_at
-            or (checkpoint.refresh_at is not None and now >= checkpoint.refresh_at)
-        ):
+        if not _review_is_current(checkpoint, consent.policy_revision, now):
             return pending
 
         source = root / _LONG_TERM_MEMORY_FILENAME
@@ -314,23 +318,7 @@ def review_dreaming_conflicts(
             if not checkpoint.cursor <= len(rows) <= _MAX_RECORDS:
                 raise ValueError("Invalid rehearsal cursor")
 
-            conflicts = []
-            for first, second in checkpoint.conflict_links[:_REVIEW_LIMIT]:
-                if not first < second < checkpoint.cursor:
-                    raise ValueError("Invalid rehearsal candidate")
-                earlier, later = (MemoryEntry.model_validate(rows[i]) for i in (first, second))
-                left, right = _structured_observation(earlier), _structured_observation(later)
-                if (
-                    left is None
-                    or right is None
-                    or left[0] != right[0]
-                    or left[1] == right[1]
-                    or checkpoint.first_structured.get(left[0]) != first
-                ):
-                    raise ValueError("Invalid rehearsal disagreement")
-                conflicts.append(
-                    (_review_observation(earlier, now), _review_observation(later, now))
-                )
+            conflicts = _review_conflict_pairs(checkpoint, rows, now)
 
             check_owner()
             with source_policy_store.hold_dreaming_consent(owner) as current_consent:
@@ -350,6 +338,29 @@ def review_dreaming_conflicts(
                     "complete": checkpoint.cursor == len(rows),
                     "has_more": len(checkpoint.conflict_links) > _REVIEW_LIMIT,
                 }
+
+
+def _review_conflict_pairs(
+    checkpoint: _Checkpoint, rows: list[Any], now: datetime
+) -> list[tuple[DreamingReviewObservation, DreamingReviewObservation]]:
+    """Verify each link against the locked snapshot before showing it to the owner."""
+    conflicts = []
+    for first, second in checkpoint.conflict_links[:_REVIEW_LIMIT]:
+        if not first < second < checkpoint.cursor:
+            raise ValueError("Invalid rehearsal candidate")
+        earlier, later = (MemoryEntry.model_validate(rows[i]) for i in (first, second))
+        left, right = _structured_observation(earlier), _structured_observation(later)
+        if (
+            left is None
+            or right is None
+            or left[0] != right[0]
+            or left[1] == right[1]
+            or checkpoint.first_structured is None
+            or checkpoint.first_structured.get(left[0]) != first
+        ):
+            raise ValueError("Invalid rehearsal disagreement")
+        conflicts.append((_review_observation(earlier, now), _review_observation(later, now)))
+    return conflicts
 
 
 def _review_observation(entry: MemoryEntry, now: datetime) -> DreamingReviewObservation:

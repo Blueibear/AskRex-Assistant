@@ -680,6 +680,83 @@ def test_structured_memory_context_read_leaves_legacy_store_unmigrated(
     assert not (legacy / "default").exists()
 
 
+def _worker_model_for_retirement(boundary, seen):
+    class Model:
+        def generate(self, prompt=None, *, messages=None):
+            if boundary == "text-worker" and messages is not None:
+                raise TypeError("requires a text prompt")
+            seen.append(
+                prompt if messages is None else "\n".join(row["content"] for row in messages)
+            )
+            return "A reply."
+
+    return Model()
+
+
+def _transformers_model_for_retirement(boundary, retire_memory, seen, encoded):
+    from rex.llm_client import (
+        GenerationConfig,
+        LanguageModel,
+        TransformersStrategy,
+        _TransformersRuntime,
+    )
+
+    def encode(prompt, *, add_special_tokens):
+        if add_special_tokens:
+            encoded.append(prompt)
+            if boundary == "model-encode":
+                retire_memory()
+        return list(range(len(prompt)))
+
+    def pipeline(prompt, **kwargs):
+        assert kwargs["max_new_tokens"] == min(128, 2048 - len(prompt))
+        seen.append(prompt)
+        if boundary == "model-inference" and len(seen) == 1:
+            retire_memory()
+            return [{"generated_text": prompt + "A retired reply."}]
+        return [{"generated_text": prompt + "A reply."}]
+
+    runtime = _TransformersRuntime(
+        torch=SimpleNamespace(
+            manual_seed=lambda _: retire_memory() if boundary == "model-setup" else None,
+            cuda=SimpleNamespace(is_available=lambda: False),
+        ),
+        pipeline=pipeline,
+        tokenizer=SimpleNamespace(model_max_length=2048, pad_token_id=0, encode=encode),
+    )
+
+    def acquire(_):
+        if boundary == "model-lease":
+            retire_memory()
+        return nullcontext(runtime)
+
+    strategy = TransformersStrategy.__new__(TransformersStrategy)
+    strategy._warm_component_name = "test"
+    strategy._warm_manager = SimpleNamespace(acquire=acquire)
+    model = LanguageModel.__new__(LanguageModel)
+    model.provider = "transformers"
+    model._local_only = True
+    model.model_name = "synthetic-test-model"
+    model.strategy = strategy
+    model.generation = GenerationConfig(128, 0, 1, 0, 42)
+    return model
+
+
+def _assert_retired_memory_excluded(boundary, change, seen, encoded):
+    if boundary == "model-inference":
+        assert len(seen) == 2
+        assert "retired-fixture" in seen[0]
+    else:
+        assert len(seen) == 1
+    assert "retired-fixture" not in seen[-1]
+    assert "new-memory" not in seen[-1]
+    assert ("retained-memory" in seen[-1]) == (change not in {"consent", "ambiguous"})
+    assert "falcon retained procedure" in seen[-1]
+    assert "current-fact" in seen[-1]
+    if encoded:
+        assert encoded[-1] == seen[-1]
+
+
 @pytest.mark.parametrize(
     ("boundary", "change"),
     [
@@ -700,12 +777,6 @@ def test_structured_memory_context_read_leaves_legacy_store_unmigrated(
 def test_dispatch_rechecks_saved_memory_in_model_worker(tmp_path, monkeypatch, boundary, change):
     from rex.actions.dispatcher import ActionDispatcher
     from rex.intent.router import IntentResult
-    from rex.llm_client import (
-        GenerationConfig,
-        LanguageModel,
-        TransformersStrategy,
-        _TransformersRuntime,
-    )
     from rex.mobile_api import action_context
     from rex.tools.result_handler import ToolResultHandler
 
@@ -777,60 +848,13 @@ def test_dispatch_rechecks_saved_memory_in_model_worker(tmp_path, monkeypatch, b
     seen = []
     encoded = []
 
-    class Model:
-        def generate(self, prompt=None, *, messages=None):
-            if boundary == "text-worker" and messages is not None:
-                raise TypeError("requires a text prompt")
-            seen.append(
-                prompt if messages is None else "\n".join(row["content"] for row in messages)
-            )
-            return "A reply."
-
     if boundary.endswith("worker"):
         monkeypatch.setattr(
             action_context, "run_in_executor_with_mobile_context", run_after_memory_changes
         )
-        model = Model()
+        model = _worker_model_for_retirement(boundary, seen)
     else:
-
-        def encode(prompt, *, add_special_tokens):
-            if add_special_tokens:
-                encoded.append(prompt)
-                if boundary == "model-encode":
-                    retire_memory()
-            return list(range(len(prompt)))
-
-        def pipeline(prompt, **kwargs):
-            assert kwargs["max_new_tokens"] == min(128, 2048 - len(prompt))
-            seen.append(prompt)
-            if boundary == "model-inference" and len(seen) == 1:
-                retire_memory()
-                return [{"generated_text": prompt + "A retired reply."}]
-            return [{"generated_text": prompt + "A reply."}]
-
-        runtime = _TransformersRuntime(
-            torch=SimpleNamespace(
-                manual_seed=lambda _: retire_memory() if boundary == "model-setup" else None,
-                cuda=SimpleNamespace(is_available=lambda: False),
-            ),
-            pipeline=pipeline,
-            tokenizer=SimpleNamespace(model_max_length=2048, pad_token_id=0, encode=encode),
-        )
-
-        def acquire(_):
-            if boundary == "model-lease":
-                retire_memory()
-            return nullcontext(runtime)
-
-        strategy = TransformersStrategy.__new__(TransformersStrategy)
-        strategy._warm_component_name = "test"
-        strategy._warm_manager = SimpleNamespace(acquire=acquire)
-        model = LanguageModel.__new__(LanguageModel)
-        model.provider = "transformers"
-        model._local_only = True
-        model.model_name = "synthetic-test-model"
-        model.strategy = strategy
-        model.generation = GenerationConfig(128, 0, 1, 0, 42)
+        model = _transformers_model_for_retirement(boundary, retire_memory, seen, encoded)
 
     dispatcher = ActionDispatcher(
         context_builder=builder,
@@ -848,18 +872,7 @@ def test_dispatch_rechecks_saved_memory_in_model_worker(tmp_path, monkeypatch, b
 
     assert result.response == "A reply."
     assert retired
-    if boundary == "model-inference":
-        assert len(seen) == 2
-        assert "retired-fixture" in seen[0]
-    else:
-        assert len(seen) == 1
-    assert "retired-fixture" not in seen[-1]
-    assert "new-memory" not in seen[-1]
-    assert ("retained-memory" in seen[-1]) == (change not in {"consent", "ambiguous"})
-    assert "falcon retained procedure" in seen[-1]
-    assert "current-fact" in seen[-1]
-    if encoded:
-        assert encoded[-1] == seen[-1]
+    _assert_retired_memory_excluded(boundary, change, seen, encoded)
 
 
 @pytest.mark.parametrize("mandatory_fits", [True, False])

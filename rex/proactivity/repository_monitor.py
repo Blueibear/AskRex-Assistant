@@ -492,6 +492,40 @@ def read_approved_repository_archive(
     )
 
 
+def _poll_repository_owner(
+    owner: str,
+    authority: UnattendedAuthority,
+    definitions: AgentDefinitionStore,
+    read_workspace_revision: Callable[[str, str], str | None],
+    current: Callable[[], bool],
+    is_stopping: Callable[[], bool],
+) -> (
+    tuple[RepositoryAgentApproval, ResidentWorkspaceGrant, RepositoryArchiveObservation | None]
+    | None
+):
+    approval = authority.repository_agent_approval(owner)
+    if approval is None:
+        return None
+    target = approval.grant.repository_agent_target
+    if target is None or target.installation_id is None or not current():
+        return None
+    scope = target.agent.workspace_scope
+    revision = read_workspace_revision(owner, scope)
+    if revision is None:
+        return None
+    workspace = ResidentWorkspaceGrant(revision, partial(read_workspace_revision, owner, scope))
+    sample = read_approved_repository_archive(
+        owner,
+        approval,
+        authority=authority,
+        definitions=definitions,
+        workspace_is_current=workspace.is_current,
+        registration_is_current=current,
+        cancelled=is_stopping,
+    )
+    return approval, workspace, sample
+
+
 def install_resident_repository_monitor(
     scheduler: Scheduler,
     core_loop: asyncio.AbstractEventLoop,
@@ -516,17 +550,18 @@ def install_resident_repository_monitor(
     baselines: dict[str, RepositoryArchiveBaseline] = {}
     pending: dict[str, MonitorOccurrence] = {}
 
+    def registration_current(occurrence: ScheduledJob, generation: str | None) -> bool:
+        return (
+            generation is not None
+            and occurrence.schedule == schedule
+            and core_loop.is_running()
+            and not is_stopping()
+            and scheduler.repository_poll_generation(occurrence) == generation
+        )
+
     def poll(occurrence: ScheduledJob) -> None:
         generation = scheduler.repository_poll_generation(occurrence)
-
-        def current() -> bool:
-            return (
-                generation is not None
-                and occurrence.schedule == schedule
-                and core_loop.is_running()
-                and not is_stopping()
-                and scheduler.repository_poll_generation(occurrence) == generation
-            )
+        current = partial(registration_current, occurrence, generation)
 
         previous, retries = baselines.copy(), pending.copy()
         baselines.clear()
@@ -537,28 +572,12 @@ def install_resident_repository_monitor(
             if not current():
                 break
             try:
-                approval = authority.repository_agent_approval(owner)
-                if approval is None:
-                    continue
-                target = approval.grant.repository_agent_target
-                if target is None or target.installation_id is None or not current():
-                    continue
-                scope = target.agent.workspace_scope
-                revision = read_workspace_revision(owner, scope)
-                if revision is None:
-                    continue
-                workspace = ResidentWorkspaceGrant(
-                    revision, partial(read_workspace_revision, owner, scope)
+                observation = _poll_repository_owner(
+                    owner, authority, definitions, read_workspace_revision, current, is_stopping
                 )
-                sample = read_approved_repository_archive(
-                    owner,
-                    approval,
-                    authority=authority,
-                    definitions=definitions,
-                    workspace_is_current=workspace.is_current,
-                    registration_is_current=current,
-                    cancelled=is_stopping,
-                )
+                if observation is None:
+                    continue
+                approval, workspace, sample = observation
                 prior = previous.get(owner)
                 baseline, event = record_repository_archive_sample(
                     sample, approval=approval, generation=generation, previous=prior

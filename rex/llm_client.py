@@ -1107,22 +1107,7 @@ class LanguageModel:
         max_tool_rounds: int = 3,
         routine_voice: bool = False,
     ) -> str:
-        if messages is not None:
-            prompt_text = self._format_messages(messages)
-            normalized_messages: list[dict[str, Any]] = [
-                {"role": str(m.get("role", "")), "content": str(m.get("content", ""))}
-                for m in messages
-                if isinstance(m, dict)
-            ]
-        elif isinstance(prompt, str):
-            prompt_text = prompt
-            normalized_messages = [{"role": "user", "content": prompt}]
-        else:
-            raise ValueError("Prompt or messages must be provided.")
-
-        if not prompt_text.strip():
-            raise ValueError("Prompt must not be empty.")
-
+        prompt_text, normalized_messages = self._normalize_generation_prompt(prompt, messages)
         agent = current_agent_invocation()
         if agent is not None:
             agent.require_model(self.provider, self.active_model_name())
@@ -1136,33 +1121,7 @@ class LanguageModel:
         if refresh is not None and isinstance(strategy, TransformersStrategy):
 
             def prepare_context(tokenizer: Any, window: int | None) -> tuple[int | None, int]:
-                budget = refresh(None).budget
-                if budget is None or budget.provider != "transformers":
-                    return window, 1
-                leased_window = min(budget.context_window, window or budget.context_window)
-                narrower = leased_window < budget.context_window
-                # A replacement runtime can have the same model name and window.
-                count_tokens = (
-                    tokenizer_counter(tokenizer)
-                    if tokenizer is not budget.tokenizer_instance
-                    else None
-                )
-                if narrower or count_tokens is not None:
-                    refresh(
-                        replace(
-                            budget,
-                            context_window=leased_window,
-                            window_source="resident" if narrower else budget.window_source,
-                            count_tokens=count_tokens or budget.count_tokens,
-                            tokenizer=f"model:{budget.model}" if count_tokens else budget.tokenizer,
-                            tokenizer_instance=(
-                                tokenizer if count_tokens is not None else budget.tokenizer_instance
-                            ),
-                        )
-                    )
-                # Use the same window for final generation, even when the model
-                # advertises a larger window or provides no metadata.
-                return leased_window, budget.output_reserve
+                return self._prepare_local_context(refresh, tokenizer, window)
 
             def refresh_prompt() -> str:
                 context = refresh(None)
@@ -1178,99 +1137,183 @@ class LanguageModel:
             )
 
         # Derive a stable user key for OpenAI/OpenClaw session persistence.
-        _user_key: str | None = None
+        user_key: str | None = None
         if self.provider == "openai":
             uid = getattr(self.config, "user_id", "default")
             profile = getattr(self.config, "active_profile", "default")
-            _user_key = uid if uid and uid != "default" else profile
+            user_key = uid if uid and uid != "default" else profile
 
-        # Tool calling loop (only for OpenAI strategy with tools)
         if self.provider == "openai" and self._tools:
-            current_messages = list(normalized_messages)
+            return self._generate_with_tools(
+                strategy, prompt_text, normalized_messages, config, user_key, max_tool_rounds
+            )
+        return self._generate_direct(
+            strategy,
+            prompt_text,
+            normalized_messages,
+            config,
+            user_key,
+            routine_voice=routine_voice,
+        )
 
-            for round_num in range(max_tool_rounds):
-                try:
-                    _tool_extra: dict[str, Any] = {}
-                    if _user_key is not None:
-                        _tool_extra["user"] = _user_key
-                    result = strategy.generate(
-                        prompt_text,
-                        config or self.generation,
-                        messages=current_messages,
-                        tools=self._tools,
-                        **_tool_extra,
+    def _normalize_generation_prompt(
+        self, prompt: str | None, messages: Sequence[dict[str, Any]] | None
+    ) -> tuple[str, list[dict[str, Any]]]:
+        if messages is not None:
+            prompt_text = self._format_messages(messages)
+            normalized_messages: list[dict[str, Any]] = [
+                {"role": str(m.get("role", "")), "content": str(m.get("content", ""))}
+                for m in messages
+                if isinstance(m, dict)
+            ]
+        elif isinstance(prompt, str):
+            prompt_text = prompt
+            normalized_messages = [{"role": "user", "content": prompt}]
+        else:
+            raise ValueError("Prompt or messages must be provided.")
+
+        if not prompt_text.strip():
+            raise ValueError("Prompt must not be empty.")
+        return prompt_text, normalized_messages
+
+    @staticmethod
+    def _prepare_local_context(
+        refresh: _ContextRefresh, tokenizer: Any, window: int | None
+    ) -> tuple[int | None, int]:
+        budget = refresh(None).budget
+        if budget is None or budget.provider != "transformers":
+            return window, 1
+        leased_window = min(budget.context_window, window or budget.context_window)
+        narrower = leased_window < budget.context_window
+        # A replacement runtime can have the same model name and window.
+        count_tokens = (
+            tokenizer_counter(tokenizer) if tokenizer is not budget.tokenizer_instance else None
+        )
+        if narrower or count_tokens is not None:
+            refresh(
+                replace(
+                    budget,
+                    context_window=leased_window,
+                    window_source="resident" if narrower else budget.window_source,
+                    count_tokens=count_tokens or budget.count_tokens,
+                    tokenizer=f"model:{budget.model}" if count_tokens else budget.tokenizer,
+                    tokenizer_instance=(
+                        tokenizer if count_tokens is not None else budget.tokenizer_instance
+                    ),
+                )
+            )
+        # Use the same window for final generation, even when the model
+        # advertises a larger window or provides no metadata.
+        return leased_window, budget.output_reserve
+
+    @staticmethod
+    def _tool_response(result: str) -> dict[str, Any] | None:
+        if not isinstance(result, str):
+            return None
+        try:
+            parsed = json.loads(result)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        if isinstance(parsed, dict) and "__tool_calls__" in parsed:
+            return parsed
+        return None
+
+    def _generate_with_tools(
+        self,
+        strategy: LLMStrategy,
+        prompt_text: str,
+        normalized_messages: list[dict[str, Any]],
+        config: GenerationConfig | None,
+        user_key: str | None,
+        max_tool_rounds: int,
+    ) -> str:
+        current_messages = list(normalized_messages)
+
+        for round_num in range(max_tool_rounds):
+            try:
+                _tool_extra: dict[str, Any] = {}
+                if user_key is not None:
+                    _tool_extra["user"] = user_key
+                result = strategy.generate(
+                    prompt_text,
+                    config or self.generation,
+                    messages=current_messages,
+                    tools=self._tools,
+                    **_tool_extra,
+                )
+            except TypeError:
+                # Fallback for strategies that don't support tools parameter
+                result = strategy.generate(
+                    prompt_text, config or self.generation, messages=current_messages
+                )
+
+            response = self._tool_response(result)
+            if response is not None:
+                tc_list: list[dict[str, Any]] = response["__tool_calls__"]
+                logger.info(
+                    f"Tool call round {round_num + 1}: Model requested {len(tc_list)} tool(s)"
+                )
+
+                # Add assistant message to conversation
+                current_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": tc_list,
+                    }
+                )
+
+                # Execute each tool call and add results
+                for tc_data in tc_list:
+                    tool_call = _types.SimpleNamespace(
+                        id=tc_data["id"],
+                        function=_types.SimpleNamespace(
+                            name=tc_data["function"]["name"],
+                            arguments=tc_data["function"]["arguments"],
+                        ),
                     )
-                except TypeError:
-                    # Fallback for strategies that don't support tools parameter
-                    result = strategy.generate(
-                        prompt_text, config or self.generation, messages=current_messages
-                    )
-
-                # Check if result is a JSON-serialized tool call response
-                _tc_parsed: dict[str, Any] | None = None
-                if isinstance(result, str):
-                    try:
-                        _maybe = json.loads(result)
-                        if isinstance(_maybe, dict) and "__tool_calls__" in _maybe:
-                            _tc_parsed = _maybe
-                    except (json.JSONDecodeError, ValueError):
-                        pass
-
-                if _tc_parsed is not None:
-                    tc_list: list[dict[str, Any]] = _tc_parsed["__tool_calls__"]
-                    logger.info(
-                        f"Tool call round {round_num + 1}: Model requested {len(tc_list)} tool(s)"
-                    )
-
-                    # Add assistant message to conversation
+                    tool_result = self._execute_tool_call(tool_call)
                     current_messages.append(
                         {
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": tc_list,
+                            "role": "tool",
+                            "tool_call_id": tc_data["id"],
+                            "content": tool_result,
                         }
                     )
 
-                    # Execute each tool call and add results
-                    for tc_data in tc_list:
-                        tool_call = _types.SimpleNamespace(
-                            id=tc_data["id"],
-                            function=_types.SimpleNamespace(
-                                name=tc_data["function"]["name"],
-                                arguments=tc_data["function"]["arguments"],
-                            ),
-                        )
-                        tool_result = self._execute_tool_call(tool_call)
-                        current_messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tc_data["id"],
-                                "content": tool_result,
-                            }
-                        )
+                # Continue loop to get final response with tool results
+                continue
 
-                    # Continue loop to get final response with tool results
-                    continue
+            # No tool calls - return final response
+            return result.strip() if isinstance(result, str) else str(result).strip()
 
-                # No tool calls - return final response
-                return result.strip() if isinstance(result, str) else str(result).strip()
+        # Max rounds reached
+        logger.warning(f"Max tool rounds ({max_tool_rounds}) reached")
+        return "I apologize, but I encountered too many tool calls. Please try rephrasing your question."
 
-            # Max rounds reached
-            logger.warning(f"Max tool rounds ({max_tool_rounds}) reached")
-            return "I apologize, but I encountered too many tool calls. Please try rephrasing your question."
+    def _use_low_voice_effort(self, strategy: LLMStrategy) -> bool:
+        return (
+            getattr(self.config, "voice_local_streaming", False) is True
+            and isinstance(strategy, OpenAIStrategy)
+            and local_voice_target(self.provider, strategy.model_name, self.api_base_url)
+        )
 
-        # No tools or not OpenAI - use original simple generation
+    def _generate_direct(
+        self,
+        strategy: LLMStrategy,
+        prompt_text: str,
+        normalized_messages: list[dict[str, Any]],
+        config: GenerationConfig | None,
+        user_key: str | None,
+        *,
+        routine_voice: bool,
+    ) -> str:
         try:
             try:
                 extra: dict[str, Any] = {}
-                if _user_key is not None:
-                    extra["user"] = _user_key
-                if (
-                    routine_voice
-                    and getattr(self.config, "voice_local_streaming", False) is True
-                    and isinstance(strategy, OpenAIStrategy)
-                    and local_voice_target(self.provider, strategy.model_name, self.api_base_url)
-                ):
+                if user_key is not None:
+                    extra["user"] = user_key
+                if routine_voice and self._use_low_voice_effort(strategy):
                     extra["low_voice_effort"] = True
                 result = strategy.generate(
                     prompt_text,

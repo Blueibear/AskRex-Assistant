@@ -759,48 +759,10 @@ def test_current_owner_can_read_deferred_advice_without_dispatch(tmp_path, monke
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "ready",
-        "cold",
-        "busy",
-        "route-changed",
-        "missing-reference",
-        "retired",
-        "grant-revoked",
-        "grant-replaced",
-        "retired-during-model-name",
-        "procedure-allowance-missing",
-        "procedure-current",
-        "procedure-grant-revoked",
-        "procedure-revalidated",
-        "procedure-refresh-replaces-route",
-        "replaced-during-audit",
-        "stale",
-        "unapproved",
-    ],
-)
-@pytest.mark.parametrize(
-    "source,preview",
-    [("approved", False), ("paused", False), ("approved", True), ("paused", True)],
-)
-def test_resident_activation_requires_exact_revision_and_live_readiness(
-    tmp_path, monkeypatch, case, source, preview
-):
+def _activation_definition(owner, workspace, case, source):
     from rex.agents.lifecycle import AgentLifecycle
-    from rex.permissions import (
-        grant_permission,
-        read_agent_workspace_grant_revision,
-        revoke_permission,
-        set_agent_workspace_grant,
-    )
+    from rex.permissions import grant_permission
 
-    owner = "owner"
-    workspace = "private-scope"
-    monkeypatch.setenv("ASKREX_USERS_DATA_DIR", str(tmp_path / "users"))
-    monkeypatch.setattr("rex.permissions._get_db_path", lambda: tmp_path / "users.db")
-    definitions = AgentDefinitionStore()
     stage = (
         (AgentLifecycle.REVOKED if source == "paused" else AgentLifecycle.VALIDATED)
         if case == "unapproved"
@@ -828,6 +790,7 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
             "allowed_models": ["local-a", "local-b"],
         },
     )
+    memory = procedure = fingerprint = None
     if case.startswith("procedure-"):
         from rex.actions.lifecycle import lifecycle_from_legacy_status
         from rex.capabilities.registry import procedure_dependency_fingerprint
@@ -857,10 +820,16 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
         definition = replace(definition, skill_refs=(f"{procedure.procedure_id}@1",))
         if case == "procedure-allowance-missing":
             definition = replace(definition, capability_bindings=())
-    definitions.save(definition, actor_user_id=owner)
-    set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=True)
-    visit_open = True
-    probes = 0
+    return definition, memory, procedure, fingerprint
+
+
+def _activation_assistant(monkeypatch, case, definition, memory, procedure, fingerprint):
+    from rex.actions.lifecycle import lifecycle_from_legacy_status
+    from rex.permissions import revoke_permission, set_agent_workspace_grant
+
+    owner = definition.owner_user_id
+    workspace = definition.workspace_scope
+    observation = SimpleNamespace(visit_open=True, probes=0)
     model_name = "local-b" if case == "route-changed" else "local-a"
 
     if case == "procedure-refresh-replaces-route":
@@ -871,7 +840,7 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
         def replace_route_after_refresh(*args, **kwargs):
             nonlocal model_name
             records = resolve_references(*args, **kwargs)
-            if probes:
+            if observation.probes:
                 assert records == (procedure,)
                 model_name = "local-b"
             return records
@@ -879,10 +848,9 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
         monkeypatch.setattr(policy, "resolve_agent_references", replace_route_after_refresh)
 
     def resident_state():
-        nonlocal visit_open, probes
-        probes += 1
+        observation.probes += 1
         if case == "retired":
-            visit_open = False
+            observation.visit_open = False
         elif case in {"grant-revoked", "grant-replaced"}:
             set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=False)
             if case == "grant-replaced":
@@ -909,9 +877,8 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
         )
 
     def active_model_name():
-        nonlocal visit_open
         if case == "retired-during-model-name":
-            visit_open = False
+            observation.visit_open = False
         return "local-a"
 
     monkeypatch.setattr("rex.config.load_config", get_config)
@@ -922,146 +889,153 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
         active_model_name=active_model_name,
         agent_model_resident_state=resident_state,
     )
-    if case == "replaced-during-audit":
+    return assistant, observation
 
-        def revoke_after_activation(_logger, _entry):
-            current = definitions.get(owner, definition.agent_id, actor_user_id=owner)
-            assert current.lifecycle_status is AgentLifecycle.ACTIVE
-            definitions.restrict_definition(
-                current,
-                actor_user_id=owner,
-                confirmed_revision=definition_revision(current),
-                target_status=AgentLifecycle.REVOKED,
-                authorize=lambda: True,
-            )
 
-        monkeypatch.setattr("rex.audit.AuditLogger.log", revoke_after_activation)
-    revision = "0" * 64 if case == "stale" else definition_revision(definition)
-    workspace_revision = read_agent_workspace_grant_revision(owner, workspace)
-    assert workspace_revision is not None
-    digest = activation_review_digest(
-        revision, workspace_revision, (procedure,) if case.startswith("procedure-") else ()
-    )
-    args = {
-        "owner": owner,
-        "agent_id": definition.agent_id,
-        "workspace_scope": workspace,
-        "is_current_visit": lambda: visit_open,
-    }
-    with pytest.raises(PermissionError):
-        assistant.activate_confirmed_agent_draft(
-            **(args | {"owner": "other"}), confirmed_activation=digest
+def _revoke_after_activation(monkeypatch, definitions, definition):
+    from rex.agents.lifecycle import AgentLifecycle
+
+    owner = definition.owner_user_id
+
+    def revoke_after_activation(_logger, _entry):
+        current = definitions.get(owner, definition.agent_id, actor_user_id=owner)
+        assert current.lifecycle_status is AgentLifecycle.ACTIVE
+        definitions.restrict_definition(
+            current,
+            actor_user_id=owner,
+            confirmed_revision=definition_revision(current),
+            target_status=AgentLifecycle.REVOKED,
+            authorize=lambda: True,
         )
-    if case in {"ready", "replaced-during-audit"}:
-        from rex.background import desktop_agent
 
-        vault = InMemoryCredentialVault()
-        owner_visit = (owner, "visit-1")
-        monkeypatch.setattr(desktop_agent, "_desktop_vault", lambda _: vault)
-        monkeypatch.setattr(desktop_agent, "get_desktop_owner_snapshot", lambda: owner_visit)
+    monkeypatch.setattr("rex.audit.AuditLogger.log", revoke_after_activation)
 
-        async def activate_through_core():
-            paths = BackgroundPaths.from_runtime_root(tmp_path)
-            server = CoreServer(
-                assistant_factory=lambda: assistant,
-                paths=paths,
-                desktop_agent_key=desktop_agent.provision_desktop_listener_key(paths.state_dir),
-                read_desktop_owner=lambda: owner_visit,
-            )
-            await server.start()
-            try:
-                if preview:
-                    return await desktop_agent.inspect_resident_agent_model(
-                        paths.state_dir,
-                        owner=owner,
-                        agent=definition.agent_id,
-                        workspace=workspace,
-                        revision=revision,
-                    )
-                if case == "ready":
-                    set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=False)
-                    set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=True)
-                    assert (
-                        await desktop_agent.activate_resident_agent_draft(
-                            paths.state_dir,
-                            owner=owner,
-                            agent=definition.agent_id,
-                            workspace=workspace,
-                            confirmed_activation=digest,
-                        )
-                        == "draft_conflict"
-                    )
-                    new_revision = read_agent_workspace_grant_revision(owner, workspace)
-                    assert new_revision is not None and new_revision != workspace_revision
-                    current_digest = activation_review_digest(revision, new_revision)
-                else:
-                    current_digest = digest
-                first = await desktop_agent.activate_resident_agent_draft(
+
+def _activate_through_core(
+    tmp_path,
+    monkeypatch,
+    assistant,
+    definition,
+    case,
+    preview,
+    revision,
+    workspace_revision,
+    digest,
+):
+    from rex.background import desktop_agent
+    from rex.permissions import read_agent_workspace_grant_revision, set_agent_workspace_grant
+
+    owner = definition.owner_user_id
+    workspace = definition.workspace_scope
+    vault = InMemoryCredentialVault()
+    owner_visit = (owner, "visit-1")
+    monkeypatch.setattr(desktop_agent, "_desktop_vault", lambda _: vault)
+    monkeypatch.setattr(desktop_agent, "get_desktop_owner_snapshot", lambda: owner_visit)
+
+    async def activate_through_core():
+        paths = BackgroundPaths.from_runtime_root(tmp_path)
+        server = CoreServer(
+            assistant_factory=lambda: assistant,
+            paths=paths,
+            desktop_agent_key=desktop_agent.provision_desktop_listener_key(paths.state_dir),
+            read_desktop_owner=lambda: owner_visit,
+        )
+        await server.start()
+        try:
+            if preview:
+                return await desktop_agent.inspect_resident_agent_model(
                     paths.state_dir,
                     owner=owner,
                     agent=definition.agent_id,
                     workspace=workspace,
-                    confirmed_activation=current_digest,
+                    revision=revision,
                 )
+            if case == "ready":
+                set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=False)
+                set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=True)
                 assert (
                     await desktop_agent.activate_resident_agent_draft(
                         paths.state_dir,
                         owner=owner,
                         agent=definition.agent_id,
                         workspace=workspace,
-                        confirmed_activation=current_digest,
+                        confirmed_activation=digest,
                     )
                     == "draft_conflict"
                 )
-                return first
-            finally:
-                await server.close()
-
-        actual = asyncio.run(activate_through_core())
-    elif preview:
-        actual = assistant.inspect_agent_draft_model(**args, revision=revision)
-    else:
-        actual = assistant.activate_confirmed_agent_draft(**args, confirmed_activation=digest)
-    saved = definitions.get(owner, definition.agent_id, actor_user_id=owner)
-    if preview:
-        assert saved == definition
-        assert actual == (
-            "ready"
-            if case in {"ready", "procedure-current", "replaced-during-audit"}
-            else (
-                "draft_conflict"
-                if case
-                in {
-                    "retired",
-                    "grant-revoked",
-                    "grant-replaced",
-                    "retired-during-model-name",
-                    "stale",
-                    "unapproved",
-                }
-                else "route_unavailable"
+                new_revision = read_agent_workspace_grant_revision(owner, workspace)
+                assert new_revision is not None and new_revision != workspace_revision
+                current_digest = activation_review_digest(revision, new_revision)
+            else:
+                current_digest = digest
+            first = await desktop_agent.activate_resident_agent_draft(
+                paths.state_dir,
+                owner=owner,
+                agent=definition.agent_id,
+                workspace=workspace,
+                confirmed_activation=current_digest,
             )
-        )
-    elif case in {"ready", "procedure-current"}:
-        assert actual == "activated"
-        assert saved is not None
-        provenance = definition.provenance
-        if case == "procedure-current":
-            provenance = {
-                **provenance,
-                ACTIVE_PROCEDURE_REVIEW: procedure_context_revision((procedure,)),
+            assert (
+                await desktop_agent.activate_resident_agent_draft(
+                    paths.state_dir,
+                    owner=owner,
+                    agent=definition.agent_id,
+                    workspace=workspace,
+                    confirmed_activation=current_digest,
+                )
+                == "draft_conflict"
+            )
+            return first
+        finally:
+            await server.close()
+
+    return asyncio.run(activate_through_core())
+
+
+def _assert_activation_preview(case, actual, saved, definition):
+    assert saved == definition
+    assert actual == (
+        "ready"
+        if case in {"ready", "procedure-current", "replaced-during-audit"}
+        else (
+            "draft_conflict"
+            if case
+            in {
+                "retired",
+                "grant-revoked",
+                "grant-replaced",
+                "retired-during-model-name",
+                "stale",
+                "unapproved",
             }
-        assert saved == replace(
-            definition,
-            lifecycle_status=AgentLifecycle.ACTIVE,
-            updated_at=saved.updated_at,
-            provenance=provenance,
+            else "route_unavailable"
         )
-        assert (
-            assistant.activate_confirmed_agent_draft(**args, confirmed_activation=digest)
-            == "draft_conflict"
-        )
-    elif case == "replaced-during-audit":
+    )
+
+
+def _assert_saved_activation(case, actual, saved, definition, procedure):
+    from rex.agents.lifecycle import AgentLifecycle
+
+    assert actual == "activated"
+    assert saved is not None
+    provenance = definition.provenance
+    if case == "procedure-current":
+        provenance = {
+            **provenance,
+            ACTIVE_PROCEDURE_REVIEW: procedure_context_revision((procedure,)),
+        }
+    assert saved == replace(
+        definition,
+        lifecycle_status=AgentLifecycle.ACTIVE,
+        updated_at=saved.updated_at,
+        provenance=provenance,
+    )
+
+
+def _assert_blocked_activation(case, actual, saved, definition):
+    from rex.agents.lifecycle import AgentLifecycle
+
+    if case == "replaced-during-audit":
         assert actual == "draft_conflict"
         assert saved.lifecycle_status is AgentLifecycle.REVOKED
     else:
@@ -1079,6 +1053,101 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
             }
             else "activation_blocked"
         )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ready",
+        "cold",
+        "busy",
+        "route-changed",
+        "missing-reference",
+        "retired",
+        "grant-revoked",
+        "grant-replaced",
+        "retired-during-model-name",
+        "procedure-allowance-missing",
+        "procedure-current",
+        "procedure-grant-revoked",
+        "procedure-revalidated",
+        "procedure-refresh-replaces-route",
+        "replaced-during-audit",
+        "stale",
+        "unapproved",
+    ],
+)
+@pytest.mark.parametrize(
+    "source,preview",
+    [("approved", False), ("paused", False), ("approved", True), ("paused", True)],
+)
+def test_resident_activation_requires_exact_revision_and_live_readiness(
+    tmp_path, monkeypatch, case, source, preview
+):
+    from rex.permissions import (
+        read_agent_workspace_grant_revision,
+        set_agent_workspace_grant,
+    )
+
+    owner = "owner"
+    workspace = "private-scope"
+    monkeypatch.setenv("ASKREX_USERS_DATA_DIR", str(tmp_path / "users"))
+    monkeypatch.setattr("rex.permissions._get_db_path", lambda: tmp_path / "users.db")
+    definitions = AgentDefinitionStore()
+    definition, memory, procedure, fingerprint = _activation_definition(
+        owner, workspace, case, source
+    )
+    definitions.save(definition, actor_user_id=owner)
+    set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=True)
+    assistant, observation = _activation_assistant(
+        monkeypatch, case, definition, memory, procedure, fingerprint
+    )
+    if case == "replaced-during-audit":
+        _revoke_after_activation(monkeypatch, definitions, definition)
+    revision = "0" * 64 if case == "stale" else definition_revision(definition)
+    workspace_revision = read_agent_workspace_grant_revision(owner, workspace)
+    assert workspace_revision is not None
+    digest = activation_review_digest(
+        revision, workspace_revision, (procedure,) if case.startswith("procedure-") else ()
+    )
+    args = {
+        "owner": owner,
+        "agent_id": definition.agent_id,
+        "workspace_scope": workspace,
+        "is_current_visit": lambda: observation.visit_open,
+    }
+    with pytest.raises(PermissionError):
+        assistant.activate_confirmed_agent_draft(
+            **(args | {"owner": "other"}), confirmed_activation=digest
+        )
+    if case in {"ready", "replaced-during-audit"}:
+        actual = _activate_through_core(
+            tmp_path,
+            monkeypatch,
+            assistant,
+            definition,
+            case,
+            preview,
+            revision,
+            workspace_revision,
+            digest,
+        )
+    elif preview:
+        actual = assistant.inspect_agent_draft_model(**args, revision=revision)
+    else:
+        actual = assistant.activate_confirmed_agent_draft(**args, confirmed_activation=digest)
+    saved = definitions.get(owner, definition.agent_id, actor_user_id=owner)
+    if preview:
+        _assert_activation_preview(case, actual, saved, definition)
+    elif case in {"ready", "procedure-current"}:
+        _assert_saved_activation(case, actual, saved, definition, procedure)
+        assert (
+            assistant.activate_confirmed_agent_draft(**args, confirmed_activation=digest)
+            == "draft_conflict"
+        )
+    else:
+        _assert_blocked_activation(case, actual, saved, definition)
+    probes = observation.probes
     assert probes == (
         1
         if case

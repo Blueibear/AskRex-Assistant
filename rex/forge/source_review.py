@@ -787,6 +787,87 @@ def check_dependency_artifacts(
     )
 
 
+@dataclass(slots=True)
+class _SourceImports:
+    modules: set[str] = field(default_factory=set)
+    members: set[tuple[str, str]] = field(default_factory=set)
+    missing: set[str] = field(default_factory=set)
+    invalid: list[str] = field(default_factory=list)
+
+    def collect(self, name: str, tree: ast.Module, bundled_modules: set[str]) -> None:
+        package_parts = name.split("/")[:-1]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                self.modules.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0:
+                    if node.module is None:
+                        continue
+                    module = node.module
+                    self.modules.add(module)
+                elif node.level > len(package_parts) or not all(
+                    part.isidentifier() for part in package_parts
+                ):
+                    relative = "." * node.level + (node.module or "")
+                    self.missing.add(f"{name}: {relative}")
+                    continue
+                else:
+                    # Resolve relative paths from the sealed source tree.
+                    target = package_parts[: len(package_parts) - node.level + 1]
+                    if node.module:
+                        target = [*target, node.module]
+                    module = ".".join(target)
+                    if module not in bundled_modules:
+                        self.missing.add(module)
+                self.members.update(
+                    (module, alias.name) for alias in node.names if alias.name != "*"
+                )
+
+
+def _scan_source_imports(
+    python_files: list[tuple[str, bytes]], bundled_modules: set[str]
+) -> _SourceImports:
+    namespace_packages = _python_namespace_packages(
+        (name for name, _ in python_files), bundled_modules
+    )
+    found = _SourceImports()
+    for name, source in python_files:
+        try:
+            tree = ast.parse(_decode_review_source(source), filename="<forge candidate>")
+            # The AST parser omits compiler checks such as scope and parameter rules.
+            compile(tree, "<forge candidate>", "exec", dont_inherit=True)
+        except (SyntaxError, ValueError, RecursionError):
+            found.invalid.append(name)
+            continue
+        found.collect(name, tree, bundled_modules)
+
+    for module, member in found.members:
+        child = f"{module}.{member}"
+        if (
+            module in namespace_packages
+            and member not in _NAMESPACE_PACKAGE_ATTRIBUTES
+            and child not in bundled_modules
+        ):
+            found.missing.add(child)
+    return found
+
+
+def _source_status(
+    candidate: ForgeCandidate, invalid: list[str], shadow_roots: frozenset[str]
+) -> SourceReviewStatus:
+    if invalid:
+        return "invalid_source"
+    if any(_is_python_startup_path(name) for name, _ in candidate.files):
+        return "startup_hook"
+    if any(_PYTHON_BINARY_SUFFIX.search(name.casefold()) for name, _ in candidate.files):
+        return "unsupported_binary_member"
+    if _candidate_has_conflicting_imports(candidate):
+        return "ambiguous_import_layout"
+    if shadow_roots:
+        return "stdlib_shadow"
+    return "parsed"
+
+
 def review_source(candidate: ForgeCandidate) -> ForgeSourceReview:
     """Check sealed Python source without executing it or granting authority."""
     dependency_status, pins = _dependency_pins(candidate)
@@ -801,93 +882,34 @@ def review_source(candidate: ForgeCandidate) -> ForgeSourceReview:
         )
 
     bundled_modules = _python_import_modules(name for name, _ in python_files)
-    namespace_packages = _python_namespace_packages(
-        (name for name, _ in python_files), bundled_modules
-    )
-    imports: set[str] = set()
-    from_import_members: set[tuple[str, str]] = set()
-    missing_bundled_imports: set[str] = set()
-    invalid: list[str] = []
-    for name, source in python_files:
-        try:
-            tree = ast.parse(_decode_review_source(source), filename="<forge candidate>")
-            # The AST parser omits compiler checks such as scope and parameter rules.
-            compile(tree, "<forge candidate>", "exec", dont_inherit=True)
-        except (SyntaxError, ValueError, RecursionError):
-            invalid.append(name)
-            continue
-        package_parts = name.split("/")[:-1]
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imports.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom):
-                if node.level == 0:
-                    if node.module is None:
-                        continue
-                    module = node.module
-                    imports.add(module)
-                elif node.level > len(package_parts) or not all(
-                    part.isidentifier() for part in package_parts
-                ):
-                    relative = "." * node.level + (node.module or "")
-                    missing_bundled_imports.add(f"{name}: {relative}")
-                    continue
-                else:
-                    # Resolve relative paths from the sealed source tree.
-                    target = package_parts[: len(package_parts) - node.level + 1]
-                    if node.module:
-                        target = [*target, node.module]
-                    module = ".".join(target)
-                    if module not in bundled_modules:
-                        missing_bundled_imports.add(module)
-                from_import_members.update(
-                    (module, alias.name) for alias in node.names if alias.name != "*"
-                )
+    found = _scan_source_imports(python_files, bundled_modules)
 
     # Compare names without resolving or loading modules from the package or host.
-    roots = {name.partition(".")[0] for name in imports}
+    roots = {name.partition(".")[0] for name in found.modules}
     bundled_roots = {name.rpartition(".")[0].split("/", 1)[0] for name, _ in python_files}
     standard_roots = sys.stdlib_module_names
     external_roots = roots - standard_roots - bundled_roots
-    for module, member in from_import_members:
-        child = f"{module}.{member}"
-        if (
-            module in namespace_packages
-            and member not in _NAMESPACE_PACKAGE_ATTRIBUTES
-            and child not in bundled_modules
-        ):
-            missing_bundled_imports.add(child)
     shadow_roots = standard_roots & {root.casefold() for root in bundled_roots}
-    status: SourceReviewStatus = "parsed"
-    if invalid:
-        status = "invalid_source"
-    elif any(_is_python_startup_path(name) for name, _ in candidate.files):
-        status = "startup_hook"
-    elif any(_PYTHON_BINARY_SUFFIX.search(name.casefold()) for name, _ in candidate.files):
-        status = "unsupported_binary_member"
-    elif _candidate_has_conflicting_imports(candidate):
-        status = "ambiguous_import_layout"
-    elif shadow_roots:
-        status = "stdlib_shadow"
+    status = _source_status(candidate, found.invalid, shadow_roots)
     return ForgeSourceReview(
         candidate.digest,
         status,
         len(python_files),
         tuple(sorted(roots)),
-        tuple(invalid),
+        tuple(found.invalid),
         external_import_roots=tuple(sorted(external_roots)),
         stdlib_shadow_roots=tuple(sorted(shadow_roots)),
         dependency_status=dependency_status,
         dependency_pins=pins,
         external_import_modules=tuple(
-            sorted(name for name in imports if name.partition(".")[0] in external_roots)
+            sorted(name for name in found.modules if name.partition(".")[0] in external_roots)
         ),
         missing_bundled_import_modules=tuple(
             sorted(
-                missing_bundled_imports
+                found.missing
                 | {
                     name
-                    for name in imports - bundled_modules
+                    for name in found.modules - bundled_modules
                     if name.partition(".")[0] in bundled_roots
                 }
             )
@@ -895,7 +917,7 @@ def review_source(candidate: ForgeCandidate) -> ForgeSourceReview:
         external_from_import_members=tuple(
             sorted(
                 (module, member)
-                for module, member in from_import_members
+                for module, member in found.members
                 if module.partition(".")[0] in external_roots
             )
         ),

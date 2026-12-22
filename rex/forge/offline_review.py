@@ -175,24 +175,38 @@ def _review(
     )
     dependency_reviewed = dependency_free or result.approved_publishers_closed
 
+    def reread_dependencies() -> tuple[os.stat_result, dict[str, os.stat_result]]:
+        current_publisher, publisher_readback = _read_input(
+            args.publisher_review, _MAX_PUBLISHER_REVIEW_BYTES
+        )
+        if current_publisher != publisher_bytes:
+            raise ForgeCandidateError("Forge publisher evidence changed during intake")
+        wheel_readbacks: dict[str, os.stat_result] = {}
+        for name, filename in filenames.items():
+            reviewed = wheels[name]
+            current, wheel_readbacks[filename] = _read_input(
+                paths[filename],
+                len(reviewed),
+                require_current_parent=require_current_wheel_directory,
+            )
+            if current != reviewed:
+                raise ForgeCandidateError("Forge review wheel bytes changed during intake")
+        return publisher_readback, wheel_readbacks
+
+    def reread_examples(quarantine_error: str) -> None:
+        for path, reviewed_bytes, reviewed_stat in example_files:
+            current_bytes, current_stat = _read_input(path, MAX_MANIFEST_BYTES)
+            if not _same_input(reviewed_stat, current_stat) or current_bytes != reviewed_bytes:
+                raise ForgeCandidateError("Forge schema example changed during intake")
+        # Example readback can outlast the reviewed quarantine record.
+        if example_files and store.get(candidate.digest, **scope) != candidate:
+            raise ForgeCandidateError(quarantine_error)
+
     def confirm_inputs(*, quarantine_error: str) -> None:
         publisher_readback = None
-        wheel_readbacks = {}
+        wheel_readbacks: dict[str, os.stat_result] = {}
         if dependency_reviewed:
-            current_publisher, publisher_readback = _read_input(
-                args.publisher_review, _MAX_PUBLISHER_REVIEW_BYTES
-            )
-            if current_publisher != publisher_bytes:
-                raise ForgeCandidateError("Forge publisher evidence changed during intake")
-            for name, filename in filenames.items():
-                reviewed = wheels[name]
-                current, wheel_readbacks[filename] = _read_input(
-                    paths[filename],
-                    len(reviewed),
-                    require_current_parent=require_current_wheel_directory,
-                )
-                if current != reviewed:
-                    raise ForgeCandidateError("Forge review wheel bytes changed during intake")
+            publisher_readback, wheel_readbacks = reread_dependencies()
         # Even an incomplete review reports observations about this exact candidate.
         if store.get(candidate.digest, **scope) != candidate:
             raise ForgeCandidateError(quarantine_error)
@@ -201,13 +215,7 @@ def _review(
         if publisher_readback is not None:
             final_scan_start = args.wheel_dir.lstat()
             current_paths = read_wheel_paths()
-        for path, reviewed_bytes, reviewed_stat in example_files:
-            current_bytes, current_stat = _read_input(path, MAX_MANIFEST_BYTES)
-            if not _same_input(reviewed_stat, current_stat) or current_bytes != reviewed_bytes:
-                raise ForgeCandidateError("Forge schema example changed during intake")
-        # Example readback can outlast the reviewed quarantine record.
-        if example_files and store.get(candidate.digest, **scope) != candidate:
-            raise ForgeCandidateError(quarantine_error)
+        reread_examples(quarantine_error)
         if publisher_readback is not None:
             for filename, verified in wheel_readbacks.items():
                 if not _current_input(current_paths[filename], verified):

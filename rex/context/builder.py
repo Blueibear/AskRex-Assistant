@@ -37,6 +37,7 @@ from rex.runtime.turn import TurnScope
 from rex.user_facts import FactRecord
 
 if TYPE_CHECKING:
+    from rex.agents.invocation import AgentInvocation
     from rex.context.source_policy import ContextSourcePolicy
     from rex.memory import MemoryEntry
     from rex.procedural_memory import ProcedureRecord
@@ -170,6 +171,246 @@ class PrivateContextArtifacts:
 # ---------------------------------------------------------------------------
 
 
+_RenderedPrompt = tuple[list[dict], str, int]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _BudgetedTurn:
+    """One turn's fixed inputs. A refit can replace the budget but never add revoked memory."""
+
+    builder: ContextBuilder
+    budget: ModelContextBudget
+    user_message: str
+    system_prompt: str
+    session_id: str
+    voice_mode: bool
+    active_user_id: str | None
+    tool_context: str | None
+    private_artifacts: PrivateContextArtifacts
+    history: list
+    followups: str | None
+    agent: AgentInvocation | None
+    cache_request: ContextCacheRequest | None
+
+    def _assemble(
+        self, profile: str | None, facts: str | None, follow: str | None, turns: list
+    ) -> _RenderedPrompt:
+        artifacts = replace(self.private_artifacts, profile_context=profile, facts_context=facts)
+        common: dict[str, Any] = {
+            "system_prompt": self.system_prompt,
+            "voice_mode": self.voice_mode,
+            "active_user_id": self.active_user_id,
+            "tool_context": self.tool_context,
+            "private_artifacts": artifacts,
+            "history": turns,
+            "followups": follow,
+            "agent_memory": facts if self.agent is not None else None,
+        }
+        messages = self.builder._build_messages(self.user_message, **common)
+        prompt = self.builder._build_prompt(self.user_message, **common)
+        used = max(self.budget.messages_tokens(messages), self.budget.text_tokens(prompt))
+        return messages, prompt, used
+
+    def _base_prompt(self, omitted: dict[str, int]) -> tuple[_RenderedPrompt, str | None, int]:
+        """Fit mandatory content and then profile before allocating memory tokens."""
+        limit = self.budget.input_limit
+        base = self._assemble(None, None, None, [])
+        if base[2] > limit:
+            logger.info(
+                "Context budget exceeded by mandatory content (%d > %d tokens)", base[2], limit
+            )
+            raise ContextBudgetExceeded(
+                required_tokens=base[2], limit_tokens=limit, model=self.budget.model
+            )
+
+        profile: str | None = None
+        if self.active_user_id is not None and self.private_artifacts.profile_context:
+            trial = self._assemble(self.private_artifacts.profile_context, None, None, [])
+            if trial[2] <= limit:
+                profile, base = self.private_artifacts.profile_context, trial
+            else:
+                omitted["profile"] = 1
+        remaining = max(0, limit - base[2] - MESSAGE_OVERHEAD_TOKENS)
+        return base, profile, remaining
+
+    def _fit_agent_memory(
+        self, base: _RenderedPrompt, remaining: int, omitted: dict[str, int]
+    ) -> _RenderedPrompt:
+        budget = self.budget
+        if (
+            self.agent is None
+            or budget.provider != "transformers"
+            or not remaining
+            or not budget.memory_max_records
+            or not budget.memory_max_tokens
+        ):
+            return base
+        candidates = self.builder._structured_candidates(
+            self.agent.private_memory_entries()
+        ) + tuple(
+            self.builder._procedure_candidate(record)
+            for record in self.agent.private_procedure_entries()
+        )
+        selection = select_memories(
+            self.user_message,
+            candidates,
+            max_records=budget.memory_max_records,
+            max_tokens=min(remaining, budget.memory_max_tokens),
+            context_window=budget.context_window,
+            count_tokens=budget.count_tokens,
+            render=self.builder._render_agent_memory,
+        )
+        if selection.records:
+            trial = self._assemble(
+                None, self.builder._render_agent_memory(selection.records), None, []
+            )
+            if trial[2] <= budget.input_limit:
+                return trial
+            omitted["memory"] = len(candidates)
+        return base
+
+    def _admit_memory(self, remaining: int) -> dict[ContextSourcePolicy, _AdmittedMemory]:
+        if (
+            self.active_user_id is not None
+            and remaining
+            and self.budget.memory_max_records
+            and self.budget.memory_max_tokens
+        ):
+            return self.builder._local_memory_candidates(
+                self.active_user_id, self.cache_request, self.budget
+            )
+        return {}
+
+    def _fit_user_memory(
+        self,
+        base: _RenderedPrompt,
+        profile: str | None,
+        remaining: int,
+        facts: dict[str, FactRecord],
+        admitted: dict[ContextSourcePolicy, _AdmittedMemory],
+        omitted: dict[str, int],
+    ) -> tuple[_RenderedPrompt, str | None]:
+        if self.active_user_id is None:
+            return base, None
+        structured = tuple(
+            candidate for group in admitted.values() for candidate in group.candidates
+        )
+        facts_context = self.builder._select_facts_context(
+            self.active_user_id,
+            facts,
+            self.user_message,
+            budget=self.budget,
+            available_tokens=remaining,
+            structured=structured,
+        )
+        if facts_context is not None:
+            trial = self._assemble(profile, facts_context, None, [])
+            if trial[2] <= self.budget.input_limit:
+                return trial, facts_context
+        if facts or structured:
+            omitted["memory"] = len(facts) + len(structured)
+        return base, None
+
+    def _fit_history(
+        self,
+        rendered: _RenderedPrompt,
+        profile: str | None,
+        facts_context: str | None,
+        omitted: dict[str, int],
+    ) -> _RenderedPrompt:
+        follow: str | None = None
+        if self.followups:
+            trial = self._assemble(profile, facts_context, self.followups, [])
+            if trial[2] <= self.budget.input_limit:
+                follow, rendered = self.followups, trial
+            else:
+                omitted["followups"] = 1
+
+        kept: list = []
+        for turn in reversed(self.history):
+            trial = self._assemble(profile, facts_context, follow, [turn, *kept])
+            if trial[2] > self.budget.input_limit:
+                break
+            kept.insert(0, turn)
+            rendered = trial
+        if len(kept) < len(self.history):
+            omitted["history"] = len(self.history) - len(kept)
+        return rendered
+
+    def _read_current_memory(
+        self, admitted: dict[ContextSourcePolicy, _AdmittedMemory], facts: dict[str, FactRecord]
+    ) -> tuple[dict[ContextSourcePolicy, _AdmittedMemory], dict[str, FactRecord]]:
+        current = self.builder._current_memory_candidates(self.active_user_id, admitted)
+        current_facts = self.builder._current_flat_facts(self.active_user_id, facts)
+        if self.active_user_id is not None and facts:
+            # The legacy snapshot read can outlast structured or procedure consent.
+            current = self.builder._current_memory_sources(self.active_user_id, current)
+        return current, current_facts
+
+    def render(
+        self,
+        facts: dict[str, FactRecord],
+        admitted: dict[ContextSourcePolicy, _AdmittedMemory] | None = None,
+    ) -> ContextPackage:
+        omitted: dict[str, int] = {}
+        base, profile, remaining = self._base_prompt(omitted)
+        base = self._fit_agent_memory(base, remaining, omitted)
+        if admitted is None:
+            admitted = self._admit_memory(remaining)
+
+        while True:
+            context_omissions: dict[str, int] = {}
+            rendered, facts_context = self._fit_user_memory(
+                base, profile, remaining, facts, admitted, context_omissions
+            )
+            messages, prompt, used = self._fit_history(
+                rendered, profile, facts_context, context_omissions
+            )
+            current, current_facts = self._read_current_memory(admitted, facts)
+            if current == admitted and current_facts == facts:
+                break
+            # Tokenization can overlap consent changes and record edits.
+            # Each retry only removes records from the original inputs.
+            admitted = current
+            facts = current_facts
+
+        final_omissions = {**omitted, **context_omissions}
+        if final_omissions:
+            logger.debug(
+                "Context bounded to %d of %d tokens; omitted %s",
+                used,
+                self.budget.input_limit,
+                ",".join(f"{key}={value}" for key, value in sorted(final_omissions.items())),
+            )
+
+        def refresh_memory(package: ContextPackage) -> ContextPackage:
+            current, current_facts = self._read_current_memory(admitted, facts)
+            if current == admitted and current_facts == facts:
+                return package
+            return self.render(current_facts, current)
+
+        def fit_budget(new_budget: ModelContextBudget) -> ContextPackage:
+            current, current_facts = self._read_current_memory(admitted, facts)
+            return replace(self, budget=new_budget).render(current_facts, current)
+
+        return ContextPackage(
+            messages=messages,
+            system_prompt=self.system_prompt,
+            session_id=self.session_id,
+            user_facts={key: record.value for key, record in facts.items()},
+            prompt=prompt,
+            budget=self.budget,
+            prompt_tokens=used,
+            omitted=final_omissions,
+            _refresh_memory=refresh_memory if admitted or (self.active_user_id and facts) else None,
+            _fit_budget=(
+                fit_budget
+                if self.agent is None and self.budget.provider == "transformers"
+                else None
+            ),
+        )
+
+
 class ContextBuilder:
     """Assembles LLM context from history, user profile, and personality.
 
@@ -274,11 +515,35 @@ class ContextBuilder:
             history = []
             followups = None
         initial_budget = model_budget or self.resolve_budget(voice_mode=voice_mode)
+        if voice_mode and agent is None and not tool_context:
+            system_prompt += self._routine_voice_instruction(initial_budget, user_message)
+
+        turn = _BudgetedTurn(
+            builder=self,
+            budget=initial_budget,
+            user_message=user_message,
+            system_prompt=system_prompt,
+            session_id=session_id,
+            voice_mode=voice_mode,
+            active_user_id=active_user_id,
+            tool_context=tool_context,
+            private_artifacts=private_artifacts,
+            history=history,
+            followups=followups,
+            agent=agent,
+            cache_request=cache_request,
+        )
+        package = turn.render(private_artifacts.facts_dict())
+        if agent is not None:
+            # Ranking and token counting can finish after the agent loses access.
+            agent.check_current()
+        return package
+
+    def _routine_voice_instruction(
+        self, initial_budget: ModelContextBudget, user_message: str
+    ) -> str:
         if (
-            voice_mode
-            and agent is None
-            and not tool_context
-            and not initial_budget.fixed_overhead_tokens
+            not initial_budget.fixed_overhead_tokens
             and getattr(self._settings, "voice_local_streaming", False) is True
         ):
             from rex.llm_client import local_voice_target
@@ -290,197 +555,13 @@ class ContextBuilder:
                 getattr(self._settings, "openai_base_url", None),
             ):
                 # Include the instruction in both prompt formats before counting tokens.
-                system_prompt += (
+                return (
                     "\n\nAnswer only the current question. For simple spoken answers use one "
                     "short sentence. For simple arithmetic give only the full equation in "
                     "plain text with digits and spaces around operators. Do not repeat the result. "
                     "Ask which room only for an ambiguous device command."
                 )
-
-        def read_current_memory(
-            admitted: dict[ContextSourcePolicy, _AdmittedMemory], facts: dict[str, FactRecord]
-        ) -> tuple[dict[ContextSourcePolicy, _AdmittedMemory], dict[str, FactRecord]]:
-            current = self._current_memory_candidates(active_user_id, admitted)
-            current_facts = self._current_flat_facts(active_user_id, facts)
-            if active_user_id is not None and facts:
-                # The legacy snapshot read can outlast structured or procedure consent.
-                current = self._current_memory_sources(active_user_id, current)
-            return current, current_facts
-
-        def render(
-            budget: ModelContextBudget,
-            facts: dict[str, FactRecord],
-            admitted: dict[ContextSourcePolicy, _AdmittedMemory] | None = None,
-        ) -> ContextPackage:
-            def assemble(
-                profile: str | None, facts: str | None, follow: str | None, turns: list
-            ) -> tuple[list[dict], str, int]:
-                artifacts = replace(private_artifacts, profile_context=profile, facts_context=facts)
-                common: dict[str, Any] = {
-                    "system_prompt": system_prompt,
-                    "voice_mode": voice_mode,
-                    "active_user_id": active_user_id,
-                    "tool_context": tool_context,
-                    "private_artifacts": artifacts,
-                    "history": turns,
-                    "followups": follow,
-                    "agent_memory": facts if agent is not None else None,
-                }
-                messages = self._build_messages(user_message, **common)
-                prompt = self._build_prompt(user_message, **common)
-                used = max(budget.messages_tokens(messages), budget.text_tokens(prompt))
-                return messages, prompt, used
-
-            limit = budget.input_limit
-            messages, prompt, used = assemble(None, None, None, [])
-            if used > limit:
-                logger.info(
-                    "Context budget exceeded by mandatory content (%d > %d tokens)", used, limit
-                )
-                raise ContextBudgetExceeded(
-                    required_tokens=used, limit_tokens=limit, model=budget.model
-                )
-
-            omitted: dict[str, int] = {}
-            profile: str | None = None
-            if active_user_id is not None and private_artifacts.profile_context:
-                trial = assemble(private_artifacts.profile_context, None, None, [])
-                if trial[2] <= limit:
-                    profile, (messages, prompt, used) = private_artifacts.profile_context, trial
-                else:
-                    omitted["profile"] = 1
-
-            remaining = max(0, limit - used - MESSAGE_OVERHEAD_TOKENS)
-            if (
-                agent is not None
-                and budget.provider == "transformers"
-                and remaining
-                and budget.memory_max_records
-                and budget.memory_max_tokens
-            ):
-                candidates = self._structured_candidates(agent.private_memory_entries()) + tuple(
-                    self._procedure_candidate(record)
-                    for record in agent.private_procedure_entries()
-                )
-                selection = select_memories(
-                    user_message,
-                    candidates,
-                    max_records=budget.memory_max_records,
-                    max_tokens=min(remaining, budget.memory_max_tokens),
-                    context_window=budget.context_window,
-                    count_tokens=budget.count_tokens,
-                    render=self._render_agent_memory,
-                )
-                if selection.records:
-                    trial = assemble(None, self._render_agent_memory(selection.records), None, [])
-                    if trial[2] <= limit:
-                        messages, prompt, used = trial
-                    else:
-                        omitted["memory"] = len(candidates)
-
-            base = (messages, prompt, used)
-            if admitted is None:
-                admitted = (
-                    self._local_memory_candidates(active_user_id, cache_request, budget)
-                    if active_user_id is not None
-                    and remaining
-                    and budget.memory_max_records
-                    and budget.memory_max_tokens
-                    else {}
-                )
-
-            while True:
-                messages, prompt, used = base
-                context_omissions: dict[str, int] = {}
-                facts_context: str | None = None
-                if active_user_id is not None:
-                    structured = tuple(
-                        candidate for group in admitted.values() for candidate in group.candidates
-                    )
-                    facts_context = self._select_facts_context(
-                        active_user_id,
-                        facts,
-                        user_message,
-                        budget=budget,
-                        available_tokens=remaining,
-                        structured=structured,
-                    )
-                    if facts_context is not None:
-                        trial = assemble(profile, facts_context, None, [])
-                        if trial[2] <= limit:
-                            messages, prompt, used = trial
-                        else:
-                            facts_context = None
-                    if facts_context is None and (facts or structured):
-                        context_omissions["memory"] = len(facts) + len(structured)
-
-                follow: str | None = None
-                if followups:
-                    trial = assemble(profile, facts_context, followups, [])
-                    if trial[2] <= limit:
-                        follow, (messages, prompt, used) = followups, trial
-                    else:
-                        context_omissions["followups"] = 1
-
-                kept: list = []
-                for turn in reversed(history):
-                    trial = assemble(profile, facts_context, follow, [turn, *kept])
-                    if trial[2] > limit:
-                        break
-                    kept.insert(0, turn)
-                    messages, prompt, used = trial
-                if len(kept) < len(history):
-                    context_omissions["history"] = len(history) - len(kept)
-
-                current, current_facts = read_current_memory(admitted, facts)
-                if current == admitted and current_facts == facts:
-                    break
-                # Tokenization can overlap consent changes and record edits.
-                # Each retry only removes records from the original inputs.
-                admitted = current
-                facts = current_facts
-            final_omissions = {**omitted, **context_omissions}
-            if final_omissions:
-                logger.debug(
-                    "Context bounded to %d of %d tokens; omitted %s",
-                    used,
-                    limit,
-                    ",".join(f"{key}={value}" for key, value in sorted(final_omissions.items())),
-                )
-
-            def refresh_memory(package: ContextPackage) -> ContextPackage:
-                current, current_facts = read_current_memory(admitted, facts)
-                if current == admitted and current_facts == facts:
-                    return package
-                return render(budget, current_facts, current)
-
-            def fit_budget(new_budget: ModelContextBudget) -> ContextPackage:
-                current, current_facts = read_current_memory(admitted, facts)
-                return render(new_budget, current_facts, current)
-
-            return ContextPackage(
-                messages=messages,
-                system_prompt=system_prompt,
-                session_id=session_id,
-                user_facts={key: record.value for key, record in facts.items()},
-                prompt=prompt,
-                budget=budget,
-                prompt_tokens=used,
-                omitted=final_omissions,
-                _refresh_memory=refresh_memory if admitted or (active_user_id and facts) else None,
-                _fit_budget=(
-                    fit_budget if agent is None and budget.provider == "transformers" else None
-                ),
-            )
-
-        package = render(
-            initial_budget,
-            private_artifacts.facts_dict(),
-        )
-        if agent is not None:
-            # Ranking and token counting can finish after the agent loses access.
-            agent.check_current()
-        return package
+        return ""
 
     def resolve_budget(self, *, voice_mode: bool = False) -> ModelContextBudget:
         """The request-local budget for the currently selected model."""

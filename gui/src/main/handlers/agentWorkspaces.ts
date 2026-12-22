@@ -234,28 +234,135 @@ type AgentDraftConfirmationResult =
   | { status: Exclude<AgentDraftLifecycleResult['status'], 'approved' | 'validated'> }
 type AgentConfirmation = 'approve' | 'activate' | 'resume' | 'reapprove' | AgentRestriction
 const AGENT_CONFIRMATION = {
-  approve: { label: 'Approve draft', message: 'Approve this validated agent draft?',
+  approve: { preview: 'get_validated_agent_draft', ready: 'draft_approval_ready',
+    label: 'Approve draft', message: 'Approve this validated agent draft?',
     detail: 'Save approval for this exact revision. Activation requires a separate step.',
     flag: '--approve-agent', action: 'approve_agent_draft' },
-  activate: { label: 'Activate agent', message: 'Activate this approved agent?',
+  activate: { preview: 'get_approved_agent_draft', ready: 'draft_activation_ready',
+    label: 'Activate agent', message: 'Activate this approved agent?',
     detail: 'Activate this exact revision if the local model is ready. Scheduled runs, calendar runs, and Inbox notices each require separate approval in Context & Privacy.',
     flag: '--activate-agent', action: 'activate_agent_draft' },
-  resume: { label: 'Resume agent', message: 'Resume this paused agent?',
+  resume: { preview: 'get_paused_agent_draft', ready: 'draft_resume_ready',
+    label: 'Resume agent', message: 'Resume this paused agent?',
     detail: 'Allow interactive runs for this exact revision if the local model is ready.',
     flag: '--resume-agent', action: 'resume_agent' },
-  reapprove: { label: 'Approve again', message: 'Approve this revoked agent again?',
+  reapprove: { preview: 'get_revoked_agent_draft', ready: 'draft_approval_ready',
+    label: 'Approve again', message: 'Approve this revoked agent again?',
     detail: 'Save new approval for this exact revision. Activation requires a separate step.',
     flag: '--reapprove-agent', action: 'reapprove_agent' },
-  pause: { label: 'Pause agent', message: 'Pause this agent?',
+  pause: { preview: 'get_agent_revision', ready: 'agent_revision_ready',
+    label: 'Pause agent', message: 'Pause this agent?',
     detail: 'The agent cannot start new runs while paused.', flag: '--restrict-agent', action: 'restrict_agent' },
-  revoke: { label: 'Revoke approval', message: 'Revoke approval for this agent?',
+  revoke: { preview: 'get_agent_revision', ready: 'agent_revision_ready',
+    label: 'Revoke approval', message: 'Revoke approval for this agent?',
     detail: 'The agent will lose approval to run. Existing records are preserved.',
     flag: '--restrict-agent', action: 'restrict_agent' },
-  private_memory: { label: 'Stop memory use', message: 'Stop this agent using its private memory?',
+  private_memory: { preview: 'get_agent_revision', ready: 'agent_revision_ready',
+    label: 'Stop memory use', message: 'Stop this agent using its private memory?',
     detail: 'The agent keeps its current status but can no longer read its private notes. ' +
       'A run that already started stops. The saved notes are kept.',
     flag: '--restrict-agent', action: 'restrict_agent' }
 } as const
+
+type AgentChangeTarget = { agent_id: string; workspace: string; expected_revision: string }
+type AgentChangeFields =
+  | { confirmed_activation: string }
+  | { workspace_grant_revision: string; confirmed_approval: string }
+  | { workspace_grant_revision: string; restriction: AgentRestriction }
+type AgentChangeReview =
+  | { status: 'ready'; name: string; fields: AgentChangeFields }
+  | { status: 'blocked' | 'conflict' | 'unavailable' }
+
+function agentChangeTarget(agentId: unknown, scope: unknown, revision: unknown): AgentChangeTarget | null {
+  if (!isScope(agentId) || !isScope(scope) || typeof revision !== 'string' || !isRevision(revision)) return null
+  return { agent_id: agentId, workspace: scope, expected_revision: revision }
+}
+
+function restrictionEligible(restriction: AgentRestriction, lifecycle: unknown, privateMemory: boolean): boolean {
+  switch (restriction) {
+    case 'pause': return lifecycle === 'active'
+    case 'revoke': return lifecycle === 'active' || lifecycle === 'approved' || lifecycle === 'paused'
+    case 'private_memory': return privateMemory && lifecycle !== 'draft' && lifecycle !== 'validated'
+  }
+}
+
+function reviewAgentChange(operation: AgentConfirmation, target: AgentChangeTarget,
+  preview: Record<string, unknown>): AgentChangeReview {
+  const { status } = preview
+  if (status === 'draft_conflict') return { status: 'conflict' }
+  if ((operation === 'activate' || operation === 'resume') && status === 'activation_blocked') {
+    return { status: 'blocked' }
+  }
+  if ((operation === 'approve' || operation === 'reapprove') && status === 'draft_validation_blocked') {
+    return { status: 'blocked' }
+  }
+  const draft = preview.draft as Record<string, unknown> | undefined
+  if (status !== AGENT_CONFIRMATION[operation].ready || draft?.agentId !== target.agent_id ||
+    draft.scope !== target.workspace || draft.revision !== target.expected_revision || !isDraftName(draft.name)) {
+    return { status: 'unavailable' }
+  }
+  return reviewAgentAuthority(operation, draft.name, preview)
+}
+
+function reviewAgentAuthority(operation: AgentConfirmation, name: string,
+  preview: Record<string, unknown>): AgentChangeReview {
+  const unavailable = { status: 'unavailable' } as const
+  if (operation === 'activate' || operation === 'resume') {
+    const { activationDigest } = preview
+    if (typeof activationDigest !== 'string' || !isRevision(activationDigest)) return unavailable
+    return { status: 'ready', name, fields: { confirmed_activation: activationDigest } }
+  }
+
+  const { workspaceGrantRevision } = preview
+  if (!isWorkspaceGrantRevision(workspaceGrantRevision)) return unavailable
+  const grant = { workspace_grant_revision: workspaceGrantRevision }
+  if (operation === 'approve' || operation === 'reapprove') {
+    const { approvalDigest } = preview
+    if (typeof approvalDigest !== 'string' || !isRevision(approvalDigest)) return unavailable
+    return { status: 'ready', name, fields: { ...grant, confirmed_approval: approvalDigest } }
+  }
+
+  const { lifecycle, privateMemory } = preview
+  if (!AGENT_STATES.some(state => state === lifecycle) || typeof privateMemory !== 'boolean') return unavailable
+  if (!restrictionEligible(operation, lifecycle, privateMemory)) return { status: 'conflict' }
+  return { status: 'ready', name, fields: { restriction: operation, ...grant } }
+}
+
+function projectAgentChange(operation: AgentConfirmation, target: AgentChangeTarget, name: string,
+  lifecycle: unknown, reply: Record<string, unknown>): AgentDraftConfirmationResult {
+  const unavailable = { status: 'unavailable' } as const
+  const { status } = reply
+  if (status === 'draft_conflict') return { status: 'conflict' }
+  if (operation === 'private_memory') {
+    // Withdrawal narrows authority only, so the lifecycle must be unchanged.
+    return status === 'private_memory_withdrawn' && reply.lifecycle === lifecycle
+      ? { status: 'private_memory_withdrawn' }
+      : unavailable
+  }
+  if (operation === 'pause' || operation === 'revoke') {
+    const expected = operation === 'pause' ? 'paused' : 'revoked'
+    return status === expected ? { status: expected } : unavailable
+  }
+  if (operation === 'activate' || operation === 'resume') {
+    if (status === 'activated') return { status: operation === 'resume' ? 'resumed' : 'activated' }
+    return status === 'activation_blocked' ? { status: 'blocked' } : unavailable
+  }
+  return projectAgentApproval(target, name, reply)
+}
+
+function projectAgentApproval(target: AgentChangeTarget, name: string,
+  reply: Record<string, unknown>): AgentDraftConfirmationResult {
+  if (reply.status === 'draft_validation_blocked') return { status: 'blocked' }
+  const { agent_id: agentId, workspace: scope, expected_revision: revision } = target
+  const approved = reply.draft as Record<string, unknown> | undefined
+  if (reply.status === 'draft_approved' && approved?.agentId === agentId && approved.scope === scope &&
+    approved.name === name && typeof approved.revision === 'string' &&
+    isRevision(approved.revision) && approved.revision !== revision) {
+    return { status: 'approved', draft: { agentId, scope, name, revision: approved.revision } }
+  }
+  return { status: 'unavailable' }
+}
+
 type WorkspacePreview = Omit<Extract<AgentWorkspacesResult, { status: 'ready' }>, 'monitorCandidates' | 'monitorInbox'> & {
   draftAgents?: AgentDraftSummary[]
   monitorCandidates: MonitorPreview[]
@@ -398,6 +505,57 @@ function projectCalendarConsent(result: Record<string, unknown>): CalendarConsen
   if (status !== 'calendar_consent_ready' || typeof configured !== 'boolean' || typeof paused !== 'boolean' ||
     !isExpiry(monitorExpiresAt) || !isExpiry(notifyExpiresAt)) return { status: 'unavailable' }
   return { status: 'ready', configured, paused, monitorExpiresAt, notifyExpiresAt }
+}
+
+function calendarConsentReview(preview: Record<string, unknown>, allowed: boolean) {
+  const state = projectCalendarConsent(preview)
+  if (state.status !== 'ready') return null
+  if (!allowed) return { sourceReview: '', binding: null }
+  const { binding, source, sourceKind } = preview
+  if (state.paused || !state.configured || typeof binding !== 'string' ||
+    !isRevision(binding) || !isDraftText(source, 1000) ||
+    (sourceKind !== 'local' && sourceKind !== 'https')) return null
+  const sourceReview = sourceKind === 'https'
+    ? `Configured feed server: ${source}\nFeed reference: ${binding.slice(0, 12)}`
+    : `Local calendar: ${source}`
+  return { sourceReview, binding }
+}
+
+function calendarConsentPrompt(kind: 'monitor' | 'notify', allowed: boolean, sourceReview: string) {
+  const operation = kind === 'monitor' ? 'background calendar reads' : 'private mobile calendar notices'
+  return {
+    title: 'AskRex calendar permissions',
+    message: `${allowed ? 'Allow' : 'Revoke'} ${operation}?`,
+    detail: allowed ? `${sourceReview}\n\nThis permission expires after 24 hours. ` +
+      'Background reads and saving notices to your personal AskRex Inbox require separate permissions.'
+      : 'This removes this calendar permission from your profile across all calendar sources.',
+    confirmLabel: allowed ? 'Allow for 24 hours' : 'Revoke permission'
+  }
+}
+
+function monitorSelection(listing: WorkspacePreview | null, agentId: string, resume: boolean, daily: string | undefined) {
+  const preview = listing?.monitorCandidates.find(row => row.agentId === agentId)
+  if (!preview || preview.paused !== resume || (daily && preview.fixedSchedule)) return null
+  const schedule = preview.fixedSchedule ?? daily ?? HOURLY_MONITOR
+  return { preview, schedule, label: dailyMonitorLabel(schedule) }
+}
+
+function monitorPrompt(preview: MonitorPreview, resume: boolean, label: string | undefined): MessageBoxOptions {
+  const button = label ? (resume ? 'Resume daily run' : 'Schedule daily run')
+    : (resume ? 'Resume hourly run' : 'Schedule hourly run')
+  return {
+    title: 'AskRex background monitoring',
+    type: 'question',
+    message: label
+      ? `${resume ? 'Resume monitoring' : 'Schedule monitoring'} for ${preview.name} ${label}?`
+      : resume ? `Resume hourly monitoring for ${preview.name}?` : `Schedule ${preview.name} to run hourly?`,
+    detail: `Agent ${preview.agentId} in workspace ${preview.scope} needs current read-only permissions and a monitoring grant at each run. ` +
+      (label ? 'If the local time is skipped, that day is skipped. If it happens twice, the monitor uses the first time. ' : '') +
+      (resume ? 'Missed runs are skipped. This does not run the monitor immediately.' : 'You can pause or remove this schedule in Tasks.'),
+    buttons: ['Cancel', button],
+    defaultId: 0,
+    cancelId: 0
+  }
 }
 
 export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: ElectronSessionIdentity): void {
@@ -822,29 +980,13 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       if (preview.status === 'cancelled' || origin !== visit || !currentSender(event) || !window.isFocused()) {
         return { status: 'cancelled' }
       }
-      const state = projectCalendarConsent(preview)
-      if (state.status !== 'ready') return unavailable
-      const { binding, source, sourceKind } = preview
-      let sourceReview = ''
-      if (allowed) {
-        if (state.paused || !state.configured || typeof binding !== 'string' ||
-          !isRevision(binding) || !isDraftText(source, 1000) ||
-          (sourceKind !== 'local' && sourceKind !== 'https')) return unavailable
-        sourceReview = sourceKind === 'https'
-          ? `Configured feed server: ${source}\nFeed reference: ${binding.slice(0, 12)}`
-          : `Local calendar: ${source}`
-      }
-      const operation = kind === 'monitor' ? 'background calendar reads' : 'private mobile calendar notices'
-      return confirmDraftEdit<CalendarConsentResult>(event, requestId, {
-        title: 'AskRex calendar permissions',
-        message: `${allowed ? 'Allow' : 'Revoke'} ${operation}?`,
-        detail: allowed ? `${sourceReview}\n\nThis permission expires after 24 hours. ` +
-          'Background reads and saving notices to your personal AskRex Inbox require separate permissions.'
-          : 'This removes this calendar permission from your profile across all calendar sources.',
-        confirmLabel: allowed ? 'Allow for 24 hours' : 'Revoke permission'
-      }, async (current) => projectCalendarConsent(await writeConfirmedDraft('--set-calendar-consent', {
-        action: 'set_calendar_consent', kind, allowed, confirmed_binding: allowed ? binding : null
-      }, current)))
+      const review = calendarConsentReview(preview, allowed)
+      if (!review) return unavailable
+      const prompt = calendarConsentPrompt(kind, allowed, review.sourceReview)
+      return confirmDraftEdit<CalendarConsentResult>(event, requestId, prompt, async (current) =>
+        projectCalendarConsent(await writeConfirmedDraft('--set-calendar-consent', {
+          action: 'set_calendar_consent', kind, allowed, confirmed_binding: review.binding
+        }, current)))
     } catch {
       return unavailable
     }
@@ -1588,109 +1730,43 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
   const confirmAgentChange = async (event: IpcMainInvokeEvent, agentId: unknown, scope: unknown,
     revision: unknown, requestId: unknown, operation: AgentConfirmation): Promise<AgentDraftConfirmationResult> => {
     const unavailable = { status: 'unavailable' } as const
-    if (!currentSender(event) || !window.isFocused() || !isScope(agentId) || !isScope(scope) ||
-      typeof revision !== 'string' || !isRevision(revision) || !isScope(requestId) || confirming) return unavailable
+    if (!currentSender(event) || !window.isFocused()) return unavailable
+    const target = agentChangeTarget(agentId, scope, revision)
+    if (!target || !isScope(requestId) || confirming) return unavailable
     const origin = visit
     let retired = false
     const current = (): boolean => !retired && origin === visit && currentSender(event) && window.isFocused()
-    const target = { agent_id: agentId, workspace: scope, expected_revision: revision }
-    const restriction = operation === 'pause' || operation === 'revoke' || operation === 'private_memory'
-      ? operation
-      : null
     const confirmation = AGENT_CONFIRMATION[operation]
     confirming = true
     draftVisit = { requestId, retire: () => { retired = true; cancelDraftConfirmation?.() } }
     try {
-      const activating = operation === 'activate'
-      const reapproving = operation === 'reapprove'
-      const resuming = operation === 'resume'
-      const lifecyclePreview = restriction !== null
-      const previewAction = lifecyclePreview ? 'get_agent_revision'
-        : activating ? 'get_approved_agent_draft'
-          : resuming ? 'get_paused_agent_draft'
-          : reapproving ? 'get_revoked_agent_draft' : 'get_validated_agent_draft'
+      const previewAction = confirmation.preview
       const preview = await requestVisitBridge('--' + previewAction.replaceAll('_', '-'),
         { action: previewAction, ...target }, current, cancel => {
           cancelDraftConfirmation = () => { retired = true; cancel() }
         })
       cancelDraftConfirmation = undefined
       if (!current()) return { status: 'cancelled' }
-      if (preview.status === 'draft_conflict') return { status: 'conflict' }
-      if ((activating || resuming) && preview.status === 'activation_blocked') return { status: 'blocked' }
-      if ((operation === 'approve' || reapproving) && preview.status === 'draft_validation_blocked') {
-        return { status: 'blocked' }
-      }
-      const draft = preview.draft as Record<string, unknown> | undefined
-      const ready = lifecyclePreview ? 'agent_revision_ready'
-        : activating ? 'draft_activation_ready'
-          : resuming ? 'draft_resume_ready' : 'draft_approval_ready'
-      if (preview.status !== ready || draft?.agentId !== agentId ||
-        draft.scope !== scope || draft.revision !== revision || !isDraftName(draft.name)) return unavailable
-      const activationDigest = preview.activationDigest
-      if ((activating || resuming) && (typeof activationDigest !== 'string' || !isRevision(activationDigest))) {
-        return unavailable
-      }
-      const approving = operation === 'approve' || reapproving
-      const { approvalDigest, workspaceGrantRevision } = preview
-      if ((approving || lifecyclePreview) && !isWorkspaceGrantRevision(workspaceGrantRevision)) return unavailable
-      if (approving && (typeof approvalDigest !== 'string' || !isRevision(approvalDigest))) return unavailable
-      const name = draft.name
-      let automationNotice = ''
       const lifecycle = preview.lifecycle
-      if (lifecyclePreview) {
-        if (!AGENT_STATES.some(state => state === lifecycle) || typeof preview.privateMemory !== 'boolean') {
-          return unavailable
-        }
-        const eligible = restriction === 'pause' && lifecycle === 'active' ||
-          restriction === 'revoke' && (lifecycle === 'active' || lifecycle === 'approved' || lifecycle === 'paused') ||
-          restriction === 'private_memory' && preview.privateMemory &&
-            lifecycle !== 'draft' && lifecycle !== 'validated'
-        if (!eligible) return { status: 'conflict' }
-      } else if (activating && isStoredAutomation(preview.storedAutomation)) {
-        automationNotice = `\n\n${storedAutomationLabels[preview.storedAutomation]} stay inactive.`
-      }
+      const review = reviewAgentChange(operation, target, preview)
+      if (review.status !== 'ready') return review
+      const automationNotice = operation === 'activate' && isStoredAutomation(preview.storedAutomation)
+        ? `\n\n${storedAutomationLabels[preview.storedAutomation]} stay inactive.`
+        : ''
       const { response } = await dialog.showMessageBox(window, {
         title: 'AskRex agent lifecycle',
         type: 'question',
         message: confirmation.message,
-        detail: `Agent: ${name} (${agentId})\nWorkspace: ${scope}\n\n${confirmation.detail}${automationNotice}`,
+        detail: `Agent: ${review.name} (${target.agent_id})\nWorkspace: ${target.workspace}\n\n${confirmation.detail}${automationNotice}`,
         buttons: ['Cancel', confirmation.label],
         cancelId: 0,
         defaultId: 0
       })
       await new Promise<void>(resolve => setImmediate(resolve))
       if (response !== 1 || !current()) return { status: 'cancelled' }
-      const payload = {
-        action: confirmation.action, ...target, ...(restriction ? { restriction } : {}),
-        ...((approving || lifecyclePreview) ? { workspace_grant_revision: workspaceGrantRevision } : {}),
-        ...(approving ? { confirmed_approval: approvalDigest } : {}),
-        ...((activating || resuming) ? { confirmed_activation: activationDigest } : {})
-      }
-      const { status, draft: saved, lifecycle: savedLifecycle } =
-        await writeConfirmedDraft(confirmation.flag, payload, current)
-      if (status === 'draft_conflict') return { status: 'conflict' }
-      if (restriction === 'private_memory') {
-        // Withdrawal narrows authority only, so the lifecycle must be unchanged.
-        return status === 'private_memory_withdrawn' && savedLifecycle === lifecycle
-          ? { status: 'private_memory_withdrawn' }
-          : unavailable
-      }
-      if (restriction) {
-        const expected = restriction === 'pause' ? 'paused' : 'revoked'
-        return status === expected ? { status: expected } : unavailable
-      }
-      if (operation === 'activate' || operation === 'resume') {
-        if (status === 'activated') return { status: operation === 'resume' ? 'resumed' : 'activated' }
-        return status === 'activation_blocked' ? { status: 'blocked' } : unavailable
-      }
-      if (status === 'draft_validation_blocked') return { status: 'blocked' }
-      const approved = saved as Record<string, unknown> | undefined
-      if (status === 'draft_approved' && approved?.agentId === agentId && approved.scope === scope &&
-        approved.name === name && typeof approved.revision === 'string' &&
-        isRevision(approved.revision) && approved.revision !== revision) {
-        return { status: 'approved', draft: { agentId, scope, name, revision: approved.revision } }
-      }
-      return unavailable
+      const payload = { action: confirmation.action, ...target, ...review.fields }
+      const reply = await writeConfirmedDraft(confirmation.flag, payload, current)
+      return projectAgentChange(operation, target, review.name, lifecycle, reply)
     } catch {
       return unavailable
     } finally {
@@ -2402,25 +2478,10 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     const daily = selectedDaily === undefined ? undefined : selectedDailyMonitor(selectedDaily)
     if (daily === null || (resume && daily)) return 'unavailable'
     return withMonitorConfirmation(event, requestId, async (listing, current, request) => {
-      const preview = listing?.monitorCandidates.find(row => row.agentId === agentId)
-      if (!preview || preview.paused !== resume || (daily && preview.fixedSchedule)) return 'unavailable'
-      const schedule = preview.fixedSchedule ?? daily ?? HOURLY_MONITOR
-      const label = dailyMonitorLabel(schedule)
-      const button = label ? (resume ? 'Resume daily run' : 'Schedule daily run')
-        : (resume ? 'Resume hourly run' : 'Schedule hourly run')
-      const { response } = await dialog.showMessageBox(window, {
-        title: 'AskRex background monitoring',
-        type: 'question',
-        message: label
-          ? `${resume ? 'Resume monitoring' : 'Schedule monitoring'} for ${preview.name} ${label}?`
-          : resume ? `Resume hourly monitoring for ${preview.name}?` : `Schedule ${preview.name} to run hourly?`,
-        detail: `Agent ${preview.agentId} in workspace ${preview.scope} needs current read-only permissions and a monitoring grant at each run. ` +
-          (label ? 'If the local time is skipped, that day is skipped. If it happens twice, the monitor uses the first time. ' : '') +
-          (resume ? 'Missed runs are skipped. This does not run the monitor immediately.' : 'You can pause or remove this schedule in Tasks.'),
-        buttons: ['Cancel', button],
-        defaultId: 0,
-        cancelId: 0
-      })
+      const selection = monitorSelection(listing, agentId, resume, daily)
+      if (!selection) return 'unavailable'
+      const { preview, schedule, label } = selection
+      const { response } = await dialog.showMessageBox(window, monitorPrompt(preview, resume, label))
       await new Promise<void>((resolve) => setImmediate(resolve))
       if (response !== 1 || !current()) return 'cancelled'
       const reply = await request(resume ? '--resume-monitor' : '--register-monitor', {
