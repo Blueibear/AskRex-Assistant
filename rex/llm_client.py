@@ -18,7 +18,12 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from rex.agents.invocation import current_agent_invocation
 from rex.assistant_errors import ConfigurationError
 from rex.config import OPENROUTER_DEFAULT_BASE_URL, AppConfig, load_config
-from rex.context.budget import ContextBudgetExceeded, ModelContextBudget, tokenizer_counter
+from rex.context.budget import (
+    ContextBudgetExceeded,
+    ModelContextBudget,
+    format_model_messages,
+    tokenizer_counter,
+)
 from rex.logging_utils import get_logger
 from rex.model_router import ModelRouter
 from rex.ollama_local import is_ollama_cloud_model, local_ollama_url, require_ollama_cloud_disabled
@@ -269,17 +274,18 @@ class TransformersStrategy:
 
     def loaded_tokenizer(self) -> Any | None:
         """The tokenizer if the model is already resident; never loads it (IR-04)."""
-        runtime = self._warm_manager.peek(self._warm_component_name)
-        return getattr(runtime, "tokenizer", None) if runtime is not None else None
+        return self.loaded_context_metadata()[0]
 
     def loaded_context_window(self) -> int | None:
         """Report finite context metadata without acquiring or loading the model."""
+        return self.loaded_context_metadata()[1]
+
+    def loaded_context_metadata(self) -> tuple[Any | None, int | None]:
+        """Observe the tokenizer and its window from one resident runtime."""
         runtime = self._warm_manager.peek(self._warm_component_name)
-        return (
-            _transformers_context_window(runtime)
-            if isinstance(runtime, _TransformersRuntime)
-            else None
-        )
+        if not isinstance(runtime, _TransformersRuntime):
+            return None, None
+        return runtime.tokenizer, _transformers_context_window(runtime)
 
     def resident_state(self) -> Literal["cold", "busy", "ready"]:
         return self._warm_manager.resident_state(self._warm_component_name)
@@ -291,7 +297,7 @@ class TransformersStrategy:
         *,
         messages: list[dict[str, Any]] | None = None,
         refresh_prompt: Callable[[], str] | None = None,
-        prepare_context: Callable[[Any, int | None], int] | None = None,
+        prepare_context: Callable[[Any, int | None], tuple[int | None, int]] | None = None,
         **kwargs: Any,
     ) -> str:
         agent = current_agent_invocation()
@@ -313,7 +319,10 @@ class TransformersStrategy:
             window = _transformers_context_window(runtime)
             if window is None and agent is not None:
                 raise PermissionError("agent model context window is unavailable")
-            reserve = max(1, prepare_context(runtime.tokenizer, window)) if prepare_context else 1
+            reserve = 1
+            if prepare_context is not None:
+                window, output_reserve = prepare_context(runtime.tokenizer, window)
+                reserve = max(1, output_reserve)
             if refresh_prompt is not None:
                 prompt = refresh_prompt()
             while True:
@@ -943,29 +952,23 @@ class LanguageModel:
         return None
 
     def loaded_tokenizer_for_request(self) -> Any | None:
-        """The selected model's real tokenizer when it is already loaded (IR-04).
-
-        Budgeting must never trigger a model load, so an unloaded or remote
-        model returns None and the conservative estimate is used.
-        """
-        strategy = self._cached_strategy_for_request()
-        loaded = getattr(strategy, "loaded_tokenizer", None)
-        if not callable(loaded):
-            return None
-        try:
-            return loaded()
-        except Exception:  # noqa: BLE001 - budgeting falls back to the estimate
-            return None
+        """Return the selected model's already-loaded tokenizer, if available."""
+        return self.loaded_context_metadata_for_request()[0]
 
     def loaded_context_window_for_request(self) -> int | None:
         """Read the selected local strategy's observed context ceiling, if resident."""
+        return self.loaded_context_metadata_for_request()[1]
+
+    def loaded_context_metadata_for_request(self) -> tuple[Any | None, int | None]:
+        """Read one non-loading observation for prompt assembly (IR-04)."""
         strategy = self._cached_strategy_for_request()
-        if not isinstance(strategy, TransformersStrategy):
-            return None
         try:
-            return strategy.loaded_context_window()
-        except Exception:  # noqa: BLE001 - retain configured accounting if metadata is unavailable
-            return None
+            if isinstance(strategy, TransformersStrategy):
+                return strategy.loaded_context_metadata()
+            loaded = getattr(strategy, "loaded_tokenizer", None)
+            return (loaded() if callable(loaded) else None), None
+        except Exception:  # noqa: BLE001 - budget with configured limits and the estimator
+            return None, None
 
     def agent_model_resident_state(self) -> Literal["cold", "busy", "ready"]:
         """Inspect the same cached Transformers strategy used by agent generation."""
@@ -1093,11 +1096,7 @@ class LanguageModel:
             return f"Error executing {function_name}"
 
     def _format_messages(self, messages: Sequence[dict[str, str]]) -> str:
-        return "\n".join(
-            f"{m.get('role', 'user').capitalize()}: {m.get('content', '').strip()}"
-            for m in messages
-            if isinstance(m, dict)
-        ).strip()
+        return format_model_messages(messages)
 
     def generate(
         self,
@@ -1136,14 +1135,19 @@ class LanguageModel:
         refresh = _context_refresh.get()
         if refresh is not None and isinstance(strategy, TransformersStrategy):
 
-            def prepare_context(tokenizer: Any, window: int | None) -> int:
+            def prepare_context(tokenizer: Any, window: int | None) -> tuple[int | None, int]:
                 budget = refresh(None).budget
                 if budget is None or budget.provider != "transformers":
-                    return 1
-                count_tokens = tokenizer_counter(tokenizer)
+                    return window, 1
                 leased_window = min(budget.context_window, window or budget.context_window)
                 narrower = leased_window < budget.context_window
-                if narrower or (count_tokens is not None and budget.tokenizer == "conservative"):
+                # A replacement runtime can have the same model name and window.
+                count_tokens = (
+                    tokenizer_counter(tokenizer)
+                    if tokenizer is not budget.tokenizer_instance
+                    else None
+                )
+                if narrower or count_tokens is not None:
                     refresh(
                         replace(
                             budget,
@@ -1151,9 +1155,14 @@ class LanguageModel:
                             window_source="resident" if narrower else budget.window_source,
                             count_tokens=count_tokens or budget.count_tokens,
                             tokenizer=f"model:{budget.model}" if count_tokens else budget.tokenizer,
+                            tokenizer_instance=(
+                                tokenizer if count_tokens is not None else budget.tokenizer_instance
+                            ),
                         )
                     )
-                return budget.output_reserve
+                # Use the same window for final generation, even when the model
+                # advertises a larger window or provides no metadata.
+                return leased_window, budget.output_reserve
 
             def refresh_prompt() -> str:
                 context = refresh(None)

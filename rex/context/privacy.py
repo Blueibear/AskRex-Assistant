@@ -7,7 +7,7 @@ import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rex.context.location_policy import LocationGrantStore
 from rex.context.situational import REVIEWED_COMMUTE_READERS, CurrentInfoReader
@@ -26,6 +26,9 @@ from rex.file_transactions import atomic_write_text, file_transaction
 from rex.identity import validate_user_id
 from rex.runtime_paths import user_data_path
 from rex.suggestions.interruption_budget import DEFAULT_CONTEXTUAL_DAILY_LIMIT
+
+if TYPE_CHECKING:
+    from rex.memory_dreaming import DreamingReview
 
 _SCHEMA_VERSION = 1
 _OPT_IN_MEMORY_SOURCES = (STRUCTURED_MEMORY_SOURCE_ID, PROCEDURAL_MEMORY_SOURCE_ID)
@@ -275,6 +278,20 @@ class ContextPrivacyService:
 
     def get_dreaming_consent(self, user_id: str) -> bool:
         return self.source_policy_store.get_dreaming_consent(user_id) is not None
+
+    def review_dreaming_conflicts(
+        self,
+        *,
+        owner_user_id: str,
+        actor_user_id: str,
+        check_owner: Callable[[], None],
+    ) -> DreamingReview:
+        from rex.memory_dreaming import review_dreaming_conflicts
+
+        owner = self._require_owner(owner_user_id, actor_user_id)
+        return review_dreaming_conflicts(
+            user_id=owner, source_policy_store=self.source_policy_store, check_owner=check_owner
+        )
 
     def get_commute_destination_consents(self, user_id: str) -> list[dict[str, str | bool]]:
         """Describe reviewed choices without returning any destination or source data."""

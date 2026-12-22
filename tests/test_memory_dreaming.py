@@ -303,6 +303,153 @@ def test_resume_preserves_source_and_records_only_exact_private_duplicate_positi
     assert b"private-canary" not in saved
 
 
+def test_rehearsal_links_only_different_values_for_the_same_sourced_field(state):
+    store, owner, checkpoint = state
+    _consent(store)
+    other = LongTermMemory(user_id="bob")
+    other.add_entry("user_preferences", {"display_palette": "other-owner"}, creation_source="cli")
+    entries = [
+        ("user_preferences", {"display_palette": "private-blue"}, "cli", False),
+        ("user_preferences", {"display_palette": "private-red"}, None, False),
+        ("user_preferences", {"display_palette": "private-red"}, "cli", True),
+        ("user_preferences", {"display_palette": "private-blue"}, "cli", False),
+        ("user_preferences", {"display_palette": "private-red"}, "cli", False),
+        ("facts", {"topic": "desk", "height_cm": 1}, "cli", False),
+        ("facts", {"topic": "desk", "width_cm": 2}, "cli", False),
+        ("facts", {"topic": "chair", "height_cm": 2}, "cli", False),
+        ("facts", {"topic": "desk", "height_cm": True}, "cli", False),
+        ("facts", {"text": "private-note", "updated_at": "fixture"}, "desktop", False),
+        ("facts", {"text": "another-note", "updated_at": "fixture"}, "desktop", False),
+    ]
+    for category, fields, source, sensitive in entries:
+        owner.add_entry(category, fields, creation_source=source, sensitive=sensitive)
+    original = owner.storage_path.read_bytes()
+
+    for _ in range(5):
+        assert _batch(ContextSourcePolicyStore(store._root)) == "advanced"
+    assert _batch(store) == "complete"
+    saved = checkpoint.read_bytes()
+    assert json.loads(saved)["conflict_links"] == [[0, 4], [5, 8]]
+    for text in (
+        b"display_palette",
+        b"private-blue",
+        b"private-red",
+        b"private-note",
+        b"height_cm",
+    ):
+        assert text not in saved
+    assert owner.storage_path.read_bytes() == original
+    assert not other.storage_path.with_name(checkpoint.name).exists()
+    assert _batch(store) == "unchanged"
+
+
+def test_rehearsal_discards_retired_conflicts_and_retains_verified_ones(state):
+    store, owner, checkpoint = state
+    _consent(store)
+    entries = [
+        owner.add_entry("user_preferences", {"theme": value}, creation_source="cli")
+        for value in ("light", "dark", "blue", "green")
+    ]
+    assert [_batch(store) for _ in range(2)] == ["advanced", "complete"]
+    assert json.loads(checkpoint.read_bytes())["conflict_links"] == [[0, 1], [0, 2], [0, 3]]
+
+    assert owner.forget(entries[2].entry_id)
+    owner.add_entry("user_preferences", {"theme": "light"}, creation_source="cli")
+    assert _batch(store) == "complete"
+    assert json.loads(checkpoint.read_bytes())["conflict_links"] == [[0, 1], [0, 2]]
+
+
+def test_rehearsal_rejects_checkpoint_anchor_to_sensitive_record(state):
+    store, owner, checkpoint = state
+    _consent(store)
+    owner.add_entry("user_preferences", {"theme": "hidden"}, creation_source="cli", sensitive=True)
+    owner.add_entry("user_preferences", {"theme": "light"}, creation_source="cli")
+    owner.add_entry("user_preferences", {"theme": "dark"}, creation_source="cli")
+    assert _batch(store) == "advanced"
+    saved = json.loads(checkpoint.read_bytes())
+    (identity,) = saved["first_structured"]
+    saved["first_structured"][identity] = 0
+    checkpoint.write_text(json.dumps(saved), encoding="utf-8")
+    compromised = checkpoint.read_bytes()
+    original = owner.storage_path.read_bytes()
+
+    assert _batch(store) == "unavailable"
+    assert checkpoint.read_bytes() == compromised
+    assert owner.storage_path.read_bytes() == original
+
+
+def _review(store, check_owner=lambda: None):
+    return memory_dreaming.review_dreaming_conflicts(
+        user_id="alice", source_policy_store=store, check_owner=check_owner
+    )
+
+
+def test_owner_review_rejects_old_source_and_preserves_both_memories(state):
+    store, owner, checkpoint = state
+    _consent(store)
+    assert _review(store)["status"] == "pending"
+    earlier = owner.add_entry("facts", {"topic": "desk", "height": 1}, creation_source="cli")
+    owner.add_entry("facts", {"topic": "desk", "height": 2}, creation_source="desktop")
+    assert _batch(store) == "complete"
+    original = owner.storage_path.read_bytes()
+    derived = checkpoint.read_bytes()
+
+    result = _review(store)
+    assert result["status"] == "ready" and result["complete"]
+    (pair,) = result["conflicts"]
+    assert [json.loads(row["text"])["height"] for row in pair] == [1, 2]
+    assert [row["source"] for row in pair] == ["cli", "desktop"]
+    assert pair[0]["created_at"] == earlier.created_at.isoformat()
+    assert owner.storage_path.read_bytes() == original
+    assert checkpoint.read_bytes() == derived
+
+    assert owner.forget(earlier.entry_id)
+    assert _review(store)["status"] == "pending"
+    assert _batch(store) == "complete"
+    assert _review(store)["conflicts"] == []
+
+
+def test_owner_review_limits_count_and_text_and_rechecks_consent(state, monkeypatch):
+    store, owner, _ = state
+    _consent(store)
+    for index in range(12):
+        owner.add_entry("user_preferences", {"theme": str(index) * 300}, creation_source="cli")
+    for _ in range(5):
+        assert _batch(store) == "advanced"
+    assert not _review(store)["complete"]
+    assert _batch(store) == "complete"
+    result = _review(store)
+    assert result["has_more"] and len(result["conflicts"]) == 10
+    assert all(len(row["text"]) == 243 for pair in result["conflicts"] for row in pair)
+
+    original = LongTermMemory._read_context_snapshot
+
+    def retire_before_delivery(**kwargs):
+        value = original(**kwargs)
+        _consent(store, enabled=False)
+        _consent(store)
+        return value
+
+    monkeypatch.setattr(LongTermMemory, "_read_context_snapshot", retire_before_delivery)
+    with pytest.raises(PermissionError):
+        _review(store)
+
+
+def test_owner_review_refuses_sensitive_rows_even_if_checkpoint_links_to_them(state):
+    store, owner, checkpoint = state
+    _consent(store)
+    owner.add_entry("user_preferences", {"theme": "blue"}, creation_source="cli")
+    owner.add_entry(
+        "user_preferences", {"theme": "private-canary"}, creation_source="cli", sensitive=True
+    )
+    assert _batch(store) == "complete"
+    saved = json.loads(checkpoint.read_bytes())
+    saved["conflict_links"] = [[0, 1]]
+    checkpoint.write_text(json.dumps(saved), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid rehearsal observation"):
+        _review(store)
+
+
 def test_resident_rehearsal_defers_when_busy_and_withdrawal_prevents_publication(
     state, tmp_path, monkeypatch
 ):
@@ -709,6 +856,47 @@ def test_edit_of_a_processed_record_restarts_and_drops_obsolete_links(state):
     assert json.loads(checkpoint.read_bytes())["duplicate_links"] == [[1, 2]]
 
 
+def test_edit_reuses_verified_batches_and_drops_links_from_changed_suffix(state, monkeypatch):
+    store, owner, checkpoint = state
+    _consent(store)
+    entries = [
+        owner.add_entry("facts", {"fixture": value})
+        for value in ("same", "same", "other", "other", "same", "other")
+    ]
+    assert [_batch(store) for _ in range(3)] == ["advanced", "advanced", "complete"]
+    owner.add_entry("facts", {"fixture": "corrected"}, entry_id=entries[4].entry_id)
+    source = owner.storage_path.read_bytes()
+    checked_ids = []
+    validate = MemoryEntry.model_validate
+
+    def observe(row):
+        checked_ids.append(row["entry_id"])
+        return validate(row)
+
+    monkeypatch.setattr(MemoryEntry, "model_validate", observe)
+    assert _batch(ContextSourcePolicyStore(store._root)) == "complete"
+    assert checked_ids == [entry.entry_id for entry in entries[4:]]
+    assert json.loads(checkpoint.read_bytes())["duplicate_links"] == [[0, 1], [2, 3], [2, 5]]
+    assert owner.storage_path.read_bytes() == source
+
+
+def test_truncation_preserves_links_in_remaining_verified_batches(state):
+    store, owner, checkpoint = state
+    _consent(store)
+    entries = [
+        owner.add_entry("facts", {"fixture": value})
+        for value in ("same", "same", "other", "other", "same")
+    ]
+    assert [_batch(store) for _ in range(3)] == ["advanced", "advanced", "complete"]
+    assert owner.forget(entries[-1].entry_id)
+
+    assert _batch(store) == "complete"
+    saved = json.loads(checkpoint.read_bytes())
+    assert saved["cursor"] == 4
+    assert saved["duplicate_links"] == [[0, 1], [2, 3]]
+    assert _batch(store) == "unchanged"
+
+
 def test_renewed_consent_starts_a_new_checkpoint(state):
     store, owner, checkpoint = state
     _consent(store)
@@ -743,6 +931,10 @@ def test_owner_can_clear_only_derived_checkpoint_after_withdrawing_consent(state
     other.add_entry("facts", {"fixture": "other"})
     other_checkpoint = other.storage_path.with_name(checkpoint.name)
     other_checkpoint.write_bytes(b"other")
+    stage = checkpoint.with_name(f".{checkpoint.name}.syntheti.tmp")
+    stage.write_bytes(saved)
+    other_stage = other_checkpoint.with_name(stage.name)
+    other_stage.write_bytes(b"other stage")
 
     def unexpected_read(**_):
         pytest.fail("reset must not read source memory")
@@ -750,17 +942,29 @@ def test_owner_can_clear_only_derived_checkpoint_after_withdrawing_consent(state
     def reset():
         memory_dreaming.reset_dreaming_checkpoint(user_id="alice", source_policy_store=store)
 
+    def check_owner():
+        if holds_file_transaction(checkpoint):
+            raise ValueError("Owner changed")
+
     with monkeypatch.context() as patch:
         patch.setattr(LongTermMemory, "_read_context_snapshot", unexpected_read)
         with pytest.raises(ValueError, match="Turn off private memory rehearsal"):
             reset()
         assert checkpoint.read_bytes() == saved
+        assert stage.read_bytes() == saved
         store.set_dreaming_consent("alice", False)
+        with pytest.raises(ValueError, match="Owner changed"):
+            memory_dreaming.reset_dreaming_checkpoint(
+                user_id="alice", source_policy_store=store, check_owner=check_owner
+            )
+        assert stage.read_bytes() == saved
         reset()
         reset()
     assert not checkpoint.exists()
+    assert not stage.exists()
     assert owner.storage_path.read_bytes() == original
     assert other_checkpoint.read_bytes() == b"other"
+    assert other_stage.read_bytes() == b"other stage"
     assert _batch(store) == "deferred"
     store.set_dreaming_consent("alice", True)
     assert _batch(store) == "complete"
@@ -827,7 +1031,9 @@ print(memory_dreaming.run_dreaming_batch(
     assert json.loads(checkpoint.read_bytes())["duplicate_links"] == [[0, 1]]
 
 
-@pytest.mark.parametrize("legacy_field", ["prefix_digest", "policy_revision", "scanned_at"])
+@pytest.mark.parametrize(
+    "legacy_field", ["prefix_digest", "policy_revision", "scanned_at", "first_structured"]
+)
 def test_original_checkpoint_rebuilds_the_processed_prefix_once(state, legacy_field):
     store, owner, checkpoint = state
     _consent(store)
@@ -886,7 +1092,10 @@ memory_dreaming.run_dreaming_batch(
 
     assert result.returncode == 23
     assert checkpoint.read_bytes() == previous
+    stages = list(checkpoint.parent.glob(f".{checkpoint.name}.*.tmp"))
+    assert len(stages) == 1
     assert _batch(ContextSourcePolicyStore(store._root)) == "complete"
+    assert not stages[0].exists()
     assert json.loads(checkpoint.read_bytes())["duplicate_links"] == [[0, 2]]
     assert owner.storage_path.read_bytes() == source
 

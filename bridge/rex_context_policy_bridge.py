@@ -171,6 +171,24 @@ def _handle_dreaming_reset(
     return {"ok": True}
 
 
+def _handle_dreaming_review(
+    _payload: Mapping[str, Any],
+    service: ContextPrivacyService,
+    user_id: str,
+    check_owner: Callable[[], None] | None,
+) -> dict[str, Any]:
+    if check_owner is None:
+        raise PermissionError("Private memory review requires the current desktop selection")
+    try:
+        review = service.review_dreaming_conflicts(
+            owner_user_id=user_id, actor_user_id=user_id, check_owner=check_owner
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        # Parsing failures can include input values, including private memory.
+        return {"ok": False, "error": "Private memory review is unavailable."}
+    return {"ok": True, "dreaming_review": review}
+
+
 _CommandHandler = Callable[[Mapping[str, Any], ContextPrivacyService, str], dict[str, Any]]
 _COMMAND_HANDLERS: dict[str, _CommandHandler] = {
     "get_state": _handle_get_state,
@@ -207,7 +225,12 @@ def handle_context_policy_request(
         command = payload.get("command")
         if not isinstance(command, str) or not command:
             raise ValueError("command is required")
-        if command in {"set_dreaming_consent", "reset_dreaming_checkpoint", "update_upload_policy"}:
+        if command in {
+            "set_dreaming_consent",
+            "reset_dreaming_checkpoint",
+            "review_dreaming_conflicts",
+            "update_upload_policy",
+        }:
             check_owner = None
             if bound_user_id is None:
                 epoch = payload.get("selection_epoch")
@@ -225,12 +248,13 @@ def handle_context_policy_request(
             owner_handlers = {
                 "set_dreaming_consent": _handle_dreaming_consent,
                 "reset_dreaming_checkpoint": _handle_dreaming_reset,
+                "review_dreaming_conflicts": _handle_dreaming_review,
                 "update_upload_policy": _handle_upload_policy,
             }
             body = owner_handlers[command](payload, active_service, user_id, check_owner)
             if check_owner is not None:
                 check_owner()
-            return body, 0
+            return body, 0 if body["ok"] else 1
         body = _dispatch(
             command,
             payload,

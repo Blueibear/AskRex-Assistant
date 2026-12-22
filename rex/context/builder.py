@@ -34,6 +34,7 @@ from rex.context.source_policy import (
 )
 from rex.memory_retrieval import MemoryCandidate, select_memories
 from rex.runtime.turn import TurnScope
+from rex.user_facts import FactRecord
 
 if TYPE_CHECKING:
     from rex.context.source_policy import ContextSourcePolicy
@@ -158,9 +159,9 @@ class PrivateContextArtifacts:
     personality_prompt: str | None
     profile_context: str | None
     facts_context: str | None
-    user_facts: tuple[tuple[str, str], ...] = ()
+    user_facts: tuple[tuple[str, FactRecord], ...] = ()
 
-    def facts_dict(self) -> dict[str, str]:
+    def facts_dict(self) -> dict[str, FactRecord]:
         return dict(self.user_facts)
 
 
@@ -296,8 +297,19 @@ class ContextBuilder:
                     "Ask which room only for an ambiguous device command."
                 )
 
+        def read_current_memory(
+            admitted: dict[ContextSourcePolicy, _AdmittedMemory], facts: dict[str, FactRecord]
+        ) -> tuple[dict[ContextSourcePolicy, _AdmittedMemory], dict[str, FactRecord]]:
+            current = self._current_memory_candidates(active_user_id, admitted)
+            current_facts = self._current_flat_facts(active_user_id, facts)
+            if active_user_id is not None and facts:
+                # The legacy snapshot read can outlast structured or procedure consent.
+                current = self._current_memory_sources(active_user_id, current)
+            return current, current_facts
+
         def render(
             budget: ModelContextBudget,
+            facts: dict[str, FactRecord],
             admitted: dict[ContextSourcePolicy, _AdmittedMemory] | None = None,
         ) -> ContextPackage:
             def assemble(
@@ -338,7 +350,6 @@ class ContextBuilder:
                 else:
                     omitted["profile"] = 1
 
-            facts = private_artifacts.facts_dict()
             remaining = max(0, limit - used - MESSAGE_OVERHEAD_TOKENS)
             if (
                 agent is not None
@@ -421,12 +432,13 @@ class ContextBuilder:
                 if len(kept) < len(history):
                     context_omissions["history"] = len(history) - len(kept)
 
-                current = self._current_memory_candidates(active_user_id, admitted)
-                if current == admitted:
+                current, current_facts = read_current_memory(admitted, facts)
+                if current == admitted and current_facts == facts:
                     break
-                # Tokenization can overlap a consent change. Rebuild from the same
-                # base, dropping only retired sources or records on each retry.
+                # Tokenization can overlap consent changes and record edits.
+                # Each retry only removes records from the original inputs.
                 admitted = current
+                facts = current_facts
             final_omissions = {**omitted, **context_omissions}
             if final_omissions:
                 logger.debug(
@@ -437,29 +449,38 @@ class ContextBuilder:
                 )
 
             def refresh_memory(package: ContextPackage) -> ContextPackage:
-                current = self._current_memory_candidates(active_user_id, admitted)
-                return package if current == admitted else render(budget, current)
+                current, current_facts = read_current_memory(admitted, facts)
+                if current == admitted and current_facts == facts:
+                    return package
+                return render(budget, current_facts, current)
 
             def fit_budget(new_budget: ModelContextBudget) -> ContextPackage:
-                current = self._current_memory_candidates(active_user_id, admitted)
-                return render(new_budget, current)
+                current, current_facts = read_current_memory(admitted, facts)
+                return render(new_budget, current_facts, current)
 
             return ContextPackage(
                 messages=messages,
                 system_prompt=system_prompt,
                 session_id=session_id,
-                user_facts=facts,
+                user_facts={key: record.value for key, record in facts.items()},
                 prompt=prompt,
                 budget=budget,
                 prompt_tokens=used,
                 omitted=final_omissions,
-                _refresh_memory=refresh_memory if admitted else None,
+                _refresh_memory=refresh_memory if admitted or (active_user_id and facts) else None,
                 _fit_budget=(
                     fit_budget if agent is None and budget.provider == "transformers" else None
                 ),
             )
 
-        return render(initial_budget)
+        package = render(
+            initial_budget,
+            private_artifacts.facts_dict(),
+        )
+        if agent is not None:
+            # Ranking and token counting can finish after the agent loses access.
+            agent.check_current()
+        return package
 
     def resolve_budget(self, *, voice_mode: bool = False) -> ModelContextBudget:
         """The request-local budget for the currently selected model."""
@@ -562,8 +583,8 @@ class ContextBuilder:
     # Private helpers
     # ------------------------------------------------------------------
 
-    def _get_user_facts(self, user_id: str | None) -> dict:
-        """Return raw user facts dict for the given user_id.
+    def _get_user_facts(self, user_id: str | None) -> dict[str, FactRecord]:
+        """Return the owner's facts with their saved provenance.
 
         Without any identity no private facts are read (fail closed, #303).
         """
@@ -571,16 +592,25 @@ class ContextBuilder:
         if not uid:
             return {}
         try:
-            from rex.user_facts import recall_all
+            from rex.user_facts import recall_records
 
-            return recall_all(uid)
+            return recall_records(uid)
         except Exception:
             return {}
+
+    def _current_flat_facts(
+        self, user_id: str | None, admitted: dict[str, FactRecord]
+    ) -> dict[str, FactRecord]:
+        """Carry only unchanged flat entries from the initial owner snapshot."""
+        if user_id is None or not admitted:
+            return admitted
+        current = self._get_user_facts(user_id)
+        return {key: value for key, value in admitted.items() if current.get(key) == value}
 
     def _select_facts_context(
         self,
         user_id: str,
-        facts: dict[str, str],
+        facts: dict[str, FactRecord],
         query: str,
         *,
         budget: ModelContextBudget | None = None,
@@ -602,11 +632,25 @@ class ContextBuilder:
         max_tokens = budget.memory_max_tokens
         if available_tokens is not None:
             max_tokens = min(max_tokens, max(0, available_tokens))
-        epoch = datetime(1970, 1, 1, tzinfo=UTC)  # facts carry no per-entry time
-        candidates = [
-            MemoryCandidate(record_id=str(key), text=f"{key}={value}", updated_at=epoch)
-            for key, value in facts.items()
-        ]
+        # Provenance describes the write, so every flat entry remains unconfirmed data.
+        epoch = datetime(1970, 1, 1, tzinfo=UTC)
+        candidates = []
+        for key, record in facts.items():
+            if record.saved_at is None:
+                label = "Legacy entry (source and date unrecorded)"
+            else:
+                source = "CLI" if record.source == "cli" else "unrecorded"
+                label = f"Saved entry (source: {source}, saved: {record.saved_at.isoformat()})"
+            candidates.append(
+                MemoryCandidate(
+                    record_id=f"legacy:{key}",
+                    text=f"{label}: " + json.dumps({key: record.value}),
+                    updated_at=record.saved_at or epoch,
+                    explicit=False,
+                    provenance="legacy_flat_memory",
+                    ranking_text=f"{key}={record.value}",
+                )
+            )
         selection = select_memories(
             query,
             (*candidates, *structured),
@@ -901,7 +945,7 @@ class ContextBuilder:
                 eligible = eligible_records()
         return tuple(record for record, required in eligible if granted.issuperset(required))
 
-    def _format_user_facts_context(self, user_id: str, facts: dict[str, str]) -> str | None:
+    def _format_user_facts_context(self, user_id: str, facts: dict[str, FactRecord]) -> str | None:
         return self._select_facts_context(user_id, facts, "")
 
     def _build_private_artifacts(self, active_user_id: str | None) -> PrivateContextArtifacts:
@@ -915,7 +959,7 @@ class ContextBuilder:
             personality_prompt=self._get_active_personality_prompt(active_user_id),
             profile_context=profile_context,
             facts_context=facts_context,
-            user_facts=tuple((str(key), str(value)) for key, value in user_facts.items()),
+            user_facts=tuple(user_facts.items()),
         )
 
     def _resolve_private_artifacts(

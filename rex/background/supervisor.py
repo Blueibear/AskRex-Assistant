@@ -566,9 +566,12 @@ class RuntimeSupervisor:
         self._relaunch_within_policy(self._voice)
 
     def _refresh_running_voice_health(self, child_health: ComponentHealth | None) -> None:
-        if child_health is not None and child_health.state is not HealthState.STARTING:
-            self._voice_start_deadline = None
         deadline = self._voice_start_deadline
+        if child_health is not None and child_health.state is not HealthState.STARTING:
+            if deadline is not None and child_health.observed_at >= deadline:
+                child_health = None
+            else:
+                self._voice_start_deadline = deadline = None
         if deadline is not None and self._clock() >= deadline:
             logger.warning("Background Voice Agent startup timed out")
             self._stop_failed_voice("voice_start_timeout")

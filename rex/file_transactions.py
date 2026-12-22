@@ -119,8 +119,10 @@ def is_redirected_path(path: Path) -> bool:
     return bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT_FLAG)
 
 
-def _discard_abandoned_stages(target: Path) -> None:
+def discard_locked_stages(target: Path) -> None:
     """Remove this target's leftover NamedTemporaryFile stages under its lock."""
+    if not holds_file_transaction(target):
+        raise RuntimeError("Stage cleanup requires the target transaction")
     prefix = f".{target.name}."
     try:
         if any(is_redirected_path(path) for path in (target.parent, target, lock_path_for(target))):
@@ -189,7 +191,7 @@ def file_transaction(
             if discard_abandoned_stages and entry.depth == 1:
                 if before_stage_cleanup is not None:
                     before_stage_cleanup()
-                _discard_abandoned_stages(Path(path))
+                discard_locked_stages(Path(path))
             yield
         finally:
             entry.depth -= 1

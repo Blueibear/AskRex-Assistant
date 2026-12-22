@@ -13,12 +13,12 @@ from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, Mock
+from unittest.mock import ANY, MagicMock, Mock, call
 
 import pytest
 
 from bridge import rex_agent_workspaces_bridge as workspace_bridge
-from rex import github_observation
+from rex import github_observation, permissions
 from rex.agents.lifecycle import AgentLifecycle
 from rex.agents.run import REPOSITORY_AGENT_SOURCE, AgentRunStore, MonitorOccurrence
 from rex.agents.runtime import AgentRuntime
@@ -48,6 +48,7 @@ from rex.proactivity.unattended import (
     UnattendedGrantStore,
     UnattendedKind,
 )
+from rex.proactivity.workspace_grant import ResidentWorkspaceGrant
 from rex.runtime.turn_engine import TurnEngine
 from rex.scheduler import Scheduler
 from rex.tools.dispatcher import ToolDispatcher
@@ -618,8 +619,9 @@ def enrollment_review(desktop_review, monkeypatch):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("retirement", ["registration", "consent"])
 async def test_repository_settlement_retires_before_next_consent_lookup(
-    enrollment_review, monkeypatch
+    enrollment_review, monkeypatch, retirement
 ):
     case = enrollment_review
     approval = case.enrollment_review.enroll_after_native_confirmation(
@@ -636,12 +638,18 @@ async def test_repository_settlement_retires_before_next_consent_lookup(
 
     def retire_after_reference(target, owner):
         reference = read_reference(target, owner)
-        current.return_value = False
+        if retirement == "registration":
+            current.return_value = False
+        else:
+            case.authority.clear_repository_agent_consent(
+                owner_user_id=owner, actor_user_id=owner, require_current_review=lambda: None
+            )
         return reference
 
     monkeypatch.setattr(case.authority, "repository_agent_approval", read_approval)
     monkeypatch.setattr(RepositoryArchiveTarget, "current_vault_reference", retire_after_reference)
     runtime = Mock()
+    read_workspace = Mock(return_value="membership")
     occurrence = MonitorOccurrence(REPOSITORY_AGENT_SOURCE, "1" * 64, datetime.now(UTC))
 
     assert _settle_repository_occurrence(
@@ -653,9 +661,12 @@ async def test_repository_settlement_retires_before_next_consent_lookup(
         approval,
         occurrence,
         current,
-        read_workspaces=case.read_workspaces,
+        workspace=ResidentWorkspaceGrant("membership", read_workspace),
     )
-    read_approval.assert_called_once_with("alice")
+    assert read_approval.call_args_list == [call("alice")] * (
+        1 if retirement == "registration" else 2
+    )
+    read_workspace.assert_not_called()
     assert runtime.mock_calls == []
 
 
@@ -701,7 +712,7 @@ def test_repository_settlement_discards_a_stale_occurrence_before_handoff(
         approval,
         occurrence,
         current,
-        read_workspaces=case.read_workspaces,
+        workspace=ResidentWorkspaceGrant("membership", lambda: "membership"),
     )
     if change == "future":
         runtime.reconcile_interrupted.assert_not_called()
@@ -723,6 +734,7 @@ def test_repository_settlement_discards_a_stale_occurrence_before_handoff(
         "revoke",
         "rotate",
         "recovery_lock",
+        "workspace_handoff",
         "worker_timeout",
     ],
 )
@@ -771,8 +783,29 @@ async def test_resident_archive_poll_uses_private_journal(
         return "done"
 
     recovery_reads = []
+    renewed = False
+
+    def set_workspace(allowed):
+        permissions.set_agent_workspace_grant(
+            "alice", case.agent_selection.workspace_scope, actor_user_id="alice", allowed=allowed
+        )
+
+    workspace_options = {"read_workspaces": case.read_workspaces}
+    if failure == "workspace_handoff":
+        monkeypatch.setattr(permissions, "_get_db_path", lambda: tmp_path / "permissions.db")
+        set_workspace(True)
+        workspace_options = {}
 
     class Runs(AgentRunStore):
+        def reconcile_interrupted(self, **kwargs):
+            nonlocal renewed
+            result = super().reconcile_interrupted(**kwargs)
+            if failure == "workspace_handoff" and not renewed:
+                set_workspace(False)
+                set_workspace(True)
+                renewed = True
+            return result
+
         @contextmanager
         def _connect(self, owner, **kwargs):
             with super()._connect(owner, **kwargs) as db:
@@ -807,7 +840,7 @@ async def test_resident_archive_poll_uses_private_journal(
         runs=runs,
         engine=TurnEngine(),
         registry=registry.capability_registry,
-        read_workspaces=case.read_workspaces,
+        **workspace_options,
         read_permissions=lambda _: frozenset(),
         pipeline=pipeline,
         tools=registry,
@@ -839,7 +872,7 @@ async def test_resident_archive_poll_uses_private_journal(
         runtime,
         case.definitions,
         case.authority,
-        read_workspaces=case.read_workspaces,
+        **workspace_options,
         inbox_runs=runs,
     )
     job = "resident_repository_agent"
@@ -865,6 +898,8 @@ async def test_resident_archive_poll_uses_private_journal(
         assert case.source.connection.request.call_count == 1
         assert job in await poll(True, seconds=1)
         observed = case.source.now
+        if failure == "workspace_handoff":
+            assert renewed and not records()
         assert reads == (["alice"] if failure in {None, "worker_timeout"} else [])
         assert job in await poll(True)
         if failure in {"revoke", "rotate", "recovery_lock"}:
@@ -972,6 +1007,40 @@ def test_archive_enrollment_through_private_desktop_visit(enrollment_review, mon
     case.source.tls.assert_not_called()
 
 
+@pytest.mark.parametrize("action", ["prepare", "confirm", "enrollment", "exchange"])
+def test_repository_review_refuses_unsupported_policy_before_credentials(
+    enrollment_review, monkeypatch, action
+):
+    case = enrollment_review
+    definition = replace(case.definition, escalation_policy={"custom": True})
+    case.definitions.save(definition, actor_user_id="alice")
+    agent = replace(case.agent_selection, definition_digest=definition_revision(definition))
+    target = replace(case.request["target"], agent=agent)
+    credential = Mock(wraps=target.repository.current_vault_reference)
+    monkeypatch.setattr(type(target.repository), "current_vault_reference", credential)
+    enrollment_credential = Mock(return_value=_REF)
+    monkeypatch.setattr(
+        "rex.proactivity.repository_monitor.read_user_secret_reference", enrollment_credential
+    )
+
+    with pytest.raises(PermissionError, match="execution policy is unsupported"):
+        if action == "prepare":
+            case.review.prepare("alice", target)
+        elif action == "confirm":
+            case.review.confirm("alice", target, confirmed_digest="0" * 64)
+        elif action == "enrollment":
+            case.enrollment_review.prepare("alice", agent, **case.app_selection)
+        else:
+            case.enrollment_review.enroll_after_native_confirmation(
+                "alice", agent, confirmed_digest="0" * 64, **case.app_selection
+            )
+
+    credential.assert_not_called()
+    enrollment_credential.assert_not_called()
+    case.exchange.assert_not_called()
+    assert case.authority.repository_agent_approval("alice") is None
+
+
 def test_native_enrollment_previews_the_exact_agent_and_app_before_exchange(enrollment_review):
     case = enrollment_review
     review = case.enrollment_review
@@ -1027,7 +1096,9 @@ def test_native_enrollment_previews_the_exact_agent_and_app_before_exchange(enro
             approval,
             authority=case.authority,
             definitions=case.definitions,
-            read_workspaces=case.read_workspaces,
+            workspace_is_current=lambda: (
+                case.definition.workspace_scope in case.read_workspaces("alice")
+            ),
             registration_is_current=lambda: True,
             cancelled=lambda: False,
         ).archived
@@ -1225,7 +1296,7 @@ def test_observation_requires_live_workspace_and_exact_saved_review(
             approval,
             authority=authority,
             definitions=case.definitions,
-            read_workspaces=workspace,
+            workspace_is_current=lambda: case.definition.workspace_scope in workspace(owner),
             registration_is_current=current,
             read_github_authority=source.read_authority,
             cancelled=source.cancelled,
@@ -1253,8 +1324,19 @@ def test_observation_requires_live_workspace_and_exact_saved_review(
     assert source.connection.request.call_count == (1 if phase == "body" else 0)
 
 
-def test_current_canonical_consent_reaches_the_metadata_adapter(repository_consent):
+@pytest.mark.parametrize("unsupported_policy", [False, True])
+def test_current_canonical_consent_reaches_the_metadata_adapter(
+    repository_consent, unsupported_policy
+):
     case = repository_consent
+    if unsupported_policy:
+        definition = replace(case.definition, escalation_policy={"custom": True})
+        case.definitions.save(definition, actor_user_id="alice")
+        target = case.request["target"]
+        case.request["target"] = replace(
+            target, agent=replace(target.agent, definition_digest=definition_revision(definition))
+        )
+        case.digest = case.authority.review_repository_agent_consent(**case.request)
     approval = case.authority.set_repository_agent_consent(
         **case.request,
         confirmed_digest=case.digest,
@@ -1265,12 +1347,17 @@ def test_current_canonical_consent_reaches_the_metadata_adapter(repository_conse
         approval,
         authority=case.authority,
         definitions=case.definitions,
-        read_workspaces=lambda _: frozenset({case.definition.workspace_scope}),
+        workspace_is_current=lambda: True,
         read_github_authority=case.source.read_authority,
         registration_is_current=lambda: True,
         cancelled=lambda: False,
     )
-    assert result is not None and result.archived is False
+    if unsupported_policy:
+        assert result is None
+        case.source.vault_for.assert_not_called()
+        case.source.connection.request.assert_not_called()
+    else:
+        assert result is not None and result.archived is False
 
 
 @pytest.mark.parametrize("phase", ["first_approval", "workspace", "final_approval"])
@@ -1316,7 +1403,7 @@ def test_retired_repository_poll_stops_before_the_next_private_read(
             approval,
             authority=case.authority,
             definitions=case.definitions,
-            read_workspaces=workspace,
+            workspace_is_current=lambda: case.definition.workspace_scope in workspace("alice"),
             read_github_authority=case.source.read_authority,
             registration_is_current=registered,
             cancelled=case.source.cancelled,

@@ -813,15 +813,17 @@ def test_saved_loopback_resumes_only_stateless_initialization(tmp_path, case):
         assert all(headers.get("Mcp-Session-Id") is None for _, _, _, headers in requests)
 
 
-@pytest.mark.parametrize("during_read", ["current", "draft_change", "visit_ended"])
+@pytest.mark.parametrize("during_read", ["current", "draft_change", "restored", "visit_ended"])
 def test_saved_loopback_review_withholds_other_scopes_and_changed_drafts(tmp_path, during_read):
     store = McpServerDefinitionStore(users_data_dir=tmp_path)
     current = threading.Event()
     current.set()
 
     def reply(handler, body):
-        if during_read == "draft_change":
+        if during_read in {"draft_change", "restored"}:
             store.save(replace(draft, max_message_bytes=2048), **scope)
+            if during_read == "restored":
+                store.save(draft, **scope)
         if during_read == "visit_ended":
             current.clear()
         _reply(

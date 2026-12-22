@@ -1,5 +1,6 @@
 """Tests for inert MCP configuration and its persisted scope."""
 
+import json
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -179,6 +180,37 @@ def test_retired_draft_inventory_does_not_open_later_records(tmp_path, draft, mo
     assert opened == [draft.server_id]
 
 
+@pytest.mark.parametrize("creating", [False, True], ids=["list", "create"])
+def test_draft_scan_stops_when_the_workspace_visit_ends(tmp_path, draft, monkeypatch, creating):
+    store = McpServerDefinitionStore(users_data_dir=tmp_path)
+    scope = {"actor_user_id": "owner", "workspace_scope": "Desk"}
+    names_read = []
+
+    class Entry:
+        @property
+        def name(self):
+            names_read.append("unrelated-entry")
+            return "unrelated-entry"
+
+    @contextmanager
+    def scan(_):
+        yield iter((Entry(), Entry()))
+
+    monkeypatch.setattr(mcp_store, "os", SimpleNamespace(scandir=scan))
+
+    def is_current():
+        return not names_read
+
+    with pytest.raises(PermissionError):
+        if creating:
+            store.save(draft, **scope, create_only=True, may_write=is_current)
+        else:
+            store.list("owner", **scope, is_current_visit=is_current)
+
+    assert names_read == ["unrelated-entry"]
+    assert store.get("owner", draft.server_id, **scope) is None
+
+
 @pytest.mark.parametrize("same_id", [True, False])
 def test_concurrent_creates_preserve_existing_drafts_and_the_review_limit(
     tmp_path, monkeypatch, same_id
@@ -255,6 +287,31 @@ def test_streamable_http_draft_rejects_duplicate_endpoint(tmp_path: Path) -> Non
     with pytest.raises(McpStoreError, match="invalid or unreadable"):
         store.get("owner", "example", **scope)
     assert path.read_text(encoding="utf-8") == damaged
+
+
+def test_legacy_http_draft_acquires_a_revision_on_save(tmp_path: Path) -> None:
+    store = McpServerDefinitionStore(users_data_dir=tmp_path)
+    scope = {"actor_user_id": "owner", "workspace_scope": "Desk"}
+    draft = McpServerDefinition(
+        "example", "owner", workspace_scope="Desk", endpoint="http://127.0.0.1:8123/mcp"
+    )
+    store.save(draft, **scope)
+    (path,) = tmp_path.rglob("*.json")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data.pop("saved_revision")
+    data["version"] = 2
+    legacy_data = json.dumps(data)
+    path.write_text(legacy_data, encoding="utf-8")
+
+    legacy = store.get("owner", "example", **scope)
+    assert legacy is not None and legacy.saved_revision is None
+    assert path.read_text(encoding="utf-8") == legacy_data
+
+    saved = store.save(draft, expected=legacy, may_write=lambda: True, **scope)
+    reopened = McpServerDefinitionStore(users_data_dir=tmp_path)
+    assert saved == draft and saved.saved_revision is not None
+    assert saved.matches_saved_revision(reopened.get("owner", "example", **scope))
+    assert not legacy.matches_saved_revision(saved)
 
 
 @pytest.mark.parametrize("redirect", ["owner", "mcp", "server-example.json"])

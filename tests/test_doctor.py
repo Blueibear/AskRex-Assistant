@@ -7,14 +7,18 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from rex.doctor import (
+    AudioCheckState,
     CheckResult,
     DiagnosticsReport,
     Status,
+    check_audio_input_device,
+    check_audio_output_device,
     check_binary,
     check_config_file,
     check_config_permissions,
@@ -26,6 +30,57 @@ from rex.doctor import (
     check_python_version,
     run_diagnostics,
 )
+
+
+@pytest.mark.parametrize(
+    ("direction", "check"),
+    [("input", check_audio_input_device), ("output", check_audio_output_device)],
+)
+@pytest.mark.parametrize("saved_index", [None, 1, 2, 3])
+def test_audio_inventory_checks_saved_selection(monkeypatch, direction, check, saved_index):
+    channels = f"max_{direction}_channels"
+    devices = [
+        {"name": "System default", channels: 1},
+        {"name": "Saved device", channels: 1},
+        {"name": "Other direction", channels: 0},
+    ]
+    monkeypatch.delenv("ASKREX_DEVELOPER_CONTAINER", raising=False)
+    monkeypatch.setattr(
+        "rex.config_manager.read_config_snapshot",
+        lambda: {"audio": {f"{direction}_device_index": saved_index}},
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sounddevice",
+        SimpleNamespace(
+            default=SimpleNamespace(device=(0, 0)),
+            query_devices=lambda *, kind=None: devices if kind is None else devices[0],
+        ),
+    )
+
+    result = check()
+
+    if saved_index in {2, 3}:
+        assert result.status is Status.ERROR
+        assert result.audio_state is AudioCheckState.SELECTION_UNAVAILABLE
+        assert "Settings > Voice" in result.details
+        assert "System default" not in result.message
+    else:
+        assert result.status is Status.OK
+        selected_name = devices[1 if saved_index == 1 else 0]["name"]
+        assert selected_name in result.message.split(" (available:", 1)[0]
+        assert "has not been tested" in result.message
+
+
+def test_audio_inventory_withholds_default_when_saved_settings_cannot_be_read(monkeypatch):
+    monkeypatch.delenv("ASKREX_DEVELOPER_CONTAINER", raising=False)
+    with patch("rex.config_manager.read_config_snapshot", side_effect=OSError("private detail")):
+        result = check_audio_input_device()
+
+    assert result.status is Status.ERROR
+    assert result.audio_state is AudioCheckState.QUERY_FAILED
+    assert "Settings > Voice" in result.details
+    assert "private detail" not in result.message + result.details
 
 
 class TestCheckResult:

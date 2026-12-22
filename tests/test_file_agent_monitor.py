@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from rex import permissions
 from rex.agents.lifecycle import AgentLifecycle
 from rex.agents.run import FILE_AGENT_SOURCE, AgentOccurrenceClaimed, AgentRunStatus, AgentRunStore
 from rex.agents.runtime import AgentMonitorGrantDenied, AgentRuntime
@@ -58,11 +59,14 @@ def test_file_baseline_requires_continuous_time_and_the_same_approval():
         "recovery_write",
         "recovery_readback",
         "recovery_definition",
+        "workspace_handoff",
+        "registration_during_consent",
         "while_observing",
         "real_probe",
         "admission_deadline",
         "explicit_cancel",
         "worker_timeout",
+        "unsupported_policy",
     ],
 )
 async def test_resident_file_admission_rebaselines_and_checks_revocation(
@@ -71,6 +75,8 @@ async def test_resident_file_admission_rebaselines_and_checks_revocation(
     if os.name != "nt":
         return
     start = datetime.now(UTC) - timedelta(seconds=125)
+    if revoke_at == "registration_during_consent":
+        start -= timedelta(seconds=60)
     clock = Mock(return_value=start)
     ticks = Mock(return_value=10.0)
     monkeypatch.setattr(file_monitor, "monotonic", ticks)
@@ -84,6 +90,8 @@ async def test_resident_file_admission_rebaselines_and_checks_revocation(
             {"capability_id": "write_status", "effect": "allow"},
         ),
     )
+    if revoke_at == "unsupported_policy":
+        definition = replace(definition, approval_policy={"require_review": True})
     definitions = AgentDefinitionStore(users_data_dir=tmp_path)
     definitions.save(definition, actor_user_id=OWNER)
     target = AgentConsentTarget(
@@ -122,9 +130,11 @@ async def test_resident_file_admission_rebaselines_and_checks_revocation(
     samples = file_monitor.BoundedFileObserver
     native_observe = samples.observe
     metadata = FileMetadata(1, 200, 7)
+    observations = Mock()
 
     def observe(self, reviewed, *, is_current):
         nonlocal metadata
+        observations()
         assert reviewed == source
         assert is_current() is True
         if revoke_at == "real_probe":
@@ -138,8 +148,27 @@ async def test_resident_file_admission_rebaselines_and_checks_revocation(
     monkeypatch.setattr(samples, "observe", observe)
     recovery_readbacks = []
     pause_at_recovery = revoke_at == "recovery_definition"
+    renewed = False
+
+    def set_workspace(allowed):
+        permissions.set_agent_workspace_grant(
+            OWNER, definition.workspace_scope, actor_user_id=OWNER, allowed=allowed
+        )
+
+    if revoke_at == "workspace_handoff":
+        monkeypatch.setattr(permissions, "_get_db_path", lambda: tmp_path / "permissions.db")
+        set_workspace(True)
 
     class Runs(AgentRunStore):
+        def reconcile_interrupted(self, **kwargs):
+            nonlocal renewed
+            result = super().reconcile_interrupted(**kwargs)
+            if revoke_at == "workspace_handoff" and not renewed:
+                set_workspace(False)
+                set_workspace(True)
+                renewed = True
+            return result
+
         def start(self, definition, context, **kwargs):
             nonlocal cancel_admission
             if cancel_admission:
@@ -199,6 +228,14 @@ async def test_resident_file_admission_rebaselines_and_checks_revocation(
     def workspaces(owner):
         return frozenset({definition.workspace_scope}) if owner == OWNER else frozenset()
 
+    workspace_reads = Mock()
+
+    def read_workspace_revision(owner, scope):
+        workspace_reads()
+        if revoke_at == "workspace_handoff":
+            return permissions.read_agent_workspace_grant_revision(owner, scope)
+        return "membership" if scope in workspaces(owner) else None
+
     contexts = []
 
     async def pipeline(events, *_args):
@@ -215,7 +252,7 @@ async def test_resident_file_admission_rebaselines_and_checks_revocation(
         runs=journal,
         engine=TurnEngine(),
         registry=tools.capability_registry,
-        read_workspaces=workspaces,
+        **({} if revoke_at == "workspace_handoff" else {"read_workspaces": workspaces}),
         read_permissions=lambda _: frozenset(),
         pipeline=pipeline,
         tools=tools,
@@ -230,25 +267,51 @@ async def test_resident_file_admission_rebaselines_and_checks_revocation(
             runtime,
             definitions,
             authority,
-            read_workspaces=workspaces,
+            read_workspace_revision=read_workspace_revision,
             is_stopping=lambda: False,
         )
 
-    async def poll():
+    async def poll(*, completes=True):
         clock.return_value += timedelta(seconds=60)
         ticks.return_value += 60
-        assert FILE_AGENT_JOB_ID in await asyncio.to_thread(
-            scheduler.run_due_jobs, owner_automation_only=True
-        )
+        settled = await asyncio.to_thread(scheduler.run_due_jobs, owner_automation_only=True)
+        assert (FILE_AGENT_JOB_ID in settled) == completes
 
     install()
     assert scheduler.get_job(FILE_AGENT_JOB_ID) is not None
+    if revoke_at == "registration_during_consent":
+        check_approval = authority.file_agent_approval_is_current
+
+        def pause_after_consent(owner, admitted):
+            allowed = check_approval(owner, admitted)
+            assert allowed
+            scheduler.update_job(FILE_AGENT_JOB_ID, enabled=False)
+            return allowed
+
+        with monkeypatch.context() as retiring:
+            retiring.setattr(authority, "file_agent_approval_is_current", pause_after_consent)
+            await poll(completes=False)
+        workspace_reads.assert_not_called()
+        observations.assert_not_called()
+        scheduler.update_job(FILE_AGENT_JOB_ID, enabled=True)
     await poll()
     read.assert_not_called()
     metadata = FileMetadata(2, 200, 7)
     path.write_bytes(b"different private fixture")
     await poll()
     write.assert_not_called()
+    if revoke_at == "unsupported_policy":
+        observations.assert_not_called()
+        read.assert_not_called()
+        return
+    if revoke_at == "workspace_handoff":
+        assert renewed
+        read.assert_not_called()
+        assert not journal.recent_for_agent(
+            definition.agent_id, actor_user_id=OWNER, workspace_scope=definition.workspace_scope
+        )
+        await poll()
+        await poll()
     if revoke_at in {"recovery_write", "recovery_readback", "recovery_definition"}:
         read.assert_not_called()
         assert len(recovery_readbacks) == (0 if revoke_at == "recovery_write" else 1)
@@ -293,6 +356,8 @@ async def test_resident_file_admission_rebaselines_and_checks_revocation(
 
     read.assert_called_once()
     assert len(history) == 1 and history[0][3] == FILE_AGENT_SOURCE
+    if revoke_at == "workspace_handoff":
+        return
     if revoke_at == "worker_timeout":
         assert contexts[0].cancellation.reason is None
         with journal._connect(OWNER) as db:

@@ -8,16 +8,19 @@ import hmac
 import logging
 import sqlite3
 from collections.abc import Callable
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, Future, wait
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from math import isfinite
+from threading import Lock, Thread
 from time import monotonic
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 import requests
 
 from rex.agents.lifecycle import AgentLifecycle
+from rex.agents.policy import supports_agent_execution_policy
 from rex.agents.run import (
     HOME_LIGHT_AGENT_SOURCE,
     HOME_LIGHT_OCCURRENCE_MAX_AGE,
@@ -39,8 +42,10 @@ from rex.agents.store import (
 )
 from rex.assistant_errors import ConfigurationError
 from rex.ha.configured import HAConnection
+from rex.ha.light_read import read_home_light_state
 from rex.permissions import Permission, get_permissions, list_home_permission_owners
 from rex.proactivity.unattended import HomeLightAgentApproval, UnattendedAuthority
+from rex.proactivity.workspace_grant import ResidentWorkspaceGrant
 from rex.runtime.cancellation import TurnCancelledError
 from rex.runtime.turn import (
     AuthorizationSnapshotRef,
@@ -54,6 +59,8 @@ from rex.scheduler import HOME_LIGHT_AGENT_JOB_ID, ScheduledJob, ScheduledJobInt
 logger = logging.getLogger(__name__)
 _POLL_INTERVAL_SECONDS = 60
 _MAX_SAMPLE_GAP_SECONDS = 120
+_SHUTDOWN_CHECK_SECONDS = 0.25
+_LIGHT_READ_SLOT = Lock()
 T = TypeVar("T")
 
 
@@ -68,12 +75,53 @@ class HomeLightObservation:
     sampled_at: datetime
 
 
+def _wait_for_light_read(
+    read: Callable[[], dict[str, Any] | None],
+    deadline: float,
+    is_stopping: Callable[[], bool] | None,
+) -> dict[str, Any] | None:
+    # One read across all owners and registrations. A stuck request cannot queue
+    # more workers or prevent Core from shutting down.
+    if monotonic() >= deadline or not _LIGHT_READ_SLOT.acquire(blocking=False):
+        return None
+    result: Future[dict[str, Any] | None] = Future()
+
+    def worker() -> None:
+        try:
+            try:
+                sample = read()
+            finally:
+                _LIGHT_READ_SLOT.release()
+        except BaseException as exc:
+            result.set_exception(exc)
+        else:
+            result.set_result(sample)
+
+    try:
+        Thread(target=worker, name="rex-home-light-read", daemon=True).start()
+    except RuntimeError:
+        _LIGHT_READ_SLOT.release()
+        raise
+    while is_stopping is None or not is_stopping():
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        wait_seconds = remaining if is_stopping is None else min(remaining, _SHUTDOWN_CHECK_SECONDS)
+        finished, _ = wait((result,), timeout=wait_seconds)
+        if finished:
+            return result.result()
+    return None
+
+
 def read_approved_home_light(
     owner: str,
     approval: HomeLightAgentApproval,
     *,
     authority: UnattendedAuthority,
     agent_is_current: Callable[[], bool],
+    registration_is_current: Callable[[], bool],
+    poll_deadline: float | None = None,
+    is_stopping: Callable[[], bool] | None = None,
 ) -> HomeLightObservation | None:
     """Return a current on/off sample. Any missing evidence breaks observation."""
     target = approval.grant.home_light_agent_target
@@ -83,11 +131,15 @@ def read_approved_home_light(
 
     def allowed() -> bool:
         return (
-            authority.home_light_agent_approval(owner) == approval
+            registration_is_current()
+            and authority.home_light_agent_approval(owner) == approval
             and _home_permission_current(owner)
             and agent_is_current() is True
             and _home_permission_current(owner)
             and authority.home_light_agent_approval(owner) == approval
+            and registration_is_current()
+            and _home_permission_current(owner)
+            and registration_is_current()
         )
 
     def matches(connection: HAConnection | None) -> bool:
@@ -95,18 +147,59 @@ def read_approved_home_light(
             connection.digest(), expected_connection
         )
 
+    def connection_current(expected: HAConnection) -> bool:
+        current = HAConnection.read_current()
+        return (
+            current is not None
+            and current.timeout == expected.timeout
+            and matches(current)
+            and _home_permission_current(owner)
+            and registration_is_current()
+        )
+
     try:
         if not allowed():
             return None
         connection = HAConnection.read_current()
-        if connection is None or not matches(connection) or not allowed():
+        if (
+            connection is None
+            or not matches(connection)
+            or not isfinite(connection.timeout)
+            or connection.timeout <= 0
+        ):
             return None
-        sample = connection.client().get_state(target.entity_id)
+        deadline = monotonic() + min(connection.timeout, _POLL_INTERVAL_SECONDS)
+        if poll_deadline is not None:
+            deadline = min(deadline, poll_deadline)
+
+        def may_dispatch() -> bool:
+            return (
+                monotonic() < deadline
+                and allowed()
+                and connection_current(connection)
+                and monotonic() < deadline
+            )
+
+        def read() -> dict[str, Any] | None:
+            if not may_dispatch():
+                return None
+            return read_home_light_state(
+                connection,
+                target.entity_id,
+                deadline=deadline,
+                may_dispatch=may_dispatch,
+                is_stopping=is_stopping,
+            )
+
+        sample = _wait_for_light_read(read, deadline, is_stopping)
         if (
             sample is None
+            or monotonic() >= deadline
             or not allowed()
             or not matches(HAConnection.read_current())
             or not allowed()
+            or not connection_current(connection)
+            or monotonic() >= deadline
         ):
             return None
     except (ConfigurationError, OSError, ValueError, sqlite3.Error, requests.RequestException):
@@ -142,7 +235,7 @@ def install_resident_home_light_monitor(
     definitions: AgentDefinitionStore,
     authority: UnattendedAuthority,
     *,
-    read_workspaces: Callable[[str], frozenset[str]],
+    read_workspace_revision: Callable[[str, str], str | None],
     is_stopping: Callable[[], bool],
 ) -> None:
     """Register the read-only poll using the existing resident scheduler and run journal."""
@@ -166,7 +259,9 @@ def install_resident_home_light_monitor(
 
         def registration_current() -> bool:
             return (
-                not is_stopping() and scheduler.home_light_poll_generation(occurrence) == generation
+                not is_stopping()
+                and scheduler.home_light_poll_generation(occurrence) == generation
+                and not is_stopping()
             )
 
         if not registration_current():
@@ -174,17 +269,20 @@ def install_resident_home_light_monitor(
             raise ScheduledJobInterrupted()
         previous = baselines.copy()
         baselines.clear()
+        poll_deadline = monotonic() + _POLL_INTERVAL_SECONDS
         for owner in list_home_permission_owners():
-            if not registration_current():
+            if monotonic() >= poll_deadline or not registration_current():
                 break
             try:
                 baseline = _poll_owner_light(
                     owner,
                     definitions,
                     authority,
-                    read_workspaces=read_workspaces,
+                    read_workspace_revision=read_workspace_revision,
                     generation=generation,
                     registration_current=registration_current,
+                    is_stopping=is_stopping,
+                    poll_deadline=poll_deadline,
                     previous=previous.get(owner),
                     settle=partial(
                         _settle_light_occurrence, core_loop, runtime, runs, definitions, owner
@@ -206,11 +304,16 @@ def _poll_owner_light(
     definitions: AgentDefinitionStore,
     authority: UnattendedAuthority,
     *,
-    read_workspaces: Callable[[str], frozenset[str]],
+    read_workspace_revision: Callable[[str, str], str | None],
     generation: str,
     registration_current: Callable[[], bool],
+    is_stopping: Callable[[], bool],
+    poll_deadline: float,
     previous: _LightBaseline | None,
-    settle: Callable[[HomeLightAgentApproval, MonitorOccurrence, Callable[[], bool]], bool],
+    settle: Callable[
+        [HomeLightAgentApproval, MonitorOccurrence, Callable[[], bool], ResidentWorkspaceGrant],
+        bool,
+    ],
 ) -> _LightBaseline | None:
     if not registration_current():
         return None
@@ -222,13 +325,22 @@ def _poll_owner_light(
         return (
             _home_permission_current(owner)
             and authority.home_light_agent_approval(owner) == approval
+            and _home_permission_current(owner)
         )
+
+    if not registration_current() or not consent_current() or not registration_current():
+        return None
+    read_revision = partial(read_workspace_revision, owner, target.agent.workspace_scope)
+    revision = read_revision()
+    if revision is None:
+        return None
+    workspace = ResidentWorkspaceGrant(revision, read_revision)
 
     def access_current() -> bool:
         return (
             registration_current()
             and consent_current()
-            and target.agent.workspace_scope in read_workspaces(owner)
+            and workspace.is_current()
             and registration_current()
             and consent_current()
             and registration_current()
@@ -248,6 +360,7 @@ def _poll_owner_light(
             and definition.lifecycle_status is AgentLifecycle.ACTIVE
             and target.agent.workspace_scope == definition.workspace_scope
             and target.agent.definition_digest == definition_revision(definition)
+            and supports_agent_execution_policy(definition)
             and access_current()
         )
 
@@ -262,7 +375,13 @@ def _poll_owner_light(
         )
 
     sample = read_approved_home_light(
-        owner, approval, authority=authority, agent_is_current=agent_current
+        owner,
+        approval,
+        authority=authority,
+        agent_is_current=agent_current,
+        registration_is_current=registration_current,
+        poll_deadline=poll_deadline,
+        is_stopping=is_stopping,
     )
     if sample is None or not registration_current():
         return None
@@ -295,7 +414,7 @@ def _poll_owner_light(
             )
         ).hexdigest()
         event = MonitorOccurrence(HOME_LIGHT_AGENT_SOURCE, key, sample.changed_at)
-    if event is not None and not settle(approval, event, source_current):
+    if event is not None and not settle(approval, event, source_current, workspace):
         return replace(baseline, pending=event)
     return baseline
 
@@ -309,6 +428,7 @@ def _settle_light_occurrence(
     approval: HomeLightAgentApproval,
     occurrence: MonitorOccurrence,
     source_is_current: Callable[[], bool],
+    workspace: ResidentWorkspaceGrant,
 ) -> bool:
     """Return False when the same fresh observation can retry admission."""
     target = approval.grant.home_light_agent_target
@@ -336,7 +456,7 @@ def _settle_light_occurrence(
         )
         require_access()
     except (AgentDraftConflictError, AgentMonitorGrantDenied):
-        return True
+        return not workspace.changed
     except (AgentStoreCorruptRecordError, OSError, sqlite3.Error) as exc:
         logger.warning("Resident light agent journal unavailable (%s)", type(exc).__name__)
         return False
@@ -350,7 +470,11 @@ def _settle_light_occurrence(
         timeout_seconds=30,
     )
     work = runtime.invoke_home_light_monitor(
-        context, approval=approval, occurrence=occurrence, source_is_current=source_is_current
+        context,
+        approval=approval,
+        occurrence=occurrence,
+        source_is_current=source_is_current,
+        expected_workspace_revision=workspace.revision,
     )
     try:
         future = asyncio.run_coroutine_threadsafe(work, core_loop)
@@ -372,6 +496,8 @@ def _settle_light_occurrence(
         future.result()
     except (AgentAdmissionDenied, AgentMonitorAdmissionCancelled):
         return False
+    except AgentMonitorGrantDenied:
+        return not workspace.changed
     except TimeoutError:
         logger.warning("Resident light agent worker timed out")
     except (AgentOccurrenceClaimed, PermissionError, TurnCancelledError, CancelledError):

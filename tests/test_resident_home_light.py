@@ -6,11 +6,13 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Event
+from threading import Event, current_thread
+from time import monotonic
 from unittest.mock import Mock
 
 import pytest
 
+from rex import permissions
 from rex.agents.run import HOME_LIGHT_AGENT_SOURCE, AgentRunStore, MonitorOccurrence
 from rex.agents.runtime import AgentRuntime
 from rex.agents.store import AgentDefinitionStore, definition_revision
@@ -38,6 +40,7 @@ from tests.test_agent_run import OTHER, OWNER, _definition
         "journal",
         "recovery-lock",
         "workspace",
+        "workspace_handoff",
         "retry-claim",
         "retry-recovery",
         "retry-stale",
@@ -48,6 +51,9 @@ from tests.test_agent_run import OTHER, OWNER, _definition
         "wait-timeout",
         "wait-before-claim",
         "wait-after-explicit-cancel",
+        "transport-stall",
+        "shutdown-during-transport",
+        "unsupported_policy",
     ],
 )
 async def test_resident_light_baselines_and_claims_only_a_fresh_authorized_transition(
@@ -55,18 +61,22 @@ async def test_resident_light_baselines_and_claims_only_a_fresh_authorized_trans
 ):
     now = datetime.now(UTC)
     scheduler_clock = Mock(return_value=now - timedelta(seconds=120))
-    observation_clock = Mock(return_value=0.0)
-    monkeypatch.setattr(monitor, "monotonic", observation_clock)
+    observation_offset = 0
+    monkeypatch.setattr(monitor, "monotonic", lambda: monotonic() + observation_offset)
     definition = _definition(
         capability_bindings=(
             {"capability_id": "write_status", "effect": "allow"},
             {"capability_id": "read_status", "effect": "allow"},
-        )
+        ),
+        retry_policy={"max_read_retries": True} if retire_at == "unsupported_policy" else {},
     )
     definitions = AgentDefinitionStore(users_data_dir=tmp_path)
     definitions.save(definition, actor_user_id=OWNER)
     authority = UnattendedAuthority(UnattendedGrantStore(tmp_path), clock=lambda: scheduler_clock())
-    connection = HAConnection("https://home.example.invalid", "fixture-token", 2, True)
+    transport_timeout = 4 if retire_at == "shutdown-during-transport" else 2
+    connection = HAConnection(
+        "https://home.example.invalid", "fixture-token", transport_timeout, True
+    )
     selection = {
         "owner_user_id": OWNER,
         "actor_user_id": OWNER,
@@ -92,6 +102,13 @@ async def test_resident_light_baselines_and_claims_only_a_fresh_authorized_trans
     assert list_home_permission_owners() == (OWNER, OTHER)
     client = Mock()
     monkeypatch.setattr(HAConnection, "client", lambda _self: client)
+
+    def read_in_process(connection, entity_id, *, may_dispatch, **_):
+        if may_dispatch():
+            return connection.client().get_state(entity_id)
+        return None
+
+    monkeypatch.setattr(monitor, "read_home_light_state", read_in_process)
     effects = []
     tools = ToolRegistry()
     tools.register(
@@ -111,20 +128,35 @@ async def test_resident_light_baselines_and_claims_only_a_fresh_authorized_trans
     attempts = []
     recovery_reads = []
     pending_failure = retire_at is not None and retire_at.startswith("retry-")
+    renewed = False
+
+    def set_workspace(allowed):
+        permissions.set_agent_workspace_grant(
+            OWNER, definition.workspace_scope, actor_user_id=OWNER, allowed=allowed
+        )
+
+    if retire_at == "workspace_handoff":
+        set_workspace(True)
 
     class Runs(AgentRunStore):
         def reconcile_interrupted(
             self, *, actor_user_id, workspace_scope=None, require_current=None
         ):
+            nonlocal renewed
             assert workspace_scope == definition.workspace_scope
             if retire_at == "retry-recovery" and not attempts:
                 attempts.append("recovery")
                 raise sqlite3.OperationalError("fixture recovery failure")
-            return super().reconcile_interrupted(
+            result = super().reconcile_interrupted(
                 actor_user_id=actor_user_id,
                 workspace_scope=workspace_scope,
                 require_current=require_current,
             )
+            if retire_at == "workspace_handoff" and not renewed:
+                set_workspace(False)
+                set_workspace(True)
+                renewed = True
+            return result
 
         def start(self, *args, **kwargs):
             if pending_failure and not attempts:
@@ -223,13 +255,18 @@ async def test_resident_light_baselines_and_claims_only_a_fresh_authorized_trans
             )
         return frozenset({definition.workspace_scope}) if owner == OWNER else frozenset()
 
+    def read_workspace_revision(owner, scope):
+        if retire_at == "workspace_handoff":
+            return permissions.read_agent_workspace_grant_revision(owner, scope)
+        return "membership" if scope in workspaces(owner) else None
+
     runs = Runs(root=tmp_path)
     runtime = AgentRuntime(
         definitions=definitions,
         runs=runs,
         engine=TurnEngine(),
         registry=tools.capability_registry,
-        read_workspaces=workspaces,
+        **({} if retire_at == "workspace_handoff" else {"read_workspaces": workspaces}),
         read_permissions=lambda _: frozenset({"ha_control"}),
         tools=tools,
         unattended_authority=authority,
@@ -248,6 +285,7 @@ async def test_resident_light_baselines_and_claims_only_a_fresh_authorized_trans
 
     monkeypatch.setattr(runtime, "invoke_home_light_monitor", invoke)
     scheduler = Scheduler(jobs_file=tmp_path / "jobs.json", now_func=scheduler_clock)
+    stopping = Event()
 
     def install():
         monitor.install_resident_home_light_monitor(
@@ -257,13 +295,14 @@ async def test_resident_light_baselines_and_claims_only_a_fresh_authorized_trans
             runs,
             definitions,
             authority,
-            read_workspaces=workspaces,
-            is_stopping=lambda: False,
+            read_workspace_revision=read_workspace_revision,
+            is_stopping=stopping.is_set,
         )
 
     async def poll(state, changed_at, seconds=60):
+        nonlocal observation_offset
         scheduler_clock.return_value += timedelta(seconds=seconds)
-        observation_clock.return_value += seconds
+        observation_offset += seconds
         client.get_state.return_value = (
             None if state is None else {"state": state, "last_changed": changed_at.isoformat()}
         )
@@ -282,6 +321,9 @@ async def test_resident_light_baselines_and_claims_only_a_fresh_authorized_trans
         old_change = now - timedelta(hours=1)
         await poll("off", old_change)
         assert effects == [] and counts() == (0, 0)
+        if retire_at == "unsupported_policy":
+            client.get_state.assert_not_called()
+            return
         if retire_at == "workspace":
             assert authority.home_light_agent_approval(OWNER) is None
             assert definition_reads == []
@@ -291,7 +333,52 @@ async def test_resident_light_baselines_and_claims_only_a_fresh_authorized_trans
         first_sample_wall_time = datetime.now(UTC)
         transition = first_sample_wall_time + timedelta(milliseconds=1)
         await asyncio.sleep(0.007)
+        if retire_at in {"transport-stall", "shutdown-during-transport"}:
+            release = Event()
+            readers = []
+
+            def stalled_read(_entity):
+                readers.append(current_thread())
+                started.set()
+                assert release.wait(timeout=10)
+                return {"state": "on", "last_changed": transition.isoformat()}
+
+            client.get_state.side_effect = stalled_read
+            stalled_poll = asyncio.create_task(poll("on", transition))
+            try:
+                assert await asyncio.to_thread(started.wait, 10)
+                if retire_at == "shutdown-during-transport":
+                    stopping.set()
+                    await asyncio.wait_for(asyncio.shield(stalled_poll), timeout=2)
+                    stopping.clear()
+                else:
+                    await asyncio.wait_for(asyncio.shield(stalled_poll), timeout=5)
+                assert readers[0].daemon and readers[0].is_alive()
+                await poll("on", transition)
+                assert client.get_state.call_count == 2
+                assert effects == [] and counts() == (0, 0)
+            finally:
+                release.set()
+                await stalled_poll
+                if readers and readers[0].daemon:
+                    await asyncio.to_thread(readers[0].join, 5)
+                    assert not readers[0].is_alive()
+
+            client.get_state.side_effect = None
+            await poll("on", transition)
+            assert client.get_state.call_count == 3
+            assert effects == [] and counts() == (0, 0)
+            transition = datetime.now(UTC) + timedelta(milliseconds=1)
+            await asyncio.sleep(0.007)
+            await poll("off", transition)
+            assert effects == ["read"] and counts() == (1, 1)
+            return
+
         await poll("on", transition)
+        if retire_at == "workspace_handoff":
+            assert renewed and counts() == (0, 0) and effects == []
+            await poll("on", transition)
+            await poll("on", transition)
         if retire_at == "wait-timeout":
             await asyncio.wait_for(finished.wait(), timeout=5)
             assert cancellation_at_future_cancel == ["home_light_monitor_timeout"]

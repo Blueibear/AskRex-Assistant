@@ -340,7 +340,7 @@ const rexAPI = {
   exportTurnDiagnostics: (id) => ipcRenderer.invoke('rex:exportTurnDiagnostics', id),
   cancelTurnDiagnostics: (id) => ipcRenderer.invoke('rex:cancelTurnDiagnostics', id),
   cancelDesktopAgent: (id) => ipcRenderer.invoke('rex:cancelDesktopAgent', id),
-  listMcpDrafts: (scope: string) => ipcRenderer.invoke('rex:listMcpDrafts', scope),
+  listMcpDrafts: (scope: string, requestId: number) => ipcRenderer.invoke('rex:listMcpDrafts', scope, requestId),
   reviewMcpCatalog: (scope: string, serverId: string, visit: number, requestId: number) =>
     ipcRenderer.invoke('rex:reviewMcpCatalog', scope, serverId, visit, requestId),
   replaceMcpEndpoint: (scope: string, serverId: string, visit: number, requestId: number, endpoint: string) =>
@@ -383,6 +383,8 @@ const rexAPI = {
   cancelChatGptPlan: (requestId) => ipcRenderer.invoke('rex:cancelChatGptPlan', requestId),
   getContextPrivacy: (): Promise<ContextPrivacyResponse> =>
     ipcRenderer.invoke('rex:getContextPrivacy'),
+  reviewDreamingConflicts: (): Promise<ContextPrivacyResponse> =>
+    ipcRenderer.invoke('rex:reviewDreamingConflicts'),
   updateContextPrivacy: (
     command: string,
     payload: Record<string, unknown>

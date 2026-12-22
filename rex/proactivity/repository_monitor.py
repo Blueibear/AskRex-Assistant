@@ -11,10 +11,12 @@ from collections.abc import Callable
 from concurrent.futures import CancelledError
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from time import monotonic
 from typing import TypeVar
 
 from rex.agents.lifecycle import AgentLifecycle
+from rex.agents.policy import supports_agent_execution_policy
 from rex.agents.run import REPOSITORY_AGENT_SOURCE, AgentOccurrenceClaimed, MonitorOccurrence
 from rex.agents.runtime import (
     AgentAdmissionDenied,
@@ -54,6 +56,7 @@ from rex.proactivity.unattended import (
     RepositoryAgentTarget,
     UnattendedAuthority,
 )
+from rex.proactivity.workspace_grant import ResidentWorkspaceGrant
 from rex.runtime.cancellation import TurnCancelledError
 from rex.runtime.turn import (
     AuthorizationSnapshotRef,
@@ -89,6 +92,8 @@ def _require_active_agent(
         or definition_revision(definition) != agent.definition_digest
     ):
         raise PermissionError("a current active repository agent is required")
+    if not supports_agent_execution_policy(definition):
+        raise PermissionError("repository agent execution policy is unsupported")
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,9 +186,8 @@ class RepositoryAgentReview:
             if reference != target.repository.credential_ref:
                 raise PermissionError("repository credential changed")
 
-        require_access()
+        _require_active_agent(owner, target.agent, self._definitions, require_access)
         require_source()
-        require_access()
         _require_active_agent(owner, target.agent, self._definitions, require_access)
         require_source()
         if self._visit_is_current(owner) is not True:
@@ -427,7 +431,7 @@ def read_approved_repository_archive(
     *,
     authority: UnattendedAuthority,
     definitions: AgentDefinitionStore,
-    read_workspaces: Callable[[str], frozenset[str]],
+    workspace_is_current: Callable[[], bool],
     read_github_authority: Callable[[], GitHubAuthority] | None = None,
     registration_is_current: Callable[[], bool],
     cancelled: Callable[[], bool],
@@ -445,7 +449,7 @@ def read_approved_repository_archive(
             not registration_current()
             or authority.repository_agent_approval(owner_user_id) != approval
             or not registration_current()
-            or target.agent.workspace_scope not in read_workspaces(owner_user_id)
+            or not workspace_is_current()
             or not registration_current()
             or authority.repository_agent_approval(owner_user_id) != approval
             or not registration_current()
@@ -471,6 +475,7 @@ def read_approved_repository_archive(
             and definition.lifecycle_status is AgentLifecycle.ACTIVE
             and definition.workspace_scope == target.agent.workspace_scope
             and definition_revision(definition) == target.agent.definition_digest
+            and supports_agent_execution_policy(definition)
         )
 
     return read_repository_archive(
@@ -494,7 +499,7 @@ def install_resident_repository_monitor(
     definitions: AgentDefinitionStore,
     authority: UnattendedAuthority,
     *,
-    read_workspaces: Callable[[str], frozenset[str]],
+    read_workspace_revision: Callable[[str, str], str | None],
     is_stopping: Callable[[], bool],
 ) -> None:
     """Install the existing scheduler's read-only archive callback on resident Core."""
@@ -536,14 +541,21 @@ def install_resident_repository_monitor(
                 if approval is None:
                     continue
                 target = approval.grant.repository_agent_target
-                if target is None or target.installation_id is None:
+                if target is None or target.installation_id is None or not current():
                     continue
+                scope = target.agent.workspace_scope
+                revision = read_workspace_revision(owner, scope)
+                if revision is None:
+                    continue
+                workspace = ResidentWorkspaceGrant(
+                    revision, partial(read_workspace_revision, owner, scope)
+                )
                 sample = read_approved_repository_archive(
                     owner,
                     approval,
                     authority=authority,
                     definitions=definitions,
-                    read_workspaces=read_workspaces,
+                    workspace_is_current=workspace.is_current,
                     registration_is_current=current,
                     cancelled=is_stopping,
                 )
@@ -565,7 +577,7 @@ def install_resident_repository_monitor(
                     approval,
                     event,
                     current,
-                    read_workspaces=read_workspaces,
+                    workspace=workspace,
                 ):
                     pending[owner] = event
             except Exception as exc:
@@ -588,7 +600,7 @@ def _settle_repository_occurrence(
     occurrence: MonitorOccurrence,
     registration_is_current: Callable[[], bool],
     *,
-    read_workspaces: Callable[[str], frozenset[str]],
+    workspace: ResidentWorkspaceGrant,
 ) -> bool:
     target = approval.grant.repository_agent_target
     assert target is not None
@@ -596,17 +608,22 @@ def _settle_repository_occurrence(
         owner, approval, authority, is_current=registration_is_current
     )
 
+    def consent_is_current() -> bool:
+        return (
+            registration_is_current()
+            and authority.repository_agent_approval(owner) == approval
+            and registration_is_current()
+        )
+
     def source_is_current() -> bool:
         return (
             registration_is_current()
             and target.repository.policy_allows(owner, policy)
             and registration_is_current()
             and target.repository.current_vault_reference(owner) == target.repository.credential_ref
-            and registration_is_current()
-            and target.agent.workspace_scope in read_workspaces(owner)
-            and registration_is_current()
-            and authority.repository_agent_approval(owner) == approval
-            and registration_is_current()
+            and consent_is_current()
+            and workspace.is_current()
+            and consent_is_current()
         )
 
     def is_fresh() -> bool:
@@ -638,11 +655,15 @@ def _settle_repository_occurrence(
             timeout_seconds=30,
         )
         work = runtime.invoke_repository_monitor(
-            context, approval=approval, occurrence=occurrence, source_is_current=source_is_current
+            context,
+            approval=approval,
+            occurrence=occurrence,
+            source_is_current=source_is_current,
+            expected_workspace_revision=workspace.revision,
         )
         future = asyncio.run_coroutine_threadsafe(work, core_loop)
     except (AgentDraftConflictError, AgentMonitorGrantDenied):
-        return True
+        return not workspace.changed
     except RuntimeError:
         if work is not None:
             work.close()
@@ -664,11 +685,15 @@ def _settle_repository_occurrence(
     except TimeoutError:
         logger.warning("Resident archive agent worker timed out")
     except AgentMonitorAdmissionCancelled as exc:
+        if exc.reason == "agent_authority_changed":
+            return not workspace.changed
         return exc.reason != "agent_deadline_exceeded"
     except (AgentOccurrenceClaimed, TurnCancelledError, CancelledError):
         return True
     except AgentAdmissionDenied:
         return False
+    except AgentMonitorGrantDenied:
+        return not workspace.changed
     except PermissionError:
         return True
     return True

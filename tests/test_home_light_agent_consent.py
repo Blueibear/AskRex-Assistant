@@ -101,12 +101,20 @@ def test_observation_target_is_one_exact_light(consent, entity_id):
         ("future-change-time", None, 1),
         ("naive-change-time", None, 1),
         ("permission-retired", None, 0),
+        ("permission-withdrawn-before-dispatch", None, 0),
         ("permission-withdrawn-during-read", None, 1),
+        ("permission-withdrawn-before-return", None, 1),
+        ("registration-retired-before-dispatch", None, 0),
+        ("registration-retired-before-return", None, 1),
         ("agent-paused", None, 0),
         ("connection-replaced", None, 0),
+        ("connection-replaced-before-dispatch", None, 0),
+        ("connection-replaced-during-worker-start", None, 0),
         ("connection-replaced-during-read", None, 1),
+        ("connection-replaced-before-return", None, 1),
         ("revoked-during-read", None, 1),
         ("expired-during-read", None, 1),
+        ("late-sample", None, 1),
         ("timeout", None, 1),
     ],
 )
@@ -114,6 +122,7 @@ def test_observation_rechecks_live_authority(consent, monkeypatch, scenario, obs
     authority, _, clock, connection, request, digest = consent
     current_connection = Mock(return_value=connection)
     permissions = Mock(return_value=[Permission.ha_control])
+    registration_current = Mock(return_value=True)
     monkeypatch.setattr(HAConnection, "read_current", current_connection)
     monkeypatch.setattr(home_light_monitor, "get_permissions", permissions)
     if scenario == "permission-retired":
@@ -126,12 +135,46 @@ def test_observation_rechecks_live_authority(consent, monkeypatch, scenario, obs
     approval = authority.home_light_agent_approval(OWNER)
     assert approval is not None
     before = datetime.now(UTC) - timedelta(minutes=1)
+    elapsed = Mock(return_value=0.0)
+    monkeypatch.setattr(home_light_monitor, "monotonic", elapsed)
+    connection_reads_at_dispatch = 0
+
+    if scenario.endswith(("-before-dispatch", "-before-return")):
+        read_approval = authority.home_light_agent_approval
+        checks_since_connection_read = 0
+
+        def read_and_retire(owner):
+            nonlocal checks_since_connection_read
+            result = read_approval(owner)
+            before_dispatch = not connection_reads_at_dispatch and current_connection.called
+            before_return = (
+                connection_reads_at_dispatch > 0
+                and current_connection.call_count > connection_reads_at_dispatch
+            )
+            if (scenario.endswith("-before-dispatch") and before_dispatch) or (
+                scenario.endswith("-before-return") and before_return
+            ):
+                checks_since_connection_read += 1
+                if checks_since_connection_read == 2:
+                    if scenario.startswith("permission"):
+                        permissions.return_value = []
+                    elif scenario.startswith("registration"):
+                        registration_current.return_value = False
+                    else:
+                        current_connection.return_value = replace(connection, token="rotated")
+            return result
+
+        monkeypatch.setattr(authority, "home_light_agent_approval", read_and_retire)
 
     def get(url, **options):
+        nonlocal connection_reads_at_dispatch
+        connection_reads_at_dispatch = current_connection.call_count
         assert url == "https://home.example/api/states/light.desk"
         assert options["allow_redirects"] is False
         if scenario == "timeout":
             raise requests.Timeout()
+        if scenario == "late-sample":
+            elapsed.return_value = connection.timeout + 0.01
         if scenario == "permission-withdrawn-during-read":
             permissions.return_value = []
         if scenario == "connection-replaced-during-read":
@@ -159,10 +202,20 @@ def test_observation_rechecks_live_authority(consent, monkeypatch, scenario, obs
 
     reader = Mock(side_effect=get)
     monkeypatch.setattr(requests, "get", reader)
+
+    def read_in_process(connection, entity_id, *, may_dispatch, **_):
+        if scenario == "connection-replaced-during-worker-start":
+            current_connection.return_value = replace(connection, token="rotated")
+        if may_dispatch():
+            return connection.client().get_state(entity_id)
+        return None
+
+    monkeypatch.setattr(home_light_monitor, "read_home_light_state", read_in_process)
     options = {
         "approval": approval,
         "authority": authority,
         "agent_is_current": lambda: scenario != "agent-paused",
+        "registration_is_current": registration_current,
     }
     assert home_light_monitor.read_approved_home_light(OTHER, **options) is None
     assert not current_connection.called

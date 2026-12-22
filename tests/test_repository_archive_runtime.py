@@ -13,7 +13,12 @@ from rex.agents.run import (
     AgentRunStore,
     MonitorOccurrence,
 )
-from rex.agents.runtime import AgentMonitorAdmissionCancelled, AgentMonitorGrantDenied, AgentRuntime
+from rex.agents.runtime import (
+    AgentMonitorAdmissionCancelled,
+    AgentMonitorGrantDenied,
+    AgentResultWithheld,
+    AgentRuntime,
+)
 from rex.agents.store import AgentDefinitionStore, definition_revision
 from rex.github_observation import RepositoryArchiveObservation, RepositoryArchiveTarget
 from rex.proactivity import repository_monitor
@@ -23,6 +28,7 @@ from rex.proactivity.unattended import (
     UnattendedAuthority,
     UnattendedGrantStore,
 )
+from rex.runtime.cancellation import TurnCancelledError
 from rex.runtime.turn import AuthorizationSnapshotRef, TurnContext
 from rex.runtime.turn_engine import TurnEngine
 from rex.tools.dispatcher import ToolDispatcher
@@ -121,9 +127,9 @@ def test_repository_sample_after_a_missed_poll_becomes_the_new_baseline(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("retire_at_claim", [False, True])
-async def test_repository_runtime_claim_is_read_only_and_rechecks_source_at_commit(
-    repository_agent, retire_at_claim, tmp_path
+@pytest.mark.parametrize("retire_at", [None, "insert", "committed", "finished"])
+async def test_repository_runtime_rechecks_source_through_claim_and_delivery(
+    repository_agent, retire_at, tmp_path
 ):
     definition, definitions, authority, approval = repository_agent
     workspace = definition.workspace_scope
@@ -145,13 +151,30 @@ async def test_repository_runtime_claim_is_read_only_and_rechecks_source_at_comm
     )
     dispatcher = ToolDispatcher(tools)
 
+    def revoke():
+        authority.clear_repository_agent_consent(
+            owner_user_id=OWNER, actor_user_id=OWNER, require_current_review=lambda: None
+        )
+
     class Runs(AgentRunStore):
+        def start(self, *args, **kwargs):
+            run = super().start(*args, **kwargs)
+            if retire_at == "committed":
+                revoke()
+            return run
+
+        def finish(self, *args, **kwargs):
+            run = super().finish(*args, **kwargs)
+            if retire_at == "finished":
+                revoke()
+            return run
+
         @contextmanager
         def _connect(self, owner, **kwargs):
             with super()._connect(owner, **kwargs) as db:
 
                 def retire(statement):
-                    if retire_at_claim and statement.startswith("INSERT INTO agent_runs"):
+                    if retire_at == "insert" and statement.startswith("INSERT INTO agent_runs"):
                         source_current.return_value = False
 
                 db.set_trace_callback(retire)
@@ -206,13 +229,24 @@ async def test_repository_runtime_claim_is_read_only_and_rechecks_source_at_comm
         )
 
     try:
-        if retire_at_claim:
+        if retire_at == "insert":
             with pytest.raises(AgentMonitorAdmissionCancelled):
                 await runtime.invoke_repository_monitor(context(), **request)
             assert not runs.has_monitor_occurrence(
                 occurrence, actor_user_id=OWNER, workspace_scope=workspace
             )
             assert effects == []
+        elif retire_at in {"committed", "finished"}:
+            error = AgentResultWithheld if retire_at == "finished" else TurnCancelledError
+            with pytest.raises(error, match="agent_authority_changed"):
+                await runtime.invoke_repository_monitor(context(), **request)
+            assert runs.has_monitor_occurrence(
+                occurrence, actor_user_id=OWNER, workspace_scope=workspace
+            )
+            with runs._connect(OWNER) as db:
+                status = db.execute("SELECT status FROM agent_runs").fetchone()[0]
+            assert status == ("completed" if retire_at == "finished" else "cancelled")
+            assert effects == (["read"] if retire_at == "finished" else [])
         else:
             _run, result = await runtime.invoke_repository_monitor(context(), **request)
             assert result == "ready" and effects == ["read"]

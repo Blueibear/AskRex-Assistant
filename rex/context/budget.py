@@ -37,7 +37,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 # Chat serialization adds role tags and separators to each message.
@@ -61,6 +61,15 @@ _KNOWN_WINDOWS: dict[str, int] = {
 # token); letters beyond it are counted one token each.
 _ORDINARY_WORD_LETTERS = 24
 _ESTIMATE_DISCOUNTS = re.compile(r"[A-Za-z]+|(?<=\S) (?=\S)")
+
+
+def format_model_messages(messages: Sequence[dict[str, Any]]) -> str:
+    """Render the plain-text message format sent to local generation."""
+    return "\n".join(
+        f"{message.get('role', 'user').capitalize()}: {message.get('content', '').strip()}"
+        for message in messages
+        if isinstance(message, dict)
+    ).strip()
 
 
 def _letter_run_tokens(letters: int) -> int:
@@ -121,6 +130,7 @@ class ModelContextBudget:
     tokenizer: str = "conservative"
     # Tokens sent with every request outside the messages (native tool schemas).
     fixed_overhead_tokens: int = 0
+    tokenizer_instance: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         for name in (
@@ -142,19 +152,29 @@ class ModelContextBudget:
         return max(0, self.context_window - self.output_reserve)
 
     def messages_tokens(self, messages: list[dict[str, Any]]) -> int:
-        return (
-            REQUEST_OVERHEAD_TOKENS
-            + self.fixed_overhead_tokens
-            + sum(
-                self.count_tokens(str(message.get("role", "")))
-                + self.count_tokens(str(message.get("content", "")))
-                + MESSAGE_OVERHEAD_TOKENS
-                for message in messages
-            )
+        estimated = REQUEST_OVERHEAD_TOKENS + sum(
+            self.count_tokens(str(message.get("role", "")))
+            + self.count_tokens(str(message.get("content", "")))
+            + MESSAGE_OVERHEAD_TOKENS
+            for message in messages
         )
+        if self.provider == "transformers" and self.tokenizer_instance is not None:
+            estimated = max(
+                estimated, self._transformers_input_tokens(format_model_messages(messages))
+            )
+        return self.fixed_overhead_tokens + estimated
 
     def text_tokens(self, prompt: str) -> int:
-        return REQUEST_OVERHEAD_TOKENS + self.fixed_overhead_tokens + self.count_tokens(prompt)
+        estimated = REQUEST_OVERHEAD_TOKENS + self.count_tokens(prompt)
+        if self.provider == "transformers" and self.tokenizer_instance is not None:
+            estimated = max(estimated, self._transformers_input_tokens(prompt))
+        return self.fixed_overhead_tokens + estimated
+
+    def _transformers_input_tokens(self, prompt: str) -> int:
+        try:
+            return len(self.tokenizer_instance.encode(prompt, add_special_tokens=True))
+        except Exception:  # noqa: BLE001 - callers keep the existing estimate
+            return 0
 
 
 def _positive(value: object, default: int) -> int:
@@ -205,6 +225,7 @@ def resolve_model_budget(
     voice_mode: bool = False,
     count_tokens: Callable[[str], int] | None = None,
     tokenizer_name: str | None = None,
+    tokenizer_instance: Any = None,
     tool_schemas: Sequence[Any] | None = None,
     resident_context_window: int | None = None,
 ) -> ModelContextBudget:
@@ -238,6 +259,7 @@ def resolve_model_budget(
         count_tokens=counter,
         tokenizer=tokenizer_name or ("model" if count_tokens else "conservative"),
         fixed_overhead_tokens=tool_schema_tokens(tool_schemas, counter),
+        tokenizer_instance=tokenizer_instance if count_tokens is not None else None,
     )
 
 

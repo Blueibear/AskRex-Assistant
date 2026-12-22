@@ -30,7 +30,7 @@ from rex.proactivity.unattended import (
 )
 from rex.proactivity.webhook_source import WebhookSender
 from rex.runtime.cancellation import TurnCancelledError, await_with_cancellation
-from rex.runtime.events import TurnEvent, TurnEventStream
+from rex.runtime.events import EventKind, TurnEvent, TurnEventStream
 from rex.runtime.turn import IdentityResolution, ResponseMode, TurnContext, TurnSource
 from rex.runtime.turn_engine import TurnEngine
 from rex.tools.registry import ToolRegistry
@@ -43,7 +43,12 @@ from .invocation import (
     current_agent_invocation,
 )
 from .lifecycle import AgentLifecycle
-from .policy import AgentLimits, intersect_agent_policy, resolve_agent_limits
+from .policy import (
+    AgentLimits,
+    intersect_agent_policy,
+    resolve_agent_limits,
+    supports_agent_execution_policy,
+)
 from .run import (
     FILE_AGENT_SOURCE,
     HOME_LIGHT_AGENT_SOURCE,
@@ -83,7 +88,7 @@ class AgentMonitorAdmissionCancelled(TurnCancelledError):
 
 
 class AgentResultWithheld(TurnCancelledError):
-    """A finished run's result could not be returned under live authority."""
+    """The terminal journal or live authority could not support result delivery."""
 
 
 def _read_grants(reader: GrantReader, owner: str) -> frozenset[str]:
@@ -192,6 +197,8 @@ class AgentRuntime(Generic[T]):
         trigger_id: str,
         due_at: datetime,
         check_schedule: Callable[[AgentDefinition], bool] | None = None,
+        monitoring_ticket: UnattendedTicket | None = None,
+        expected_workspace_revision: str | None = None,
     ) -> tuple[AgentRun, T]:
         """Trusted trigger adapter for monitoring under a live PRX-02 owner grant."""
         started_ns = monotonic_ns()
@@ -219,9 +226,24 @@ class AgentRuntime(Generic[T]):
             raise AgentMonitorGrantDenied("File monitoring requires exact review")
         if isinstance(source, str) and source.strip().lower() == WEBHOOK_AGENT_SOURCE:
             raise AgentMonitorGrantDenied("Webhook monitoring requires exact review")
-        decision, ticket = authority.admit(owner, UnattendedKind.MONITOR, source)
+        if monitoring_ticket is None:
+            _, ticket = authority.admit(owner, UnattendedKind.MONITOR, source)
+        else:
+            ticket = monitoring_ticket
+            if (
+                source != "schedule"
+                or ticket.owner_user_id != owner
+                or ticket.kind is not UnattendedKind.MONITOR
+                or ticket.source != source
+                or ticket.channel is not None
+                or ticket.action_class is not None
+                or ticket.binding_digest is not None
+            ):
+                raise AgentMonitorGrantDenied("scheduled monitoring grant no longer applies")
+            if not authority.recheck(ticket).allowed:
+                ticket = None
         _check_admission_cancelled(context, monitoring=True)
-        if not decision.allowed or ticket is None:
+        if ticket is None:
             raise AgentMonitorGrantDenied("unattended monitoring grant denied")
         return await self._invoke(
             agent_id,
@@ -231,6 +253,7 @@ class AgentRuntime(Generic[T]):
             check_monitor=lambda _before_claim: authority.recheck(ticket).allowed,
             monitor_occurrence=MonitorOccurrence(ticket.source, trigger_id, due_at),
             check_schedule=check_schedule,
+            expected_workspace_revision=expected_workspace_revision,
         )
 
     async def invoke_calendar_monitor(
@@ -241,6 +264,7 @@ class AgentRuntime(Generic[T]):
         approval: UnattendedGrant,
         occurrence: MonitorOccurrence,
         source_is_current: Callable[[], bool],
+        expected_workspace_revision: str | None = None,
     ) -> tuple[AgentRun, T]:
         """Admit an opaque event from the resident calendar poll."""
         started_ns = monotonic_ns()
@@ -289,6 +313,7 @@ class AgentRuntime(Generic[T]):
             monitor_occurrence=occurrence,
             check_schedule=lambda definition: definition_revision(definition)
             == target.definition_digest,
+            expected_workspace_revision=expected_workspace_revision,
         )
 
     async def invoke_inbox_monitor(
@@ -299,6 +324,7 @@ class AgentRuntime(Generic[T]):
         mailbox_key: str,
         occurrence: MonitorOccurrence,
         source_is_current: Callable[[], bool],
+        expected_workspace_revision: str | None = None,
     ) -> tuple[AgentRun, T]:
         """Admit a fresh opaque Inbox observation from trusted Core code."""
         started_ns = monotonic_ns()
@@ -342,6 +368,7 @@ class AgentRuntime(Generic[T]):
             monitor_occurrence=occurrence,
             check_schedule=lambda definition: definition_revision(definition)
             == target.definition_digest,
+            expected_workspace_revision=expected_workspace_revision,
         )
 
     async def invoke_home_light_monitor(
@@ -351,6 +378,7 @@ class AgentRuntime(Generic[T]):
         approval: HomeLightAgentApproval,
         occurrence: MonitorOccurrence,
         source_is_current: Callable[[], bool],
+        expected_workspace_revision: str | None = None,
     ) -> tuple[AgentRun, T]:
         """Admit a fresh transition from the trusted resident Home Assistant poll."""
         started_ns = monotonic_ns()
@@ -397,6 +425,7 @@ class AgentRuntime(Generic[T]):
             monitor_occurrence=occurrence,
             check_schedule=lambda definition: definition_revision(definition)
             == target.agent.definition_digest,
+            expected_workspace_revision=expected_workspace_revision,
         )
 
     async def invoke_repository_monitor(
@@ -406,6 +435,7 @@ class AgentRuntime(Generic[T]):
         approval: RepositoryAgentApproval,
         occurrence: MonitorOccurrence,
         source_is_current: Callable[[], bool],
+        expected_workspace_revision: str | None = None,
     ) -> tuple[AgentRun, T]:
         """Admit one fresh archive-state transition from a trusted repository poll."""
         started_ns = monotonic_ns()
@@ -452,6 +482,7 @@ class AgentRuntime(Generic[T]):
             monitor_occurrence=occurrence,
             check_schedule=lambda definition: definition_revision(definition)
             == target.agent.definition_digest,
+            expected_workspace_revision=expected_workspace_revision,
         )
 
     async def invoke_timer_monitor(
@@ -461,6 +492,7 @@ class AgentRuntime(Generic[T]):
         approval: TimerAgentApproval,
         occurrence: MonitorOccurrence,
         source_is_current: Callable[[], bool],
+        expected_workspace_revision: str | None = None,
     ) -> tuple[AgentRun, T]:
         """Enter the canonical runtime for one reviewed, persisted timer expiry."""
         started_ns = monotonic_ns()
@@ -503,6 +535,7 @@ class AgentRuntime(Generic[T]):
             monitor_occurrence=occurrence,
             check_schedule=lambda definition: definition_revision(definition)
             == target.agent.definition_digest,
+            expected_workspace_revision=expected_workspace_revision,
         )
 
     async def invoke_file_monitor(
@@ -512,6 +545,7 @@ class AgentRuntime(Generic[T]):
         approval: FileAgentApproval,
         observation: FileObservation,
         source_is_current: Callable[[], bool],
+        expected_workspace_revision: str | None = None,
     ) -> tuple[AgentRun, T]:
         """Admit a fresh metadata change from the exact reviewed private file."""
         started_ns = monotonic_ns()
@@ -564,6 +598,7 @@ class AgentRuntime(Generic[T]):
             monitor_occurrence=occurrence,
             check_schedule=lambda definition: definition_revision(definition)
             == target.definition_digest,
+            expected_workspace_revision=expected_workspace_revision,
         )
 
     async def invoke_webhook_monitor(
@@ -592,10 +627,47 @@ class AgentRuntime(Generic[T]):
         ticket = authority.admit_webhook_agent(owner, sender.consent_binding(target))
         if ticket is None or not authority.recheck(ticket).allowed:
             raise AgentMonitorGrantDenied("Webhook consent is not current")
-        _check_admission_cancelled(context, monitoring=True)
+
+        def read_workspace() -> str | None:
+            try:
+                return self._workspace_grant_revision(owner, target.workspace_scope)
+            except Exception:
+                logger.warning("Private webhook workspace authority could not be read")
+                return None
+
+        workspace_revision = read_workspace()
+        if workspace_revision is None or not authority.recheck(ticket).allowed:
+            raise AgentMonitorGrantDenied("Webhook workspace or consent is not current")
+
+        def require_current_scope() -> None:
+            _check_admission_cancelled(context, monitoring=True)
+            if read_workspace() != workspace_revision or not authority.recheck(ticket).allowed:
+                raise AgentMonitorGrantDenied("Webhook workspace or consent changed")
+            _check_admission_cancelled(context, monitoring=True)
+
+        try:
+            definition = self._definitions.get(
+                owner,
+                target.agent_id,
+                actor_user_id=owner,
+                require_current_access=require_current_scope,
+            )
+        except AgentStoreCorruptRecordError:
+            raise AgentMonitorGrantDenied("Webhook agent definition is unavailable") from None
+        if (
+            definition is None
+            or definition.lifecycle_status is not AgentLifecycle.ACTIVE
+            or definition.workspace_scope != target.workspace_scope
+            or definition_revision(definition) != target.definition_digest
+            or not supports_agent_execution_policy(definition)
+        ):
+            raise AgentMonitorGrantDenied("Webhook agent definition is no longer eligible")
+
+        require_current_scope()
         occurrence = authenticate(True)
         if occurrence.source != WEBHOOK_AGENT_SOURCE:
             raise AgentMonitorGrantDenied("Webhook occurrence source does not match")
+        require_current_scope()
 
         def check_monitor(before_claim: bool) -> bool:
             return (
@@ -613,8 +685,15 @@ class AgentRuntime(Generic[T]):
             monitor_occurrence=occurrence,
             check_schedule=lambda definition: definition_revision(definition)
             == target.definition_digest,
+            expected_workspace_revision=workspace_revision,
             acknowledge_webhook=acknowledge,
         )
+
+    def _workspace_grant_revision(self, owner: str, scope: str) -> str | None:
+        if self._read_workspaces is None:
+            return read_agent_workspace_grant_revision(owner, scope)
+        # Injected membership-only readers provide live membership for isolated callers.
+        return "membership" if scope in _read_grants(self._read_workspaces, owner) else None
 
     async def delegate(self, target_agent_id: str) -> tuple[AgentRun, T]:
         """Run an explicitly allowed child task without transferring private context."""
@@ -703,16 +782,8 @@ class AgentRuntime(Generic[T]):
                     context.cancellation.cancel("agent_authority_changed")
                     context.cancellation.raise_if_cancelled()
 
-        def read_workspace_revision() -> str | None:
-            if self._read_workspaces is None:
-                return read_agent_workspace_grant_revision(owner, workspace_scope)
-            # Injected membership-only readers provide live membership for isolated callers.
-            if workspace_scope in _read_grants(self._read_workspaces, owner):
-                return "membership"
-            return None
-
         def workspace_is_current() -> bool:
-            current = read_workspace_revision()
+            current = self._workspace_grant_revision(owner, workspace_scope)
             return current is not None and current == admitted_workspace_revision
 
         def require_definition_access() -> None:
@@ -732,7 +803,7 @@ class AgentRuntime(Generic[T]):
 
         check_deadline(during_admission=True)
         try:
-            admitted_workspace_revision = read_workspace_revision()
+            admitted_workspace_revision = self._workspace_grant_revision(owner, workspace_scope)
         except Exception:
             check_deadline(during_admission=True)
             logger.warning("Agent workspace authority could not be read for admission")
@@ -1238,13 +1309,26 @@ class AgentRuntime(Generic[T]):
             if terminal is not None and run is not None:
                 try:
                     self._runs.finish(run.run_id, terminal, workspace_scope=workspace_scope)
-                except Exception:
-                    # Keep the original execution or cancellation outcome.
+                except Exception as journal_error:
                     logger.error("Could not persist the agent's terminal turn")
+                    if (
+                        monitor_occurrence is not None
+                        and terminal.kind is EventKind.FAILED
+                        and isinstance(journal_error, (OSError, sqlite3.Error))
+                    ):
+                        # The durable claim prevents replay, but the monitor
+                        # cannot report a settled failure without confirmation.
+                        raise AgentResultWithheld("agent_terminal_journal_unavailable") from None
             raise
         if terminal is None or run is None:
             raise RuntimeError("agent turn ended without a run and terminal event")
-        finished = self._runs.finish(run.run_id, terminal, workspace_scope=workspace_scope)
+        try:
+            finished = self._runs.finish(run.run_id, terminal, workspace_scope=workspace_scope)
+        except (OSError, sqlite3.Error):
+            # The run already owns its occurrence. A failed terminal write or
+            # readback cannot establish a failed run or make it safe to repeat.
+            logger.error("Agent terminal journal is unavailable")
+            raise AgentResultWithheld("agent_terminal_journal_unavailable") from None
         # The terminal write can wait on another process. Recheck before
         # disclosing the result while preserving the persisted execution outcome.
         try:

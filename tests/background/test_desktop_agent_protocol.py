@@ -18,7 +18,13 @@ import pytest
 
 from rex.agents.definition import AgentDefinition
 from rex.agents.run import AgentRunStatus
-from rex.agents.store import AgentDefinitionStore, activation_review_digest, definition_revision
+from rex.agents.store import (
+    ACTIVE_PROCEDURE_REVIEW,
+    AgentDefinitionStore,
+    activation_review_digest,
+    definition_revision,
+    procedure_context_revision,
+)
 from rex.assistant import Assistant
 from rex.background.core_client import CoreClient
 from rex.background.core_server import CoreServer
@@ -769,6 +775,7 @@ def test_current_owner_can_read_deferred_advice_without_dispatch(tmp_path, monke
         "procedure-current",
         "procedure-grant-revoked",
         "procedure-revalidated",
+        "procedure-refresh-replaces-route",
         "replaced-during-audit",
         "stale",
         "unapproved",
@@ -854,6 +861,22 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
     set_agent_workspace_grant(owner, workspace, actor_user_id=owner, allowed=True)
     visit_open = True
     probes = 0
+    model_name = "local-b" if case == "route-changed" else "local-a"
+
+    if case == "procedure-refresh-replaces-route":
+        from rex.agents import policy
+
+        resolve_references = policy.resolve_agent_references
+
+        def replace_route_after_refresh(*args, **kwargs):
+            nonlocal model_name
+            records = resolve_references(*args, **kwargs)
+            if probes:
+                assert records == (procedure,)
+                model_name = "local-b"
+            return records
+
+        monkeypatch.setattr(policy, "resolve_agent_references", replace_route_after_refresh)
 
     def resident_state():
         nonlocal visit_open, probes
@@ -881,7 +904,7 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
         assert reload
         return SimpleNamespace(
             llm=SimpleNamespace(llm_provider="transformers"),
-            llm_model="local-b" if case == "route-changed" else "local-a",
+            llm_model=model_name,
             llm_routing_mode="local_only",
         )
 
@@ -916,7 +939,9 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
     revision = "0" * 64 if case == "stale" else definition_revision(definition)
     workspace_revision = read_agent_workspace_grant_revision(owner, workspace)
     assert workspace_revision is not None
-    digest = activation_review_digest(revision, workspace_revision)
+    digest = activation_review_digest(
+        revision, workspace_revision, (procedure,) if case.startswith("procedure-") else ()
+    )
     args = {
         "owner": owner,
         "agent_id": definition.agent_id,
@@ -1019,8 +1044,18 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
         )
     elif case in {"ready", "procedure-current"}:
         assert actual == "activated"
+        assert saved is not None
+        provenance = definition.provenance
+        if case == "procedure-current":
+            provenance = {
+                **provenance,
+                ACTIVE_PROCEDURE_REVIEW: procedure_context_revision((procedure,)),
+            }
         assert saved == replace(
-            definition, lifecycle_status=AgentLifecycle.ACTIVE, updated_at=saved.updated_at
+            definition,
+            lifecycle_status=AgentLifecycle.ACTIVE,
+            updated_at=saved.updated_at,
+            provenance=provenance,
         )
         assert (
             assistant.activate_confirmed_agent_draft(**args, confirmed_activation=digest)
@@ -1057,6 +1092,7 @@ def test_resident_activation_requires_exact_revision_and_live_readiness(
             "procedure-current",
             "procedure-grant-revoked",
             "procedure-revalidated",
+            "procedure-refresh-replaces-route",
             "replaced-during-audit",
         }
         else 0
@@ -1347,6 +1383,17 @@ def test_resident_model_review_observes_exact_private_draft(tmp_path, monkeypatc
     from rex.permissions import set_agent_workspace_grant
 
     owner = ("owner", "visit-1")
+    configured_model = "synthetic"
+
+    def get_config(*, reload=False):
+        assert reload
+        return SimpleNamespace(
+            llm=SimpleNamespace(llm_provider="transformers"),
+            llm_model=configured_model,
+            llm_routing_mode="local_only",
+        )
+
+    monkeypatch.setattr("rex.config.load_config", get_config)
     monkeypatch.setattr(desktop_agent, "get_desktop_owner_snapshot", lambda: owner)
     vault = InMemoryCredentialVault()
     monkeypatch.setattr(desktop_agent, "_desktop_vault", lambda _: vault)
@@ -1381,6 +1428,7 @@ def test_resident_model_review_observes_exact_private_draft(tmp_path, monkeypatc
     assistant._settings = SimpleNamespace(llm_routing_mode="local_only")
 
     async def run():
+        nonlocal configured_model
         paths = BackgroundPaths.from_runtime_root(tmp_path)
         server = CoreServer(
             assistant_factory=lambda: assistant,
@@ -1410,6 +1458,20 @@ def test_resident_model_review_observes_exact_private_draft(tmp_path, monkeypatc
             assert manager.warm("component")
             now[0] = 5.0
             assert await inspect() == "ready"
+            configured_model = "other-local"
+            assert await inspect() == "route_unavailable"
+            configured_model = "synthetic"
+            observe_resident_state = model.agent_model_resident_state
+
+            def change_route_during_observation():
+                nonlocal configured_model
+                configured_model = "other-local"
+                return observe_resident_state()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(model, "agent_model_resident_state", change_route_during_observation)
+                assert await inspect() == "route_unavailable"
+            configured_model = "synthetic"
             lease = manager.try_acquire_resident("component")
             assert lease is not None
             with lease:

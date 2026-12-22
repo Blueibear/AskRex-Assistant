@@ -595,6 +595,38 @@ def test_stalled_voice_start_stops_only_voice_and_can_be_retried(
     supervisor.stop()
 
 
+@pytest.mark.parametrize("observed_at", [189.9, 190.0, 190.1])
+def test_first_voice_readiness_must_precede_startup_deadline(
+    tmp_path: Path, observed_at: float
+) -> None:
+    now = [100.0]
+    factory = _FakeProcessFactory()
+    supervisor = _supervisor(tmp_path, factory, now=now)
+    supervisor.start()
+    core = factory.children["core"][0]
+    _write_core_endpoint(supervisor.paths, core.pid)
+    supervisor.tick()
+    voice = factory.children["voice_agent"][0]
+
+    try:
+        now[0] = 190.1
+        _write_voice_health(supervisor.paths, voice.pid, HealthState.READY, observed_at=observed_at)
+        supervisor.tick()
+
+        assert core.poll() is None
+        assert supervisor.health().core.state is HealthState.READY
+        health = supervisor.health().voice_agent
+        if observed_at < 190.0:
+            assert health.state is HealthState.READY
+            assert voice.poll() is None
+        else:
+            assert health.state is HealthState.FAILED
+            assert health.detail_code == "voice_start_timeout"
+            assert voice.poll() is not None
+    finally:
+        supervisor.stop()
+
+
 def test_voice_start_timeout_retains_unstoppable_child_without_trusting_late_ready(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

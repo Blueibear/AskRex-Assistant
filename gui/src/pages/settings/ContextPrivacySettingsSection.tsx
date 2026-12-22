@@ -3,6 +3,7 @@ import { useToast } from '../../components/ui/Toast'
 import type { ContextPrivacyResponse } from '../../types/ipc'
 import { AgentWorkspaceAccess } from './AgentWorkspaceAccess'
 import { DeferredSuggestionReview } from './DeferredSuggestionReview'
+import { DreamingConflictReview } from './DreamingConflictReview'
 
 type PrivacyCommand =
   | 'set_source_context'
@@ -161,7 +162,7 @@ export function ContextPrivacySettingsSection(): React.ReactElement {
             <span>
               <span className="block text-sm font-semibold text-text-primary">Private memory rehearsal</span>
               <span className="mt-1 block text-xs text-text-secondary">
-                Allow a local check for duplicate memories. It preserves your original memories and automatic runs are disabled.
+                Allow a local check for duplicate memories and possible disagreements. It preserves your original memories and automatic runs are disabled.
               </span>
             </span>
             <input
@@ -171,6 +172,7 @@ export function ContextPrivacySettingsSection(): React.ReactElement {
               onChange={(event) => void mutate('set_dreaming_consent', { enabled: event.target.checked })}
             />
           </label>
+          {state.dreaming_consent && !busy && !loading && <DreamingConflictReview />}
           {!state.dreaming_consent && (
             <button
               type="button"

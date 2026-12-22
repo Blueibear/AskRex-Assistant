@@ -20,6 +20,7 @@ from rex.context.budget import (
     tokenizer_counter,
 )
 from rex.context.builder import ContextBuilder
+from rex.user_facts import FactRecord
 
 FACTS = {f"note_{i}": f"household detail {i}" for i in range(40)}
 FACTS["favorite_team"] = "Dallas Owls"
@@ -59,7 +60,10 @@ def _budget(window: int, *, reserve: int = 256, memory_tokens: int = 1500) -> Mo
 @pytest.fixture()
 def facts(monkeypatch):
     store = {"alice": dict(FACTS), "bob": {"bob_secret": "bob only value"}}
-    monkeypatch.setattr("rex.user_facts.recall_all", lambda uid: dict(store.get(uid, {})))
+    monkeypatch.setattr(
+        "rex.user_facts.recall_records",
+        lambda uid: {key: FactRecord(value) for key, value in store.get(uid, {}).items()},
+    )
     return store
 
 
@@ -213,7 +217,7 @@ def test_complete_prompt_fits_in_chat_and_text_forms(facts) -> None:
         "Which favorite team do I follow?", active_user_id="alice", model_budget=_budget(1400)
     )
     _within(package)
-    assert any("favorite_team=Dallas Owls" in m["content"] for m in package.messages)
+    assert any('{"favorite_team": "Dallas Owls"}' in m["content"] for m in package.messages)
 
 
 def test_oversized_profile_is_bounded_not_injected_whole(facts, monkeypatch) -> None:
@@ -234,15 +238,28 @@ def test_oversized_profile_is_bounded_not_injected_whole(facts, monkeypatch) -> 
 
 def test_oversized_history_drops_oldest_first(facts) -> None:
     history = [_Turn("user", f"turn {i} " + "padding " * 120) for i in range(4)]
+    # Ranked memories include provenance and take priority over history. Limit
+    # their share of this fixture's window so it can hold exactly one turn.
+    package = _builder(history=history).build(
+        "current question", active_user_id="alice", model_budget=_budget(1500, memory_tokens=150)
+    )
+    _within(package)
+    assert "[Saved memory" in package.prompt
+    kept = [m["content"] for m in package.messages if m["content"].startswith("turn ")]
+    assert kept == [history[-1].text]
+    assert package.omitted["history"] == 3
+    assert "current question" in package.messages[-1]["content"]
+
+
+def test_oversized_history_keeps_ranked_memory_and_current_request(facts) -> None:
+    history = [_Turn("user", "padding " * 120) for _ in range(4)]
     package = _builder(history=history).build(
         "current question", active_user_id="alice", model_budget=_budget(1500)
     )
     _within(package)
-    kept = [m["content"] for m in package.messages if m["content"].startswith("turn ")]
-    assert kept, "the newest turn should still fit"
-    assert kept[-1].startswith("turn 3")
-    assert package.omitted.get("history", 0) >= 1
-    assert "current question" in package.messages[-1]["content"]
+    assert "[Saved memory" in package.prompt
+    assert package.messages[-1]["content"] == "current question"
+    assert package.omitted["history"] == len(history)
 
 
 def test_memory_respects_record_and_token_caps_after_reservation(facts) -> None:
@@ -251,8 +268,8 @@ def test_memory_respects_record_and_token_caps_after_reservation(facts) -> None:
         active_user_id="alice",
         model_budget=_budget(100_000, memory_tokens=1500),
     )
-    rendered = next(m["content"] for m in package.messages if "[Remembered facts" in m["content"])
-    assert rendered.count("=") <= 8
+    rendered = next(m["content"] for m in package.messages if "[Saved memory" in m["content"])
+    assert 1 <= rendered.count("Legacy entry (source and date unrecorded):") <= 8
     assert conservative_token_count(rendered) <= 1500
 
 

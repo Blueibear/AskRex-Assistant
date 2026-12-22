@@ -705,6 +705,8 @@ class LongTermMemory:
             pass
         if cls._agent_context_path(*scope)[0] != path:
             raise ValueError("invalid agent memory path")
+        if authorize is not None and not authorize():
+            raise PermissionError("private agent memory is unavailable")
         if raw is None:
             return [], None
         if len(raw) > _MAX_AGENT_MEMORY_BYTES:

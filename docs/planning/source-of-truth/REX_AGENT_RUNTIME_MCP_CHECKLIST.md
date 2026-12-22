@@ -33,10 +33,14 @@ An operator can check an independently supplied publisher review against an exac
 
 On Windows, add `--windows-handoff-scratch` with a trusted existing scratch directory to run the inert transfer probe after a passing static review. The probe receives the exact reviewed bytes through private pipes with a stripped environment. It runs within a Windows Job Object and reports the matching digest. A requested probe must verify for exit `0`. The worker only checks bytes, and the job limits address process resources. Candidate execution requires separate filesystem, network and credential confinement evidence.
 
+`dependency_manifest_status` distinguishes an explicit empty dependency list from a missing or unsupported declaration. `wheel_metadata_status_counts` lists the number of wheels in each review category, such as an incompatible Python version or an unsealed requirement. These fields contain only fixed status names and counts.
+
 Use a wheel directory containing exactly the reviewed wheel files. An extra wheel invalidates the review, including when it arrives during review.
 Each wheel must match the independent publisher pin before any archive in the batch is inspected. A different hash in the candidate's dependency manifest cannot substitute for that pin.
 The offline reviewer caps enumeration of the supplied wheel directory at the existing wheel-set path limit, including entries that are not wheels. A directory over the limit produces no handoff digest.
 Literal absolute Python module paths must match the reviewed wheel layout for external imports and the sealed source layout for bundled imports. This applies to `import package.module` and the module path in `from package.module import name`. When a `from` import targets a namespace package, each ordinary name must match a child in the corresponding sealed source or wheel layout, including case. The bundled check also resolves relative module paths using the sealed tree as the import root. A relative import without a package anchor or above that root fails the static check. An unmatched path leaves the candidate quarantined without a handoff digest. The report gives counts for unmatched external and bundled paths. Dynamic imports, attributes and runtime behavior require separate isolated evaluation.
+
+Offline Forge review also accepts `--input-example` and `--output-example` together for local JSON files up to 32 KiB each. It reports a separate verdict for each file against the exact quarantined schema and withholds the transfer digest unless both examples match. A change to either example observed during final readback makes the review unavailable. The report omits example paths and content. These are static schema checks. Executing and evaluating the capability still requires verified isolation.
 
 ## A. Canonical AgentDefinition and lifecycle
 

@@ -33,6 +33,7 @@ from rex.agents.store import (
     AgentDefinitionStore,
     AgentDraftConflictError,
     activation_review_digest,
+    approval_review_digest,
     definition_revision,
 )
 from rex.capabilities.registry import (
@@ -179,6 +180,7 @@ def test_workspace_grant_revision_preserves_legacy_membership(definitions, tmp_p
         "vault_replaced",
         "visit_closed_at_key_read",
         "revoked_before_readback",
+        "unsupported_policy",
     ],
 )
 def test_private_webhook_consent_requires_the_exact_live_desktop_review(
@@ -186,6 +188,8 @@ def test_private_webhook_consent_requires_the_exact_live_desktop_review(
 ):
     active = definitions.get(OWNER, "fixture-agent", actor_user_id=OWNER)
     active = replace(active, lifecycle_status=AgentLifecycle.ACTIVE)
+    if change == "unsupported_policy":
+        active = replace(active, resource_policy={"max_wall_seconds": -1})
     definitions.save(active, actor_user_id=OWNER)
     set_agent_workspace_grant(OWNER, active.workspace_scope, actor_user_id=OWNER, allowed=True)
     store = UnattendedGrantStore()
@@ -234,6 +238,14 @@ def test_private_webhook_consent_requires_the_exact_live_desktop_review(
     with pytest.raises(ValueError, match="Invalid workspace request"):
         manage_workspaces(preview | {"credential_ref": sender.credential_ref}, visit_open=current)
     before = store.load(OWNER)
+    if change == "unsupported_policy":
+        credentials = Mock(wraps=workspace_bridge.CredentialManager)
+        monkeypatch.setattr(workspace_bridge, "CredentialManager", credentials)
+        with pytest.raises(PermissionError, match="webhook agent execution policy is unsupported"):
+            manage_workspaces(preview, visit_open=current)
+        credentials.assert_not_called()
+        assert store.load(OWNER) == before
+        return
     review = manage_workspaces(preview, visit_open=current)
     assert review["status"] == "webhook_agent_review_ready"
     assert set(review) == {"status", "digest", "expiresAt"}
@@ -2244,9 +2256,19 @@ def test_draft_transition_withholds_replaced_receipts(
         }
         payload = request(action=action, **target)
         if action in {"approve_agent_draft", "reapprove_agent"}:
-            payload["workspace_grant_revision"] = read_agent_workspace_grant_revision(
-                OWNER, draft.workspace_scope
+            preview = manage_workspaces(
+                request(
+                    action=(
+                        "get_validated_agent_draft"
+                        if action == "approve_agent_draft"
+                        else "get_revoked_agent_draft"
+                    ),
+                    **target,
+                ),
+                visit_open=lambda: True,
             )
+            payload["workspace_grant_revision"] = preview["workspaceGrantRevision"]
+            payload["confirmed_approval"] = preview["approvalDigest"]
         if action == "set_agent_draft_model":
             preview = manage_workspaces(
                 request(action="get_agent_draft_model", **target), visit_open=lambda: True
@@ -2319,6 +2341,31 @@ def test_draft_review_rechecks_procedure_permission(
         actor_user_id=OWNER,
     )
 
+    approval = {}
+    if action in {"approve_agent_draft", "reapprove_agent"}:
+        monkeypatch.setattr(
+            workspace_bridge,
+            "configured_agent_route",
+            lambda: ProviderRouteSelection("transformers", "local-a"),
+        )
+        preview = manage_workspaces(
+            request(
+                action=(
+                    "get_validated_agent_draft"
+                    if action == "approve_agent_draft"
+                    else "get_revoked_agent_draft"
+                ),
+                agent_id=draft.agent_id,
+                workspace=draft.workspace_scope,
+                expected_revision=definition_revision(draft),
+            ),
+            visit_open=lambda: True,
+        )
+        approval = {
+            "workspace_grant_revision": preview["workspaceGrantRevision"],
+            "confirmed_approval": preview["approvalDigest"],
+        }
+
     def load_route():
         if revocation_point == "route_lookup":
             revoke_permission(OWNER, "ha_control")
@@ -2346,15 +2393,7 @@ def test_draft_review_rechecks_procedure_permission(
             agent_id=draft.agent_id,
             workspace=draft.workspace_scope,
             expected_revision=definition_revision(draft),
-            **(
-                {
-                    "workspace_grant_revision": read_agent_workspace_grant_revision(
-                        OWNER, draft.workspace_scope
-                    )
-                }
-                if action in {"approve_agent_draft", "reapprove_agent"}
-                else {}
-            ),
+            **approval,
         ),
         visit_open=lambda: True,
     )
@@ -3056,6 +3095,7 @@ def test_draft_automation_is_reported_as_stored_only(
                 visit_open=lambda: True,
             )
             payload["workspace_grant_revision"] = review["workspaceGrantRevision"]
+            payload["confirmed_approval"] = review["approvalDigest"]
         reply = manage_workspaces(
             payload,
             visit_open=lambda: True,
@@ -4248,8 +4288,8 @@ def test_approval_is_bound_to_exact_revision_and_live_owner_visit(
         manage_workspaces(query, visit_open=lambda: False)
     with monkeypatch.context() as preview_context:
         preview_context.setattr(
-            "bridge.rex_agent_workspaces_bridge._draft_references_resolve",
-            lambda checked, *, can_read: checked == validated and can_read(),
+            "bridge.rex_agent_workspaces_bridge._resolve_draft_references",
+            lambda checked, *, can_read: () if checked == validated and can_read() else None,
         )
         reviewed = manage_workspaces(query, visit_open=lambda: True)
         assert reviewed["status"] == "draft_approval_ready"
@@ -4260,6 +4300,7 @@ def test_approval_is_bound_to_exact_revision_and_live_owner_visit(
     approval = query | {
         "action": "reapprove_agent" if revoked else "approve_agent_draft",
         "workspace_grant_revision": reviewed["workspaceGrantRevision"],
+        "confirmed_approval": reviewed["approvalDigest"],
     }
     wrong_action = "approve_agent_draft" if revoked else "reapprove_agent"
     assert manage_workspaces(approval | {"action": wrong_action}, visit_open=lambda: True) == {
@@ -4289,10 +4330,10 @@ def test_approval_is_bound_to_exact_revision_and_live_owner_visit(
             set_agent_workspace_grant(
                 OWNER, validated.workspace_scope, actor_user_id=OWNER, allowed=False
             )
-        return scenario != "unresolved"
+        return None if scenario == "unresolved" else ()
 
     monkeypatch.setattr(
-        "bridge.rex_agent_workspaces_bridge._draft_references_resolve", references_resolve
+        "bridge.rex_agent_workspaces_bridge._resolve_draft_references", references_resolve
     )
     outcome = manage_workspaces(approval, visit_open=lambda: visit_open)
     saved = definitions.get(OWNER, validated.agent_id, actor_user_id=OWNER)
@@ -4353,6 +4394,9 @@ def test_reapproval_and_activation_are_bound_to_one_granted_workspace(definition
                 OWNER, "second-project"
             )
             assert wrong_scope["workspace_grant_revision"] is not None
+            wrong_scope["confirmed_approval"] = approval_review_digest(
+                definition_revision(revoked), wrong_scope["workspace_grant_revision"], ()
+            )
         result = manage_workspaces(wrong_scope, visit_open=lambda: True)
         assert result == {"status": "draft_conflict"}
     route.assert_not_called()
@@ -4360,6 +4404,7 @@ def test_reapproval_and_activation_are_bound_to_one_granted_workspace(definition
     assert preview["status"] == "draft_approval_ready"
     assert preview["workspaceGrantRevision"] == approve["workspace_grant_revision"]
     assert definitions.get(OWNER, revoked.agent_id, actor_user_id=OWNER) == revoked
+    approve["confirmed_approval"] = preview["approvalDigest"]
     receipt = manage_workspaces(approve, visit_open=lambda: True)
     approved = definitions.get(OWNER, revoked.agent_id, actor_user_id=OWNER)
     assert approved.lifecycle_status is AgentLifecycle.APPROVED
@@ -4389,6 +4434,78 @@ def test_reapproval_and_activation_are_bound_to_one_granted_workspace(definition
         manage_workspaces(activate, visit_open=lambda: True)
     assert read_agent_workspace_grants(OWNER) == frozenset({"second-project"})
     assert definitions.get(OWNER, revoked.agent_id, actor_user_id=OWNER) == approved
+
+
+@pytest.mark.parametrize("source", [AgentLifecycle.VALIDATED, AgentLifecycle.REVOKED])
+def test_approval_rejects_same_version_procedure_revalidated_during_confirmation(
+    definitions, monkeypatch, source
+):
+    manage_workspaces(request(action="set", workspace="own-project", allowed=True))
+    card = get_default_registry().capability_registry.procedure_read_dependencies()["time_now"]
+    fingerprint = procedure_dependency_fingerprint([card])
+    assert fingerprint is not None
+    memory = ProceduralMemory()
+    procedure = seed_verified_procedure(
+        memory,
+        lifecycle_from_legacy_status("verified", action_id="approval-review-read"),
+        ProcedureDefinition(
+            name="Private fixture procedure",
+            capabilities=(card.id,),
+            version="v1",
+            dependency_fingerprint=fingerprint,
+            steps=(card.id,),
+        ),
+        owner_id=OWNER,
+        scope=ProcedureScope.USER,
+    )
+    draft = definitions.get(OWNER, "fixture-agent", actor_user_id=OWNER)
+    target = definitions.save(
+        replace(
+            draft,
+            lifecycle_status=source,
+            capability_bindings=({"capability_id": card.id, "effect": "allow"},),
+            skill_refs=(f"{procedure.procedure_id}@{procedure.version}",),
+            model_policy={"allowed_providers": ["transformers"], "allowed_models": ["test-local"]},
+        ),
+        actor_user_id=OWNER,
+    )
+    monkeypatch.setattr(
+        workspace_bridge,
+        "configured_agent_route",
+        lambda: ProviderRouteSelection("transformers", "test-local"),
+    )
+    revoked = source is AgentLifecycle.REVOKED
+    query = request(
+        action="get_revoked_agent_draft" if revoked else "get_validated_agent_draft",
+        agent_id=target.agent_id,
+        workspace=target.workspace_scope,
+        expected_revision=definition_revision(target),
+    )
+    review = manage_workspaces(query, visit_open=lambda: True)
+    assert review["status"] == "draft_approval_ready"
+    assert procedure.name not in str(review)
+
+    updated = memory.revalidate(
+        procedure.procedure_id,
+        requester_user_id=OWNER,
+        outcome=lifecycle_from_legacy_status("verified", action_id="later-review-read"),
+        dependency_fingerprint=fingerprint,
+    )
+    assert updated.version == procedure.version and updated != procedure
+    decision = query | {
+        "action": "reapprove_agent" if revoked else "approve_agent_draft",
+        "workspace_grant_revision": review["workspaceGrantRevision"],
+        "confirmed_approval": review["approvalDigest"],
+    }
+
+    assert manage_workspaces(decision, visit_open=lambda: True) == {"status": "draft_conflict"}
+    assert definitions.get(OWNER, target.agent_id, actor_user_id=OWNER) == target
+    fresh = manage_workspaces(query, visit_open=lambda: True)
+    assert fresh["approvalDigest"] != review["approvalDigest"]
+    accepted = manage_workspaces(
+        decision | {"confirmed_approval": fresh["approvalDigest"]}, visit_open=lambda: True
+    )
+    assert accepted["status"] == "draft_approved"
 
 
 @pytest.mark.parametrize(
@@ -4449,6 +4566,175 @@ def test_activation_preview_rechecks_current_revision_after_resident_read(
         }
     assert definitions.get(OWNER, target.agent_id, actor_user_id=OWNER) == expected
     assert observations == ([] if state == "replaced_before" else [definition_revision(target)])
+
+
+@pytest.mark.parametrize("source", [AgentLifecycle.APPROVED, AgentLifecycle.PAUSED])
+@pytest.mark.parametrize("replace_during", ["resident review", "native confirmation"])
+def test_activation_review_requires_exact_linked_procedure(
+    definitions, monkeypatch, source, replace_during
+):
+    from rex.assistant import Assistant
+
+    manage_workspaces(request(action="set", workspace="own-project", allowed=True))
+    draft = definitions.get(OWNER, "fixture-agent", actor_user_id=OWNER)
+    card = get_default_registry().capability_registry.procedure_read_dependencies()["time_now"]
+    fingerprint = procedure_dependency_fingerprint([card])
+    assert fingerprint is not None
+    memory = ProceduralMemory()
+    procedure = seed_verified_procedure(
+        memory,
+        lifecycle_from_legacy_status("verified", action_id="reviewed-read"),
+        ProcedureDefinition(
+            name="Private fixture skill",
+            capabilities=(card.id,),
+            version="v1",
+            dependency_fingerprint=fingerprint,
+            steps=(card.id,),
+        ),
+        owner_id=OWNER,
+        scope=ProcedureScope.USER,
+    )
+    target = definitions.save(
+        replace(
+            draft,
+            lifecycle_status=source,
+            capability_bindings=({"capability_id": card.id, "effect": "allow"},),
+            skill_refs=(f"{procedure.procedure_id}@{procedure.version}",),
+            model_policy={"allowed_providers": ["transformers"], "allowed_models": ["test-local"]},
+        ),
+        actor_user_id=OWNER,
+    )
+    assistant = Assistant.__new__(Assistant)
+    assistant._settings = SimpleNamespace(llm_routing_mode="local_only")
+    assistant._llm = SimpleNamespace(
+        provider="transformers",
+        active_model_name=lambda: "test-local",
+        agent_model_resident_state=lambda: "ready",
+    )
+    monkeypatch.setattr(
+        "rex.agents.policy.configured_agent_route",
+        lambda **_: ProviderRouteSelection("transformers", "test-local"),
+    )
+
+    def revalidate():
+        updated = memory.revalidate(
+            procedure.procedure_id,
+            requester_user_id=OWNER,
+            outcome=lifecycle_from_legacy_status("verified", action_id="subsequent-read"),
+            dependency_fingerprint=fingerprint,
+        )
+        assert updated.version == procedure.version and updated != procedure
+
+    def inspect(checked, revision, can_read):
+        state = assistant.inspect_agent_draft_model(
+            owner=checked.owner_user_id,
+            agent_id=checked.agent_id,
+            workspace_scope=checked.workspace_scope,
+            revision=revision,
+            is_current_visit=can_read,
+        )
+        if replace_during == "resident review":
+            revalidate()
+        return state
+
+    paused = source is AgentLifecycle.PAUSED
+    query = request(
+        action="get_paused_agent_draft" if paused else "get_approved_agent_draft",
+        agent_id=target.agent_id,
+        workspace=target.workspace_scope,
+        expected_revision=definition_revision(target),
+    )
+    preview = manage_workspaces(query, visit_open=lambda: True, inspect_resident=inspect)
+    if replace_during == "resident review":
+        assert preview == {"status": "activation_blocked"}
+        return
+
+    assert preview["status"] == ("draft_resume_ready" if paused else "draft_activation_ready")
+    revalidate()
+    confirmation = query | {
+        "action": "resume_agent" if paused else "activate_agent_draft",
+        "confirmed_activation": preview["activationDigest"],
+    }
+    send = Mock(return_value="activated")
+    monkeypatch.setattr(workspace_bridge, "_activate_resident", send)
+    assert manage_workspaces(confirmation, visit_open=lambda: True) == {"status": "draft_conflict"}
+    send.assert_not_called()
+
+    def activate(digest):
+        return assistant.activate_confirmed_agent_draft(
+            owner=OWNER,
+            agent_id=target.agent_id,
+            workspace_scope=target.workspace_scope,
+            confirmed_activation=digest,
+            is_current_visit=lambda: True,
+        )
+
+    assert activate(preview["activationDigest"]) == "draft_conflict"
+    assert definitions.get(OWNER, target.agent_id, actor_user_id=OWNER) == target
+    fresh = manage_workspaces(query, visit_open=lambda: True, inspect_resident=inspect)
+    assert fresh["activationDigest"] != preview["activationDigest"]
+    assert activate(fresh["activationDigest"]) == "activated"
+
+
+@pytest.mark.parametrize("source", [AgentLifecycle.APPROVED, AgentLifecycle.PAUSED])
+def test_agent_activation_rechecks_configured_route_after_resident_probe(
+    definitions, monkeypatch, source
+):
+    from rex.assistant import Assistant
+
+    manage_workspaces(request(action="set", workspace="own-project", allowed=True))
+    draft = definitions.get(OWNER, "fixture-agent", actor_user_id=OWNER)
+    target = definitions.save(
+        replace(
+            draft,
+            lifecycle_status=source,
+            model_policy={
+                "allowed_providers": ["transformers"],
+                "allowed_models": ["test-local", "another-local"],
+            },
+        ),
+        actor_user_id=OWNER,
+    )
+    configured_model = "test-local"
+
+    def resident_state():
+        nonlocal configured_model
+        configured_model = "another-local"
+        return "ready"
+
+    assistant = Assistant.__new__(Assistant)
+    assistant._settings = SimpleNamespace(llm_routing_mode="local_only")
+    assistant._llm = SimpleNamespace(
+        provider="transformers",
+        active_model_name=lambda: "test-local",
+        agent_model_resident_state=resident_state,
+    )
+    monkeypatch.setattr(
+        "rex.agents.policy.configured_agent_route",
+        lambda **_: ProviderRouteSelection("transformers", configured_model),
+    )
+    workspace = target.workspace_scope
+    revision = definition_revision(target)
+    grant = read_agent_workspace_grant_revision(OWNER, workspace)
+    assert grant is not None
+
+    state = assistant.inspect_agent_draft_model(
+        owner=OWNER,
+        agent_id=target.agent_id,
+        workspace_scope=workspace,
+        revision=revision,
+        is_current_visit=lambda: True,
+    )
+    configured_model = "test-local"
+    activated = assistant.activate_confirmed_agent_draft(
+        owner=OWNER,
+        agent_id=target.agent_id,
+        workspace_scope=workspace,
+        confirmed_activation=activation_review_digest(revision, grant),
+        is_current_visit=lambda: True,
+    )
+    assert (state, activated) == ("route_unavailable", "activation_blocked")
+    assert definitions.get(OWNER, target.agent_id, actor_user_id=OWNER) == target
 
 
 @pytest.mark.parametrize("retire", [False, True])
@@ -4875,8 +5161,8 @@ def test_desktop_mcp_draft_inventory_stops_opening_records_after_workspace_withd
     open_path = Path.open
     opened = []
 
-    def enumerate_drafts(directory):
-        names = draft_names(directory)
+    def enumerate_drafts(directory, require_access):
+        names = draft_names(directory, require_access)
         if withdrawal == "enumeration":
             revoke()
         return names
@@ -4962,7 +5248,7 @@ def test_desktop_withholds_mcp_catalog_when_workspace_is_withdrawn_after_review(
     assert (edit["workspace"] in read_agent_workspace_grants(OWNER)) is renew_grant
 
 
-@pytest.mark.parametrize("scope_change", ["owner", "workspace", "server", "grant"])
+@pytest.mark.parametrize("scope_change", ["owner", "workspace", "server", "grant", "restored"])
 def test_mcp_catalog_review_requires_a_revision_from_the_exact_draft(
     mcp_endpoint_edit, monkeypatch, scope_change
 ):
@@ -4973,9 +5259,16 @@ def test_mcp_catalog_review_requires_a_revision_from_the_exact_draft(
         other = replace(draft, workspace_scope="other-project")
     elif scope_change == "server":
         other = replace(draft, server_id="another-mcp")
-    else:
+    elif scope_change == "grant":
         other = draft
         set_agent_workspace_grant(OWNER, draft.workspace_scope, actor_user_id=OWNER, allowed=False)
+    else:
+        other = draft
+        store.save(
+            replace(draft, endpoint=edit["endpoint"]),
+            actor_user_id=OWNER,
+            workspace_scope=draft.workspace_scope,
+        )
     set_agent_workspace_grant(
         other.owner_user_id, other.workspace_scope, actor_user_id=other.owner_user_id, allowed=True
     )
@@ -5019,7 +5312,7 @@ def test_mcp_catalog_review_requires_a_revision_from_the_exact_draft(
     discovery.assert_called_once()
 
 
-@pytest.mark.parametrize("retirement", ["replacement", "deadline"])
+@pytest.mark.parametrize("retirement", ["replacement", "restored", "deadline"])
 def test_desktop_catalog_delivery_checks_draft_after_projecting_names(
     mcp_endpoint_edit, monkeypatch, retirement
 ):
@@ -5035,8 +5328,10 @@ def test_desktop_catalog_delivery_checks_draft_after_projecting_names(
         @property
         def name(self):
             nonlocal now
-            if retire and retirement == "replacement":
+            if retire and retirement in {"replacement", "restored"}:
                 store.save(replacement, actor_user_id=OWNER, workspace_scope=draft.workspace_scope)
+                if retirement == "restored":
+                    store.save(draft, actor_user_id=OWNER, workspace_scope=draft.workspace_scope)
             if retire and retirement == "deadline":
                 now = 8.0
             return "fixture"
@@ -5191,7 +5486,10 @@ def test_mcp_endpoint_edit_requires_a_fresh_inventory_after_grant_replacement(mc
     ) == {"status": "mcp_draft_saved"}
 
 
-def test_mcp_endpoint_edit_refuses_a_concurrent_saved_revision(mcp_endpoint_edit, monkeypatch):
+@pytest.mark.parametrize("restored", [False, True], ids=["replaced", "restored"])
+def test_mcp_endpoint_edit_refuses_a_concurrent_saved_revision(
+    mcp_endpoint_edit, monkeypatch, restored
+):
     from rex.mcp import store as mcp_store
 
     store, draft, edit = mcp_endpoint_edit
@@ -5204,14 +5502,15 @@ def test_mcp_endpoint_edit_refuses_a_concurrent_saved_revision(mcp_endpoint_edit
         if not changed:
             changed = True
             store.save(newer, actor_user_id=OWNER, workspace_scope=edit["workspace"])
+            if restored:
+                store.save(draft, actor_user_id=OWNER, workspace_scope=edit["workspace"])
         return transaction(path, **kwargs)
 
     monkeypatch.setattr(mcp_store, "file_transaction", save_before_lock)
     assert manage_workspaces(edit, visit_open=lambda: True) == {"status": "mcp_draft_conflict"}
-    assert (
-        store.get(OWNER, draft.server_id, actor_user_id=OWNER, workspace_scope=edit["workspace"])
-        == newer
-    )
+    assert store.get(
+        OWNER, draft.server_id, actor_user_id=OWNER, workspace_scope=edit["workspace"]
+    ) == (draft if restored else newer)
 
 
 @pytest.mark.parametrize("creating", [False, True], ids=["edit", "create"])
@@ -5492,6 +5791,62 @@ def test_invalid_desktop_requests_leave_workspace_ungranted(definitions, invalid
     with pytest.raises((PermissionError, ValueError)):
         manage_workspaces(payload | invalid)
     assert not read_agent_workspace_grants(OWNER)
+
+
+@pytest.mark.parametrize("existing_consent", [False, True])
+def test_unsupported_monitor_inbox_consent_can_only_be_retired(
+    definitions, tmp_path, monkeypatch, existing_consent
+):
+    scheduler = Scheduler(tmp_path / "jobs.json")
+    monkeypatch.setattr(workspace_bridge, "get_scheduler", lambda: scheduler)
+    agent = replace(
+        definitions.get(OWNER, "fixture-agent", actor_user_id=OWNER),
+        lifecycle_status=AgentLifecycle.ACTIVE,
+        escalation_policy={"custom": True},
+    )
+    definitions.save(agent, actor_user_id=OWNER)
+    set_agent_workspace_grant(OWNER, agent.workspace_scope, actor_user_id=OWNER, allowed=True)
+    job = scheduler.add_agent_monitor(
+        monitor_registration_binding(agent),
+        name="Legacy monitor",
+        interval_seconds=3600,
+        check_registration=lambda: True,
+    )
+    assert job is not None
+    digest = scheduler.monitor_inbox_revision(job)
+    assert digest is not None
+    authority = UnattendedAuthority()
+    if existing_consent:
+        expires = authority.set_monitor_inbox_consent(
+            owner_user_id=OWNER,
+            actor_user_id=OWNER,
+            binding_digest=digest,
+            allowed=True,
+            require_current_consent=lambda: None,
+        )
+        (notice,) = manage_workspaces(request())["monitorInbox"]
+        assert notice["expiresAt"] == expires.isoformat()
+    else:
+        assert not manage_workspaces(request()).get("monitorInbox")
+
+    selection = request(
+        action="set_monitor_inbox_consent",
+        job_id=job.job_id,
+        confirmed_digest=digest,
+        allowed=True,
+    )
+    store = UnattendedGrantStore()
+    before = store.load(OWNER)
+    with pytest.raises(PermissionError, match="execution policy is unsupported"):
+        manage_workspaces(selection, visit_open=lambda: True)
+    assert store.load(OWNER) == before
+
+    if existing_consent:
+        assert manage_workspaces(selection | {"allowed": False}, visit_open=lambda: True) == {
+            "status": "inbox_revoked"
+        }
+        assert authority.monitor_inbox_consent_deadlines(OWNER, actor_user_id=OWNER) == {}
+        assert not manage_workspaces(request()).get("monitorInbox")
 
 
 def test_monitor_confirmation_requires_the_current_exact_owner_definition(
@@ -5927,6 +6282,71 @@ def test_calendar_consent_read_requires_current_settings_visit(
     monkeypatch.setattr(UnattendedAuthority, "calendar_consent_status", retire_after_read)
     with pytest.raises(PermissionError, match="visit ended"):
         manage_workspaces(preview, visit_open=lambda: visit_open)
+
+
+@pytest.mark.parametrize("phase", ["review", "save"])
+@pytest.mark.parametrize(
+    ("source", "fields", "reader"),
+    [
+        ("calendar", {"calendar_agent_mode": "event_start"}, "calendar"),
+        ("inbox", {}, "email"),
+        ("home_light", {"entity_id": "light.fixture"}, "home"),
+        ("timer", {"timer_id": "tmr_123456789abc"}, "timer"),
+        (
+            "file",
+            {
+                "folder": r"C:\synthetic",
+                "file": r"C:\synthetic\fixture.txt",
+                "visit_id": "982f1122-6445-43e1-a95e-53c0296deffd",
+                "expires_at": 1_800_000_030_000,
+                "folder_digest": "0" * 64,
+            },
+            "file",
+        ),
+    ],
+)
+def test_event_agent_enrollment_requires_supported_policy_before_source_access(
+    definitions, monkeypatch, phase, source, fields, reader
+):
+    scope, agent_id = "own-project", "fixture-agent"
+    agent = replace(
+        definitions.get(OWNER, agent_id, actor_user_id=OWNER),
+        lifecycle_status=AgentLifecycle.ACTIVE,
+        escalation_policy={"custom": True},
+    )
+    definitions.save(agent, actor_user_id=OWNER)
+    set_agent_workspace_grant(OWNER, scope, actor_user_id=OWNER, allowed=True)
+    permissions.grant_permission(OWNER, permissions.Permission.ha_control)
+    monkeypatch.setattr(workspace_bridge, "time", lambda: 1_800_000_000.0)
+    readers = {
+        "calendar": (workspace_bridge.CalendarAccountResolver, "load"),
+        "email": (workspace_bridge.EmailAccountResolver, "load"),
+        "home": (HAConnection, "read_current"),
+        "timer": (workspace_bridge, "get_timekeeping_service"),
+        "file": (workspace_bridge.WorkspaceDirectoryReview, "prepare"),
+    }
+    probe = Mock(side_effect=AssertionError("unsupported agents cannot reach the source"))
+    monkeypatch.setattr(*readers[reader], probe)
+    action = f"review_{source}_agent"
+    payload = dict(fields)
+    if source == "file":
+        payload["expected_revision"] = definition_revision(agent)
+    if phase == "save":
+        action = f"save_{source}_agent_consent"
+        payload["confirmed_digest"] = "1" * 64
+        if source == "timer":
+            payload["review_expires_at"] = "1800000030000"
+    store = UnattendedGrantStore()
+    before = store.load(OWNER)
+
+    with pytest.raises(PermissionError, match="execution policy is unsupported"):
+        manage_workspaces(
+            request(action=action, workspace=scope, agent_id=agent_id, **payload),
+            visit_open=lambda: True,
+        )
+
+    probe.assert_not_called()
+    assert store.load(OWNER) == before
 
 
 @pytest.mark.parametrize("change", [None, "account", "key", "definition", "workspace", "visit"])

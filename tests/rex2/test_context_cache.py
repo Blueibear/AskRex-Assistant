@@ -241,7 +241,7 @@ def test_identity_memory_and_prompt_template_changes_invalidate_versions(
     )
     facts_file.write_text('{"private_fact":"Changed Secret Fact"}', encoding="utf-8")
     memory_changed = revisions.build_context_cache_versions(_revision_request(), settings, registry)
-    monkeypatch.setattr(revisions, "CONTEXT_PROMPT_TEMPLATE_REVISION", "context-builder-v2")
+    monkeypatch.setattr(revisions, "CONTEXT_PROMPT_TEMPLATE_REVISION", "synthetic-future-template")
     prompt_changed = revisions.build_context_cache_versions(_revision_request(), settings, registry)
 
     assert identity_changed.identity != baseline.identity

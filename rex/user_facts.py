@@ -17,6 +17,8 @@ Durability and truthfulness (REV-07):
   :class:`UserFactsWriteError`; callers must not acknowledge the fact.
 * Concurrent writers of distinct keys all survive.  Concurrent writers of the
   same key are serialized and the last committed write wins.
+* Reopening the store removes abandoned stages for this fact file under its
+  writer lock. The committed snapshot remains authoritative.
 * An absent file is an empty store.  A corrupt or unreadable file raises
   :class:`UserFactsUnreadableError` and is never overwritten implicitly; the
   explicit :func:`quarantine_unreadable_facts` recovery step moves its exact
@@ -28,7 +30,10 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Literal, cast
 
 from rex.file_transactions import (
     DEFAULT_LOCK_TIMEOUT_SECONDS,
@@ -52,6 +57,19 @@ class UserFactsUnreadableError(UserFactsError, ValueError):
 
 class UserFactsWriteError(UserFactsError, OSError):
     """A fact could not be durably committed; it must not be acknowledged."""
+
+
+FactSource = Literal["cli"]
+_RECORD_VERSION_KEY = "_askrex_fact"
+
+
+@dataclass(frozen=True, slots=True)
+class FactRecord:
+    """Saved data with the provenance available at the time of the write."""
+
+    value: str
+    source: FactSource | None = None
+    saved_at: datetime | None = None
 
 
 # Optional explicit override (tests and embedders); ``None`` means the
@@ -83,24 +101,39 @@ def facts_path(user: str, memory_root: Path | None = None) -> Path:
     return root / f"{safe}_facts.json"
 
 
-def _read(path: Path) -> dict[str, str]:
+def _decode_record(data: object) -> FactRecord:
+    if not isinstance(data, dict) or _RECORD_VERSION_KEY not in data:
+        return FactRecord(str(data))
+    value = data.get("value")
+    source = data.get("source")
+    saved_at = data.get("saved_at")
+    if (
+        type(data[_RECORD_VERSION_KEY]) is not int
+        or data[_RECORD_VERSION_KEY] != 1
+        or set(data) != {_RECORD_VERSION_KEY, "value", "source", "saved_at"}
+        or not isinstance(value, str)
+        or source not in (None, "cli")
+        or not isinstance(saved_at, str)
+    ):
+        raise ValueError("invalid remembered fact record")
+    timestamp = datetime.fromisoformat(saved_at)
+    if timestamp.utcoffset() != timedelta(0) or timestamp.isoformat() != saved_at:
+        raise ValueError("invalid remembered fact date")
+    return FactRecord(value, cast(FactSource | None, source), timestamp)
+
+
+def _read(path: Path) -> dict[str, FactRecord]:
     """Read without locking; absent means empty, anything unusable raises."""
     if not path.exists():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("remembered facts must be an object")
+        return {key: _decode_record(value) for key, value in data.items()}
     except (ValueError, OSError) as exc:
         logger.warning("User facts unreadable (%s)", type(exc).__name__)
         raise UserFactsUnreadableError("remembered facts are unreadable") from exc
-    if not isinstance(data, dict):
-        logger.warning("User facts unreadable (not_an_object)")
-        raise UserFactsUnreadableError("remembered facts are unreadable")
-    return {str(k): str(v) for k, v in data.items()}
-
-
-def _load(path: Path, *, lock_timeout: float = DEFAULT_LOCK_TIMEOUT_SECONDS) -> dict[str, str]:
-    with file_transaction(path, timeout=lock_timeout):
-        return _read(path)
 
 
 def store(
@@ -108,6 +141,7 @@ def store(
     key: str,
     value: str,
     *,
+    source: FactSource | None = None,
     memory_root: Path | None = None,
     lock_timeout: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
 ) -> str:
@@ -122,12 +156,27 @@ def store(
         raise ValueError("fact key must be a non-empty string")
     if not isinstance(value, str):
         raise ValueError("fact value must be a string")
+    if source not in (None, "cli"):
+        raise ValueError("unknown fact source")
     path = facts_path(user, memory_root)
     try:
-        with file_transaction(path, timeout=lock_timeout):
+        with file_transaction(path, timeout=lock_timeout, discard_abandoned_stages=True):
             facts = _read(path)
-            facts[key] = value
-            atomic_write_text(path, json.dumps(facts, indent=2, ensure_ascii=False))
+            facts[key] = FactRecord(value, source, datetime.now(UTC))
+            snapshot = {
+                name: (
+                    record.value
+                    if record.saved_at is None
+                    else {
+                        _RECORD_VERSION_KEY: 1,
+                        "value": record.value,
+                        "source": record.source,
+                        "saved_at": record.saved_at.isoformat(),
+                    }
+                )
+                for name, record in facts.items()
+            }
+            atomic_write_text(path, json.dumps(snapshot, indent=2, ensure_ascii=False))
             committed = _read(path)
     except UserFactsUnreadableError:
         raise
@@ -138,7 +187,7 @@ def store(
         logger.error("User fact not saved (readback_mismatch)")
         raise UserFactsWriteError("the fact did not read back as saved")
     logger.debug("Stored user fact (%d total)", len(committed))
-    return committed[key]
+    return committed[key].value
 
 
 def quarantine_unreadable_facts(user: str, *, memory_root: Path | None = None) -> Path | None:
@@ -148,7 +197,7 @@ def quarantine_unreadable_facts(user: str, *, memory_root: Path | None = None) -
     readable (a readable store is never moved).
     """
     path = facts_path(user, memory_root)
-    with file_transaction(path):
+    with file_transaction(path, discard_abandoned_stages=True):
         if not path.exists():
             return None
         try:
@@ -171,14 +220,22 @@ def recall(user: str, key: str, *, memory_root: Path | None = None) -> str | Non
     Returns:
         The stored value, or ``None`` if not found.
     """
-    path = facts_path(user, memory_root)
-    return _load(path).get(key)
+    record = recall_records(user, memory_root=memory_root).get(key)
+    return record.value if record is not None else None
 
 
 def recall_all(user: str, *, memory_root: Path | None = None) -> dict[str, str]:
     """Return all stored facts for *user* as a dict."""
+    return {
+        key: record.value for key, record in recall_records(user, memory_root=memory_root).items()
+    }
+
+
+def recall_records(user: str, *, memory_root: Path | None = None) -> dict[str, FactRecord]:
+    """Return value and provenance from the same locked owner snapshot."""
     path = facts_path(user, memory_root)
-    return _load(path)
+    with file_transaction(path, discard_abandoned_stages=True):
+        return _read(path)
 
 
 def format_facts_for_prompt(user: str, *, memory_root: Path | None = None) -> str | None:

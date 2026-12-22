@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from rex import permissions
 from rex.agents.run import AgentRunStore
 from rex.agents.runtime import AgentRuntime
 from rex.agents.store import AgentDefinitionStore, definition_revision
@@ -30,7 +31,19 @@ MESSAGE_KEYS = ("c" * 64, "d" * 64)
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "change", ["replay", "pause", "scheduler-pause", "mailbox", "revocation", "expiry", "recovery"]
+    "change",
+    [
+        "replay",
+        "pause",
+        "scheduler-pause",
+        "scheduler-pause-during-approval-read",
+        "mailbox",
+        "revocation",
+        "expiry",
+        "recovery",
+        "workspace",
+        "unsupported_policy",
+    ],
 )
 async def test_resident_inbox_uses_the_post_consent_cursor_and_claims_only_live_work(
     tmp_path, monkeypatch, change
@@ -43,7 +56,10 @@ async def test_resident_inbox_uses_the_post_consent_cursor_and_claims_only_live_
             capability_bindings=(
                 {"capability_id": "read_status", "effect": "allow"},
                 {"capability_id": "write_status", "effect": "allow"},
-            )
+            ),
+            memory_policy=(
+                {"read_private_workspace": "yes"} if change == "unsupported_policy" else {}
+            ),
         ),
         actor_user_id=OWNER,
     )
@@ -59,6 +75,12 @@ async def test_resident_inbox_uses_the_post_consent_cursor_and_claims_only_live_
     effects = []
     observations = []
     recovery_reads = []
+    workspace_reads = []
+    claimed_effects = change in {"replay", "workspace", "scheduler-pause-during-approval-read"}
+    renewed = False
+    if change == "workspace":
+        monkeypatch.setattr(permissions, "_get_db_path", lambda: tmp_path / "users.db")
+        permissions.set_agent_workspace_grant(OWNER, workspace, actor_user_id=OWNER, allowed=True)
     tools = ToolRegistry()
     tools.register(Tool("read_status", "Read status", [], [], lambda **_: effects.append("read")))
     tools.register(
@@ -98,6 +120,7 @@ async def test_resident_inbox_uses_the_post_consent_cursor_and_claims_only_live_
     email.poll_inbox_arrivals.side_effect = poll
 
     def workspaces(owner):
+        workspace_reads.append(owner)
         return frozenset({workspace}) if owner == OWNER else frozenset()
 
     async def pipeline(events, active, _authorize):
@@ -108,20 +131,35 @@ async def test_resident_inbox_uses_the_post_consent_cursor_and_claims_only_live_
         return "private result"
 
     def open_scheduler(runs):
+        workspace_options = {} if change == "workspace" else {"read_workspaces": workspaces}
         runtime = AgentRuntime(
             definitions=definitions,
             runs=runs,
             registry=tools.capability_registry,
             tools=tools,
             engine=TurnEngine(),
-            read_workspaces=workspaces,
             read_permissions=lambda _owner: frozenset(),
             unattended_authority=authority,
             pipeline=pipeline,
+            **workspace_options,
         )
+        if change == "workspace":
+            invoke = runtime.invoke_inbox_monitor
+
+            async def renew_then_invoke(*args, **kwargs):
+                nonlocal renewed
+                if not renewed:
+                    for allowed in (False, True):
+                        permissions.set_agent_workspace_grant(
+                            OWNER, workspace, actor_user_id=OWNER, allowed=allowed
+                        )
+                    renewed = True
+                return await invoke(*args, **kwargs)
+
+            monkeypatch.setattr(runtime, "invoke_inbox_monitor", renew_then_invoke)
         scheduler = Scheduler(tmp_path / "jobs.json", now_func=lambda: now)
         OwnerAgentMonitors(
-            scheduler, runtime, definitions, authority, read_workspaces=workspaces, inbox_runs=runs
+            scheduler, runtime, definitions, authority, inbox_runs=runs, **workspace_options
         ).install_callback(asyncio.get_running_loop())
         assert scheduler.get_job(INBOX_AGENT_JOB_ID) is not None
         return scheduler
@@ -168,7 +206,32 @@ async def test_resident_inbox_uses_the_post_consent_cursor_and_claims_only_live_
             confirmed_digest=authority.review_inbox_agent_consent(**review),
             require_current_review=lambda: None,
         )
+        if change == "scheduler-pause-during-approval-read":
+            read_approval = authority.inbox_agent_approval
+            approval_reads = 0
+
+            def pause_during_recheck(*args, **kwargs):
+                nonlocal approval_reads
+                approval = read_approval(*args, **kwargs)
+                approval_reads += 1
+                if approval_reads == 2:
+                    assert approval is not None
+                    scheduler.update_job(INBOX_AGENT_JOB_ID, enabled=False)
+                return approval
+
+            with monkeypatch.context() as patch:
+                patch.setattr(authority, "inbox_agent_approval", pause_during_recheck)
+                await tick(scheduler)
+            assert approval_reads == 2
+            assert workspace_reads == []
+            email.poll_inbox_arrivals.assert_not_called()
+            assert effects == []
+            scheduler.update_job(INBOX_AGENT_JOB_ID, enabled=True)
         await tick(scheduler)
+        if change == "unsupported_policy":
+            email.poll_inbox_arrivals.assert_not_called()
+            assert observations == [] and effects == []
+            return
         assert observations == [None] and effects == []
 
     with closing(RestartedJournal(root=tmp_path)) as runs:
@@ -188,7 +251,13 @@ async def test_resident_inbox_uses_the_post_consent_cursor_and_claims_only_live_
             assert observations == [None, None]
         else:
             assert observations[-1].mailbox.next_uid == 16
-        if change == "replay":
+        if change == "workspace":
+            assert renewed and effects == []
+            with runs._connect(OWNER) as db:
+                assert db.execute("SELECT COUNT(*) FROM agent_runs").fetchone()[0] == 0
+                assert db.execute("SELECT next_uid FROM agent_inbox_position").fetchone()[0] == 16
+            await tick(scheduler)
+        if claimed_effects:
             assert effects == ["read"]
             await tick(scheduler)
             assert observations[-1].mailbox.next_uid == 16
@@ -197,12 +266,12 @@ async def test_resident_inbox_uses_the_post_consent_cursor_and_claims_only_live_
             keys = db.execute(
                 "SELECT trigger_id FROM agent_monitor_occurrences ORDER BY trigger_id"
             )
-            assert [row[0] for row in keys] == (list(MESSAGE_KEYS) if change == "replay" else [])
+            assert [row[0] for row in keys] == (list(MESSAGE_KEYS) if claimed_effects else [])
             assert db.execute("SELECT COUNT(*) FROM agent_runs").fetchone()[0] == (
-                2 if change == "replay" else 0
+                2 if claimed_effects else 0
             )
-            if change == "replay":
+            if claimed_effects:
                 assert db.execute("SELECT next_uid FROM agent_inbox_position").fetchone()[0] == 18
-    assert effects == (["read", "read"] if change == "replay" else [])
+    assert effects == (["read", "read"] if claimed_effects else [])
     if change == "recovery":
         assert not recovery_reads

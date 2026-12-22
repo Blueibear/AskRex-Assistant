@@ -39,7 +39,6 @@ from rex.agents.policy import (
     MAX_AGENT_OUTPUT_TOKENS,
     MAX_AGENT_READ_RETRIES,
     MAX_AGENT_TOOL_CALLS,
-    agent_references_resolve,
     allows_agent_route,
     configured_agent_route,
     delegation_targets,
@@ -51,6 +50,9 @@ from rex.agents.policy import (
     obsolete_skill_reference_indexes,
     private_memory_setting,
     resolve_agent_limits,
+    resolve_agent_references,
+    resolve_skill_references,
+    supports_agent_execution_policy,
 )
 from rex.agents.run import (
     CALENDAR_AGENT_SOURCE,
@@ -67,6 +69,7 @@ from rex.agents.store import (
     AgentDraftValidationError,
     AgentStoreCorruptRecordError,
     activation_review_digest,
+    approval_review_digest,
     definition_revision,
 )
 from rex.assistant_errors import IntegrationNotConfiguredError
@@ -120,6 +123,7 @@ from rex.proactivity.unattended import (
 )
 from rex.proactivity.webhook_binding import WEBHOOK_ID, WEBHOOK_INTEGRATION, WebhookSender
 from rex.proactivity.webhook_source import WebhookSenderConsent
+from rex.procedural_memory import ProcedureRecord
 from rex.runtime_paths import runtime_root, user_data_dir
 from rex.scheduler import DailyMonitorSchedule, Scheduler, SchedulerStorageError, get_scheduler
 from rex.timekeeping.models import TimerRecord
@@ -350,6 +354,7 @@ def _http_draft_revision(draft: McpServerDefinition, grant_revision: str) -> str
                 draft.endpoint,
                 draft.request_timeout_seconds,
                 draft.max_message_bytes,
+                draft.saved_revision,
                 grant_revision,
             ]
         ).encode()
@@ -460,12 +465,14 @@ def _draft_model_choice(revision: str) -> dict[str, str] | None:
     }
 
 
-def _draft_references_resolve(draft: AgentDefinition, *, can_read: Callable[[], bool]) -> bool:
+def _resolve_draft_references(
+    draft: AgentDefinition, *, can_read: Callable[[], bool]
+) -> tuple[ProcedureRecord, ...] | None:
     from rex.tools.registry import get_default_registry
 
     if not can_read():
-        return False
-    return agent_references_resolve(
+        return None
+    return resolve_agent_references(
         draft,
         get_default_registry().capability_registry,
         load_route=configured_agent_route,
@@ -673,14 +680,6 @@ def _manage_calendar_agent_consent(
         return {"status": "calendar_agent_consent_cleared"}
 
     workspace = validate_workspace_scope(payload["workspace"])
-    definition = CalendarAccountResolver.load().resolve_account(owner)
-    binding = calendar_consent_binding(owner, definition)
-    require_live_visit()
-    if definition is None or binding is None:
-        raise PermissionError("named calendar feed required")
-    _, monitor = authority.admit_calendar(owner, UnattendedKind.MONITOR, binding)
-    if monitor is None:
-        raise PermissionError("current feed read grant required")
 
     def current_workspace() -> bool:
         return visit_open() and workspace in read_agent_workspace_grants(owner) and visit_open()
@@ -689,13 +688,6 @@ def _manage_calendar_agent_consent(
         if not current_workspace():
             raise PermissionError("current calendar agent workspace required")
 
-    def require_current_feed() -> None:
-        require_live_visit()
-        if CalendarAccountResolver.load().resolve_account(owner) != definition:
-            raise PermissionError("calendar feed changed after review")
-        require_live_visit()
-
-    require_current_feed()
     require_current_workspace()
     definitions = AgentDefinitionStore()
     agent = definitions.get(
@@ -710,6 +702,25 @@ def _manage_calendar_agent_consent(
         or agent.workspace_scope != workspace
     ):
         raise PermissionError("current active calendar agent required")
+    if not supports_agent_execution_policy(agent):
+        raise PermissionError("calendar agent execution policy is unsupported")
+
+    require_current_workspace()
+    definition = CalendarAccountResolver.load().resolve_account(owner)
+    binding = calendar_consent_binding(owner, definition)
+    require_live_visit()
+    if definition is None or binding is None:
+        raise PermissionError("named calendar feed required")
+    _, monitor = authority.admit_calendar(owner, UnattendedKind.MONITOR, binding)
+    if monitor is None:
+        raise PermissionError("current feed read grant required")
+
+    def require_current_feed() -> None:
+        require_live_visit()
+        if CalendarAccountResolver.load().resolve_account(owner) != definition:
+            raise PermissionError("calendar feed changed after review")
+        require_live_visit()
+
     revision = definition_revision(agent)
     target = (
         CalendarAgentTarget(agent.agent_id, workspace, revision)
@@ -805,14 +816,8 @@ def _manage_inbox_agent_consent(
 
     reading_status = action == "get_inbox_agent_consent"
     empty: dict[str, object] = {"status": "inbox_agent_consent_ready", "approval": None}
-    mailbox = current_mailbox()
-    if mailbox is None:
-        require_visit()
-        if reading_status:
-            return empty
-        raise PermissionError("an assigned IMAP Inbox is required")
-    account, key = mailbox
-    approval = authority.admit_inbox_agent(owner, key) if reading_status else None
+    mailbox = current_mailbox() if reading_status else None
+    approval = authority.admit_inbox_agent(owner, mailbox[1]) if mailbox is not None else None
     if reading_status:
         require_visit()
         if approval is None or approval.inbox_agent_target is None:
@@ -827,7 +832,9 @@ def _manage_inbox_agent_consent(
         return visit_open() and workspace in read_agent_workspace_grants(owner) and visit_open()
 
     def require_access() -> None:
-        if not current_workspace() or current_mailbox() != mailbox or not current_workspace():
+        if not current_workspace() or (
+            mailbox is not None and (current_mailbox() != mailbox or not current_workspace())
+        ):
             raise PermissionError("Inbox agent review is no longer current")
 
     if not current_workspace() and reading_status:
@@ -847,6 +854,15 @@ def _manage_inbox_agent_consent(
             require_visit()
             return empty
         raise PermissionError("a current active Inbox agent is required")
+    if not reading_status and not supports_agent_execution_policy(agent):
+        raise PermissionError("Inbox agent execution policy is unsupported")
+
+    if mailbox is None:
+        require_access()
+        mailbox = current_mailbox()
+        if mailbox is None:
+            raise PermissionError("an assigned IMAP Inbox is required")
+    account, key = mailbox
     target = AgentConsentTarget(agent.agent_id, workspace, definition_revision(agent))
 
     def require_review() -> None:
@@ -956,15 +972,6 @@ def _manage_home_light_agent_consent(
         if reading_status:
             return empty
         raise PermissionError("current Home and workspace access are required")
-    connection = HAConnection.read_current()
-    require_visit()
-    if connection is None:
-        if reading_status:
-            return empty
-        raise PermissionError("a configured Home Assistant connection is required")
-    connection_digest = connection.digest()
-    if saved_target is not None and saved_target.connection_digest != connection_digest:
-        return empty
 
     def require_access() -> None:
         if not has_access():
@@ -984,6 +991,19 @@ def _manage_home_light_agent_consent(
         if reading_status:
             return empty
         raise PermissionError("a current active light agent is required")
+    if not reading_status and not supports_agent_execution_policy(agent):
+        raise PermissionError("Home Assistant light agent execution policy is unsupported")
+
+    require_access()
+    connection = HAConnection.read_current()
+    require_visit()
+    if connection is None:
+        if reading_status:
+            return empty
+        raise PermissionError("a configured Home Assistant connection is required")
+    connection_digest = connection.digest()
+    if saved_target is not None and saved_target.connection_digest != connection_digest:
+        return empty
     target = HomeLightAgentTarget(
         AgentConsentTarget(agent.agent_id, workspace, definition_revision(agent)),
         entity_id,
@@ -1087,9 +1107,9 @@ def _manage_timer_agent_consent(
         require_visit()
         return {"status": "timer_agent_consent_cleared"}
 
-    timers = get_timekeeping_service()
-    require_visit()
     if action == "list_timer_agent_candidates":
+        timers = get_timekeeping_service()
+        require_visit()
         now = timers.now_utc()
         require_visit()
         candidates = [
@@ -1152,6 +1172,11 @@ def _manage_timer_agent_consent(
         if reading_status:
             return empty
         raise PermissionError("a current active timer agent is required")
+    if not reading_status and not supports_agent_execution_policy(agent):
+        raise PermissionError("timer agent execution policy is unsupported")
+
+    timers = get_timekeeping_service()
+    require_visit()
 
     def require_current_agent() -> None:
         definitions.require_current_definition(agent, actor_user_id=owner, authorize=has_workspace)
@@ -1471,6 +1496,8 @@ def _review_file_agent(
         or definition_revision(agent) != expected_revision
     ):
         raise PermissionError("a current active file agent is required")
+    if not supports_agent_execution_policy(agent):
+        raise PermissionError("file agent execution policy is unsupported")
     target = AgentConsentTarget(agent.agent_id, workspace, expected_revision)
 
     def selection_is_current() -> bool:
@@ -1637,6 +1664,8 @@ def _manage_webhook_agent_consent(
         or definition_revision(agent) != revision
     ):
         raise PermissionError("a current active private webhook agent is required")
+    if not supports_agent_execution_policy(agent):
+        raise PermissionError("private webhook agent execution policy is unsupported")
 
     def require_current() -> None:
         require_workspace()
@@ -1776,6 +1805,9 @@ def _validate_workspace_request(
     activating = action in ("activate_agent_draft", "resume_agent")
     if activating:
         fields.add("confirmed_activation")
+    approving = action in ("approve_agent_draft", "reapprove_agent")
+    if approving:
+        fields.add("confirmed_approval")
     if action == "rename_agent_draft":
         fields.add("name")
     if action == "set_agent_draft_text":
@@ -2031,7 +2063,7 @@ def _manage_runs_and_mcp(
                 updated = replace(previous, endpoint=endpoint)
             audit_action = "mcp_draft_created" if creating else "mcp_draft_endpoint"
             try:
-                store.save(
+                saved_mcp_draft = store.save(
                     updated,
                     actor_user_id=owner,
                     workspace_scope=workspace,
@@ -2053,7 +2085,7 @@ def _manage_runs_and_mcp(
                 return {"status": status}
             _audit_change(owner, audit_action, "saved")
             if not store.confirms_reviewed_draft(
-                updated, actor_user_id=owner, is_current_visit=current_mcp_workspace
+                saved_mcp_draft, actor_user_id=owner, is_current_visit=current_mcp_workspace
             ):
                 require_current_draft_access()
                 return {"status": "mcp_draft_conflict"}
@@ -3141,6 +3173,7 @@ def _read_agent_draft_details(
 def _manage_agent_draft_lifecycle(
     action: str,
     owner: str,
+    payload: dict[str, Any],
     workspace_revision: str,
     definitions: AgentDefinitionStore,
     draft: AgentDefinition,
@@ -3209,26 +3242,41 @@ def _manage_agent_draft_lifecycle(
                 raise PermissionError("Agent draft workspace access is unavailable")
             definitions.require_current_draft(saved, actor_user_id=owner, authorize=may_save_model)
             return {"status": "draft_model_saved", "draft": _draft_summary(saved)}
+
+        def require_current_review() -> bool:
+            definitions.require_current_definition(
+                draft, actor_user_id=owner, authorize=may_edit_draft
+            )
+            return True
+
         if action in {"get_approved_agent_draft", "get_paused_agent_draft"}:
             if not _valid_draft_name(draft.name):
                 return {"status": "draft_conflict"}
             assert visit_open is not None
-            definitions.require_current_definition(
-                draft, actor_user_id=owner, authorize=may_edit_draft
+            require_current_review()
+            skill_status, procedures = resolve_skill_references(
+                draft, None, can_read=require_current_review
             )
+            if draft.skill_refs:
+                require_current_review()
+            if skill_status not in {"none", "resolved"}:
+                return {"status": "activation_blocked"}
             state = (
                 inspect_resident(draft, revision, may_edit_draft)
                 if inspect_resident is not None and may_edit_draft()
                 else "unavailable"
             )
-            definitions.require_current_definition(
-                draft, actor_user_id=owner, authorize=may_edit_draft
-            )
+            require_current_review()
             if state == "draft_conflict":
                 return {"status": "draft_conflict"}
             if state != "ready":
                 return {"status": "activation_blocked"}
-            digest = activation_review_digest(revision, workspace_revision)
+            if procedures:
+                current = resolve_skill_references(draft, None, can_read=require_current_review)
+                require_current_review()
+                if current != ("resolved", procedures):
+                    return {"status": "activation_blocked"}
+            digest = activation_review_digest(revision, workspace_revision, procedures)
             if action == "get_paused_agent_draft":
                 return {
                     "status": "draft_resume_ready",
@@ -3245,43 +3293,54 @@ def _manage_agent_draft_lifecycle(
             if not _valid_draft_name(draft.name):
                 return {"status": "draft_conflict"}
 
-            def require_current_approval_review() -> bool:
-                definitions.require_current_definition(
-                    draft, actor_user_id=owner, authorize=may_edit_draft
-                )
-                return True
-
-            references_ready = _draft_references_resolve(
-                draft, can_read=require_current_approval_review
-            )
-            require_current_approval_review()
-            if not references_ready:
+            approval_procedures = _resolve_draft_references(draft, can_read=require_current_review)
+            require_current_review()
+            if approval_procedures is None:
                 return {"status": "draft_validation_blocked"}
             return {
                 "status": "draft_approval_ready",
                 "draft": _draft_summary(draft),
                 "workspaceGrantRevision": workspace_revision,
+                "approvalDigest": approval_review_digest(
+                    revision, workspace_revision, approval_procedures
+                ),
             }
         if action in {"activate_agent_draft", "resume_agent"}:
             assert visit_open is not None
-            definitions.require_current_definition(
-                draft, actor_user_id=owner, authorize=may_edit_draft
+            confirmed_activation = payload["confirmed_activation"]
+            require_current_review()
+            skill_status, procedures = resolve_skill_references(
+                draft, None, can_read=require_current_review
             )
-            status = _activate_resident(
-                draft, activation_review_digest(revision, workspace_revision), may_edit_draft
-            )
+            if draft.skill_refs:
+                require_current_review()
+            if skill_status not in {"none", "resolved"} or (
+                confirmed_activation
+                != activation_review_digest(revision, workspace_revision, procedures)
+            ):
+                return {"status": "draft_conflict"}
+            status = _activate_resident(draft, confirmed_activation, may_edit_draft)
             if not may_edit_draft():
                 raise PermissionError("Agent draft workspace access is unavailable")
             return {"status": status}
         if action in {"approve_agent_draft", "reapprove_agent"}:
+
+            def matches_approval_review(checked: AgentDefinition) -> bool:
+                procedures = _resolve_draft_references(checked, can_read=may_edit_draft)
+                if procedures is None:
+                    return False
+                if payload["confirmed_approval"] != approval_review_digest(
+                    revision, workspace_revision, procedures
+                ):
+                    raise AgentDraftConflictError("agent approval references changed")
+                return True
+
             saved = definitions.approve_reviewed_definition(
                 draft,
                 actor_user_id=owner,
                 confirmed_revision=revision,
                 authorize=may_edit_draft,
-                references_resolve=lambda checked: _draft_references_resolve(
-                    checked, can_read=may_edit_draft
-                ),
+                references_resolve=matches_approval_review,
             )
             _audit_change(
                 owner,
@@ -3297,8 +3356,8 @@ def _manage_agent_draft_lifecycle(
                 draft,
                 actor_user_id=owner,
                 authorize=may_edit_draft,
-                references_resolve=lambda checked: _draft_references_resolve(
-                    checked, can_read=may_edit_draft
+                references_resolve=lambda checked: (
+                    _resolve_draft_references(checked, can_read=may_edit_draft) is not None
                 ),
             )
             _audit_change(owner, "agent_draft_validation", "saved")
@@ -3680,11 +3739,16 @@ def _manage_agent_draft(
     if created is not None:
         return created
     revision, model_digest, values = _validate_draft_edit_fields(action, payload)
-    if action in {"activate_agent_draft", "resume_agent"}:
-        if payload["confirmed_activation"] != activation_review_digest(
-            revision, workspace_revision
-        ):
-            return {"status": "draft_conflict"}
+    if action in {"activate_agent_draft", "resume_agent"} and (
+        not isinstance(payload["confirmed_activation"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", payload["confirmed_activation"]) is None
+    ):
+        return {"status": "draft_conflict"}
+    if action in {"approve_agent_draft", "reapprove_agent"} and (
+        not isinstance(payload["confirmed_approval"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", payload["confirmed_approval"]) is None
+    ):
+        return {"status": "draft_conflict"}
     require_draft_access()
     draft = definitions.get(
         owner,
@@ -3741,6 +3805,7 @@ def _manage_agent_draft(
     lifecycle = _manage_agent_draft_lifecycle(
         action,
         owner,
+        payload,
         workspace_revision,
         definitions,
         draft,
@@ -3853,6 +3918,8 @@ def _monitor_candidates(
                 inbox_revision = Scheduler.monitor_inbox_revision(current)
                 if inbox_revision is not None and inbox_deadlines is not None:
                     expiry = inbox_deadlines.get(inbox_revision)
+                    if expiry is None and not supports_agent_execution_policy(definition):
+                        continue
                     inbox.append(
                         {
                             **candidate,
@@ -3862,7 +3929,7 @@ def _monitor_candidates(
                         }
                     )
                 continue
-        if can_schedule:
+        if can_schedule and supports_agent_execution_policy(definition):
             candidates.append(
                 {
                     **candidate,

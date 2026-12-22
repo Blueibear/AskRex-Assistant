@@ -51,6 +51,7 @@ class AudioCheckState(Enum):
     NOT_TESTED = "not_tested"
     DEVICE_MISSING = "device_missing"
     DEFAULT_UNAVAILABLE = "default_unavailable"
+    SELECTION_UNAVAILABLE = "selection_unavailable"
     DEPENDENCY_MISSING = "dependency_missing"
     ACCESS_DENIED = "access_denied"
     QUERY_FAILED = "query_failed"
@@ -552,10 +553,28 @@ def _check_audio_device(direction: Literal["input", "output"]) -> CheckResult:
             message=f"Developer-only Docker image: host audio {direction} is outside the supported container contract",
             audio_state=AudioCheckState.NOT_TESTED,
         )
+    from rex.config_manager import read_config_snapshot
+
+    try:
+        config = read_config_snapshot()
+        audio_settings = (config or {}).get("audio", {})
+        if not isinstance(audio_settings, dict):
+            raise ValueError("Invalid audio settings")
+        saved_index = audio_settings.get(f"{direction}_device_index")
+    except (OSError, ValueError, RecursionError):
+        return CheckResult(
+            name=name,
+            status=Status.ERROR,
+            message=f"Could not read the saved {device} selection",
+            details="Reopen AskRex and check Settings > Voice.",
+            audio_state=AudioCheckState.QUERY_FAILED,
+        )
+
     try:
         import sounddevice as sd
 
-        devices = [item for item in sd.query_devices() if item[channels] > 0]
+        inventory = sd.query_devices()
+        devices = [item for item in inventory if item[channels] > 0]
         if not devices:
             return CheckResult(
                 name=name,
@@ -565,18 +584,34 @@ def _check_audio_device(direction: Literal["input", "output"]) -> CheckResult:
                 audio_state=AudioCheckState.DEVICE_MISSING,
             )
 
-        default_index = sd.default.device[0 if is_input else 1]
-        default = sd.query_devices(kind=direction) if default_index != -1 else None
-        if default is None or default[channels] <= 0:
-            return CheckResult(
-                name=name,
-                status=Status.ERROR,
-                message=f"No default audio {direction} device is available",
-                details=select_device,
-                audio_state=AudioCheckState.DEFAULT_UNAVAILABLE,
+        if saved_index is None:
+            default_index = sd.default.device[0 if is_input else 1]
+            selected = sd.query_devices(kind=direction) if default_index != -1 else None
+            if selected is None or selected[channels] <= 0:
+                return CheckResult(
+                    name=name,
+                    status=Status.ERROR,
+                    message=f"No default audio {direction} device is available",
+                    details=select_device,
+                    audio_state=AudioCheckState.DEFAULT_UNAVAILABLE,
+                )
+            message = f"{direction.title()} device found: {selected['name']}"
+        else:
+            selected = (
+                inventory[saved_index]
+                if type(saved_index) is int and 0 <= saved_index < len(inventory)
+                else None
             )
+            if selected is None or selected[channels] <= 0:
+                return CheckResult(
+                    name=name,
+                    status=Status.ERROR,
+                    message=f"The saved {device} selection is unavailable",
+                    details=f"Reconnect the {device} or select an available device in Settings > Voice.",
+                    audio_state=AudioCheckState.SELECTION_UNAVAILABLE,
+                )
+            message = f"Saved {device} found: {selected['name']}"
 
-        message = f"{direction.title()} device found: {default['name']}"
         if is_input:
             available_names = ", ".join(str(item["name"]) for item in devices)
             message += f" (available: {available_names})"

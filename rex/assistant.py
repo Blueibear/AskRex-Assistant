@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from rex.mobile_api.device_capabilities import DeviceBinding
     from rex.proactivity.scheduled_monitor import OwnerAgentMonitors
     from rex.proactivity.unattended import UnattendedAuthority
+    from rex.procedural_memory import ProcedureRecord
     from rex.runtime.flight_recorder import FlightRecorder
     from rex.scheduler import Scheduler
     from rex.tools.registry import ToolRegistry
@@ -1410,7 +1411,11 @@ class Assistant:
     ) -> str:
         """Observe an exact draft's model or an approved or paused agent's readiness."""
         from rex.agents.lifecycle import AgentLifecycle
-        from rex.agents.policy import inspect_model_policy
+        from rex.agents.policy import (
+            allows_agent_route,
+            configured_agent_route,
+            inspect_model_policy,
+        )
         from rex.agents.store import (
             AgentDefinitionStore,
             AgentDraftConflictError,
@@ -1459,7 +1464,7 @@ class Assistant:
         state = "route_unavailable"
         try:
             if draft.lifecycle_status in {AgentLifecycle.APPROVED, AgentLifecycle.PAUSED}:
-                if self._agent_activation_ready(draft, require_current_observation):
+                if self._ready_agent_procedures(draft, require_current_observation) is not None:
                     state = "ready"
             elif inspect_model_policy(draft) == "local_policy":
                 model = self._llm
@@ -1469,18 +1474,25 @@ class Assistant:
                     routing_mode=self._settings.llm_routing_mode,
                 )
                 if (
-                    route.provider in draft.model_policy["allowed_providers"]
-                    and route.model in draft.model_policy["allowed_models"]
+                    allows_agent_route(draft, route)
+                    and require_current_observation()
+                    and configured_agent_route(fresh=True) == route
+                    and require_current_observation()
                 ):
-                    state = model.agent_model_resident_state()
+                    observed = model.agent_model_resident_state()
+                    if (
+                        require_current_observation()
+                        and configured_agent_route(fresh=True) == route
+                    ):
+                        state = observed
             require_current_observation()
         except AgentDraftConflictError:
             return "draft_conflict"
         return state
 
-    def _agent_activation_ready(
+    def _ready_agent_procedures(
         self, definition: AgentDefinition, authorized: Callable[[], bool]
-    ) -> bool:
+    ) -> tuple[ProcedureRecord, ...] | None:
         from rex.agents.policy import (
             allows_agent_route,
             configured_agent_route,
@@ -1489,14 +1501,14 @@ class Assistant:
         from rex.tools.registry import get_default_registry
 
         if not authorized():
-            return False
+            return None
         registry = get_default_registry().capability_registry
         procedures = resolve_agent_references(definition, registry, can_read=authorized)
         if procedures is None or not authorized():
-            return False
+            return None
         configured = configured_agent_route(fresh=True)
         if not authorized() or not allows_agent_route(definition, configured):
-            return False
+            return None
         model = self._llm
         resident = ModelRouter.select_agent_local(
             model.provider,
@@ -1508,12 +1520,20 @@ class Assistant:
             or not authorized()
             or model.agent_model_resident_state() != "ready"
         ):
-            return False
+            return None
         if not authorized():
-            return False
-        if not procedures:
-            return True
-        return resolve_agent_references(definition, registry, can_read=authorized) == procedures
+            return None
+        # The readiness probe can finish after Settings selects a different model.
+        current_route = configured_agent_route(fresh=True)
+        if (current_route.provider, current_route.model) != (resident.provider, resident.model):
+            return None
+        current = resolve_agent_references(definition, registry, can_read=authorized)
+        if current != procedures or not authorized():
+            return None
+        # A model selection can also change while the private references are refreshed.
+        if configured_agent_route(fresh=True) != current_route or not authorized():
+            return None
+        return procedures
 
     def activate_confirmed_agent_draft(
         self,
@@ -1528,6 +1548,7 @@ class Assistant:
         from uuid import uuid4
 
         from rex.agents.lifecycle import AgentLifecycle
+        from rex.agents.policy import resolve_skill_references
         from rex.agents.store import (
             AgentDefinitionStore,
             AgentDraftConflictError,
@@ -1572,16 +1593,45 @@ class Assistant:
             return "draft_conflict"
         assert workspace_revision is not None
         revision = definition_revision(draft)
-        if activation_review_digest(revision, workspace_revision) != confirmed_activation:
-            return "draft_conflict"
+
+        def ready_to_activate(checked: AgentDefinition) -> bool:
+            procedures = self._ready_agent_procedures(checked, authorized)
+            if procedures is None:
+                return False
+            if confirmed_activation != activation_review_digest(
+                revision, workspace_revision, procedures
+            ):
+                raise AgentDraftConflictError("agent activation references changed")
+            return True
 
         try:
+            reviewed_procedures: tuple[ProcedureRecord, ...] = ()
+            if draft.skill_refs:
+
+                def require_current_review() -> bool:
+                    definitions.require_current_definition(
+                        draft, actor_user_id=owner, authorize=authorized
+                    )
+                    return True
+
+                status, reviewed_procedures = resolve_skill_references(
+                    draft, None, can_read=require_current_review
+                )
+                require_current_review()
+                if status != "resolved":
+                    return "activation_blocked"
+            if (
+                activation_review_digest(revision, workspace_revision, reviewed_procedures)
+                != confirmed_activation
+            ):
+                return "draft_conflict"
             saved = definitions.activate_confirmed_definition(
                 draft,
                 actor_user_id=owner,
                 confirmed_revision=revision,
                 authorize=authorized,
-                ready_to_activate=lambda checked: self._agent_activation_ready(checked, authorized),
+                ready_to_activate=ready_to_activate,
+                reviewed_procedures=reviewed_procedures,
             )
         except AgentDraftConflictError:
             return "draft_conflict"
@@ -2270,15 +2320,15 @@ class Assistant:
             model = getattr(llm, "model_name", None)
         # IR-04: use the selected model's real tokenizer when it is already
         # loaded, and reserve room for native tool schemas sent with the call.
-        count_tokens = None
-        tokenizer_name = None
-        loaded_tokenizer = getattr(llm, "loaded_tokenizer_for_request", None)
-        if callable(loaded_tokenizer):
-            count_tokens = tokenizer_counter(loaded_tokenizer())
-            if count_tokens is not None:
-                tokenizer_name = f"model:{model}"
-        loaded_window = getattr(llm, "loaded_context_window_for_request", None)
-        resident_window = loaded_window() if callable(loaded_window) else None
+        loaded_metadata = getattr(llm, "loaded_context_metadata_for_request", None)
+        if callable(loaded_metadata):
+            tokenizer, resident_window = loaded_metadata()
+        else:
+            loaded_tokenizer = getattr(llm, "loaded_tokenizer_for_request", None)
+            loaded_window = getattr(llm, "loaded_context_window_for_request", None)
+            tokenizer = loaded_tokenizer() if callable(loaded_tokenizer) else None
+            resident_window = loaded_window() if callable(loaded_window) else None
+        count_tokens = tokenizer_counter(tokenizer)
         tool_schemas: list[Any] = []
         request_tools = getattr(llm, "request_tool_schemas", None)
         if callable(request_tools):
@@ -2292,7 +2342,8 @@ class Assistant:
             model=model if isinstance(model, str) else None,
             voice_mode=voice_mode,
             count_tokens=count_tokens,
-            tokenizer_name=tokenizer_name,
+            tokenizer_name=f"model:{model}" if count_tokens is not None else None,
+            tokenizer_instance=tokenizer,
             tool_schemas=tool_schemas,
             resident_context_window=resident_window,
         )

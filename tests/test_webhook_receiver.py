@@ -11,6 +11,7 @@ from uuid import UUID
 
 import pytest
 
+from rex import permissions
 from rex.agents.lifecycle import AgentLifecycle
 from rex.agents.run import (
     WEBHOOK_AGENT_SOURCE,
@@ -78,6 +79,14 @@ async def test_receiver_acknowledges_committed_admission_before_turn_finishes(
     grants.mutate(OWNER, lambda state: replace(state, grants=(grant,)))
     definitions = AgentDefinitionStore(users_data_dir=tmp_path / "definitions")
     definitions.save(definition, actor_user_id=OWNER)
+    monkeypatch.setattr(permissions, "_get_db_path", lambda: tmp_path / "permissions.db")
+
+    def set_workspace(allowed):
+        permissions.set_agent_workspace_grant(
+            OWNER, target.workspace_scope, actor_user_id=OWNER, allowed=allowed
+        )
+
+    set_workspace(True)
     retire_at_commit = True
 
     class Journal(AgentRunStore):
@@ -115,9 +124,6 @@ async def test_receiver_acknowledges_committed_admission_before_turn_finishes(
             runs=runs,
             engine=TurnEngine(),
             registry=tools.capability_registry,
-            read_workspaces=lambda owner: (
-                frozenset({target.workspace_scope}) if owner == OWNER else frozenset()
-            ),
             read_permissions=lambda _: frozenset(),
             pipeline=pipeline,
             tools=tools,
@@ -163,6 +169,33 @@ async def test_receiver_acknowledges_committed_admission_before_turn_finishes(
                 due_at=NOW,
             )
         occurrence = _authenticate(request, sender)
+        resolve_credentials = credentials_for_owner.side_effect
+        renewed = False
+
+        def resolve_during_replacement(owner):
+            nonlocal renewed
+            result = resolve_credentials(owner)
+            if not renewed:
+                set_workspace(False)
+                set_workspace(True)
+                renewed = True
+            return result
+
+        retire_at_commit = False
+        with monkeypatch.context() as replaced:
+            replaced.setattr(credentials_for_owner, "side_effect", resolve_during_replacement)
+            assert await receiver.receive(**request) == 403
+        assert renewed
+        assert journal.webhook_occurrence_time(occurrence, actor_user_id=OWNER) is None
+        read.assert_not_called()
+
+        credentials_for_owner.reset_mock()
+        set_workspace(False)
+        assert await receiver.receive(**request) == 403
+        credentials_for_owner.assert_not_called()
+        set_workspace(True)
+
+        retire_at_commit = True
         assert await receiver.receive(**request) == 403
         assert journal.webhook_occurrence_time(occurrence, actor_user_id=OWNER) is None
         read.assert_not_called()
@@ -321,6 +354,31 @@ async def test_receiver_acknowledges_committed_admission_before_turn_finishes(
         with monkeypatch.context() as retired:
             retired.setattr(reopened, "webhook_occurrence_time", pause_after_replay_read)
             assert await receiver.receive(**retry) == 403
+        credentials.reset_mock()
+        assert await receiver.receive(**retry) == 403
+        credentials.assert_not_called()
+
+        legacy = _definition(agent_id="legacy-webhook", retry_policy={"retry_mutations": 1})
+        definitions.save(legacy, actor_user_id=OWNER)
+        legacy_target = AgentConsentTarget(
+            legacy.agent_id, legacy.workspace_scope, definition_revision(legacy)
+        )
+        legacy_grant = replace(
+            rotated_grant,
+            binding_digest=rotated.consent_binding(legacy_target),
+            webhook_registration=WebhookAgentRegistration(rotated, legacy_target),
+        )
+        grants.mutate(OWNER, lambda state: replace(state, grants=(legacy_grant,)))
+        legacy_receiver = PrivateWebhookReceiver(
+            build_runtime(reopened),
+            rotated,
+            legacy_target,
+            current_sender=lambda: rotated,
+            credentials_for_owner=credentials,
+            clock=clock,
+        )
+        assert await legacy_receiver.receive(**retry) == 403
+        credentials.assert_not_called()
         read.assert_called_once()
         write.assert_not_called()
         for private in (sender.sender_id, sender.credential_ref, KEY.hex(), EVENT):

@@ -52,9 +52,11 @@ rex doctor --help
 ```
 
 `rex doctor --diagnose-voice` inventories microphone, speaker and speech-to-text
-availability and suggests a follow-up. Add `--voice-follow-up` to report its
-result. Inventory leaves capture, wake detection, transcription and playback
-untested. Observe them on the intended hardware using the [installed voice
+availability and suggests a follow-up. It checks saved local audio selections
+against the current device list. Without a saved selection, it checks the
+system default for that direction. Add `--voice-follow-up` to report the result.
+Observe capture, wake detection, transcription and playback on the intended
+hardware using the [installed voice
 requirements](architecture/end-user-installation-and-voice-runtime.md).
 
 ## What It Checks

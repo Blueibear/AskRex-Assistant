@@ -588,6 +588,7 @@ def test_forge_offline_read_refuses_changed_input(tmp_path, monkeypatch, change)
     [
         ("standard_library", 0),
         ("absent_manifest", 1),
+        ("unsupported_manifest", 1),
         ("undeclared_import", 1),
         ("bundled_import_present", 0),
         ("bundled_import_missing", 1),
@@ -614,6 +615,15 @@ def test_forge_offline_read_refuses_changed_input(tmp_path, monkeypatch, change)
         ("wheel_directory_limit", 2),
         ("unexpected_wheel", 2),
         ("changed_review", 2),
+        ("matching_examples", 0),
+        ("mismatched_example", 1),
+        ("invalid_example", 1),
+        ("oversized_example", 2),
+        ("changed_input_example", 2),
+        ("changed_output_example", 2),
+        ("rewritten_input_example", 2),
+        ("rewritten_output_example", 2),
+        ("wheel_added_during_example_check", 2),
     ],
 )
 def test_offline_review_of_explicitly_empty_dependency_set(
@@ -622,6 +632,8 @@ def test_offline_review_of_explicitly_empty_dependency_set(
     files = {**package(), "capability.py": b"import re\n" + package()["capability.py"]}
     if variant != "absent_manifest":
         files["requirements.txt"] = b"# No third-party dependencies.\n"
+    if variant == "unsupported_manifest":
+        files["requirements.txt"] = b"fixture_dependency>=1\n"
     if variant == "undeclared_import":
         files["capability.py"] = b"import fixture_external\n"
     bundled_imports = {
@@ -686,6 +698,37 @@ def test_offline_review_of_explicitly_empty_dependency_set(
         files["fixture_bundle/nested/member.py"] = b"value = 1\n"
     if variant == "relative_regular_package_attribute":
         files["fixture_bundle/__init__.py"] = b"package_value = 1\n"
+    example_statuses = {
+        "matching_examples": ("matches", "matches"),
+        "mismatched_example": ("matches", "mismatch"),
+        "invalid_example": ("invalid_document", "matches"),
+        "oversized_example": None,
+        "changed_input_example": None,
+        "changed_output_example": None,
+        "rewritten_input_example": None,
+        "rewritten_output_example": None,
+        "wheel_added_during_example_check": None,
+    }
+    example_args: list[str] = []
+    if variant in example_statuses:
+        files["output.json"] = b'{"type":"object","properties":{"count":{"type":"integer"}}}'
+        input_example = tmp_path / "input-example.json"
+        output_example = tmp_path / "output-example.json"
+        input_example.write_bytes(
+            {
+                "invalid_example": b'{"private-example":}',
+                "oversized_example": b" " * 100_000,
+            }.get(variant, b'{"literal":"private-example"}')
+        )
+        output_example.write_bytes(
+            b'{"count":"private-example"}' if variant == "mismatched_example" else b'{"count":3}'
+        )
+        example_args = [
+            "--input-example",
+            str(input_example),
+            "--output-example",
+            str(output_example),
+        ]
     users = tmp_path / "users"
     store = ForgeCandidateStore(root=users)
     candidate = seal(files)
@@ -705,6 +748,44 @@ def test_offline_review_of_explicitly_empty_dependency_set(
         {"schema_version": 1, "candidate_digest": candidate.digest, "artifacts": {}}
     ).encode()
     document.write_bytes(review + (b" " if variant == "changed_review" else b""))
+    if variant.startswith(("changed_", "rewritten_")) and variant.endswith("_example"):
+        changed = input_example if variant.endswith("input_example") else output_example
+        load_candidate = ForgeCandidateStore.get
+        reads = 0
+
+        def replace_example_on_readback(self, *args, **kwargs):
+            nonlocal reads
+            result = load_candidate(self, *args, **kwargs)
+            reads += 1
+            if reads == 2:
+                if variant.startswith("rewritten_"):
+                    original = changed.stat()
+                    changed.write_bytes(changed.read_bytes().replace(b":", b"!", 1))
+                    os.utime(changed, ns=(original.st_atime_ns, original.st_mtime_ns))
+                else:
+                    changed.write_bytes(b'"private-example"')
+            return result
+
+        monkeypatch.setattr(ForgeCandidateStore, "get", replace_example_on_readback)
+
+    if variant == "wheel_added_during_example_check":
+        current_input = offline_review._current_input
+        output_checks = 0
+
+        def add_wheel_during_final_example_check(path, reviewed):
+            nonlocal output_checks
+            current = current_input(path, reviewed)
+            if path == output_example:
+                output_checks += 1
+                if output_checks == 2:
+                    directory = wheels.stat()
+                    (wheels / "fixture-1-py3-none-any.whl").write_bytes(b"unexpected fixture bytes")
+                    os.utime(
+                        wheels, ns=(directory.st_atime_ns, directory.st_mtime_ns + 2_000_000_000)
+                    )
+            return current
+
+        monkeypatch.setattr(offline_review, "_current_input", add_wheel_during_final_example_check)
 
     code = offline_review.main(
         [
@@ -722,13 +803,32 @@ def test_offline_review_of_explicitly_empty_dependency_set(
             hashlib.sha256(review).hexdigest(),
             "--wheel-dir",
             str(wheels),
+            *example_args,
         ]
     )
-    result = json.loads(capsys.readouterr().out)
+    report = capsys.readouterr().out
+    result = json.loads(report)
     assert code == expected_code
+    assert "private-example" not in report
+    assert "input-example.json" not in report
+    example_status = example_statuses.get(variant)
+    if example_status is None:
+        assert "input_example_status" not in result and "output_example_status" not in result
+    else:
+        assert (result["input_example_status"], result["output_example_status"]) == example_status
     assert ("review_inputs_sha256" in result) == (expected_code == 0)
+    if expected_code != 2:
+        assert result["dependency_manifest_status"] == {
+            "absent_manifest": "manifest_absent",
+            "unsupported_manifest": "unsupported_manifest",
+        }.get(variant, "empty_manifest")
+        assert result["wheel_metadata_status_counts"] == {}
     if variant == "wheel_directory_limit":
         assert result["reason"] == "Forge review wheel directory exceeds its entry limit"
+    if variant.startswith(("changed_", "rewritten_")) and variant.endswith("_example"):
+        assert result["reason"] == "Forge schema example changed during intake"
+    if variant == "wheel_added_during_example_check":
+        assert result["reason"] == "Forge review wheel directory changed during intake"
     if variant in bundled_imports or variant in relative_imports:
         assert result["unmatched_bundled_import_count"] == expected_code
         assert result["unmatched_source_import_count"] == 0
@@ -738,6 +838,109 @@ def test_offline_review_of_explicitly_empty_dependency_set(
         assert result["approved_publishers_closed"] is False
         assert result["status"] == "quarantined"
     assert store.get(candidate.digest, **scope) == candidate
+
+
+@pytest.mark.parametrize(
+    ("changed_input", "reason"),
+    [
+        ("publisher", "Forge publisher evidence changed during intake"),
+        ("wheel", "Forge review wheel changed after readback"),
+        ("input_example", "Forge schema example changed during intake"),
+        ("candidate", "Forge quarantine changed during intake"),
+    ],
+)
+def test_offline_review_refuses_input_changes_during_example_readback(
+    tmp_path, capsys, monkeypatch, changed_input, reason
+):
+    wheel_bytes = wheel_fixture("sample", "1")
+    wheel_digest = hashlib.sha256(wheel_bytes).hexdigest()
+    basename = "sample-1-py3-none-any.whl"
+    candidate = seal(
+        {**package(), "requirements.txt": f"sample==1 --hash=sha256:{wheel_digest}\n".encode()}
+    )
+    users = tmp_path / "users"
+    store = ForgeCandidateStore(root=users)
+    scope = {"actor_user_id": candidate.owner_user_id, "workspace_scope": candidate.workspace_scope}
+    store.save(candidate, **scope)
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    wheel = wheels / basename
+    wheel.write_bytes(wheel_bytes)
+    publisher = tmp_path / "review.json"
+    publisher_bytes = json.dumps(
+        {
+            "schema_version": 1,
+            "candidate_digest": candidate.digest,
+            "artifacts": {
+                "sample": {
+                    "publisher": "Fixture Publisher",
+                    "filename": basename,
+                    "sha256": wheel_digest,
+                }
+            },
+        }
+    ).encode()
+    publisher.write_bytes(publisher_bytes)
+    input_example = tmp_path / "input.json"
+    output_example = tmp_path / "output.json"
+    input_example.write_bytes(b"{}")
+    output_example.write_bytes(b"{}")
+    read_input = offline_review._read_input
+    output_reads = 0
+
+    def change_during_final_example_read(path, *args, **kwargs):
+        nonlocal output_reads
+        result = read_input(path, *args, **kwargs)
+        if path == output_example:
+            output_reads += 1
+            if output_reads == 2:
+                if changed_input == "candidate":
+                    store._path(
+                        candidate.owner_user_id, candidate.workspace_scope, candidate.digest
+                    ).unlink()
+                else:
+                    changed = {
+                        "publisher": publisher,
+                        "wheel": wheel,
+                        "input_example": input_example,
+                    }[changed_input]
+                    original = changed.stat()
+                    changed.write_bytes(changed.read_bytes() + b" ")
+                    os.utime(
+                        changed, ns=(original.st_atime_ns, original.st_mtime_ns + 2_000_000_000)
+                    )
+        return result
+
+    monkeypatch.setattr(offline_review, "_read_input", change_during_final_example_read)
+    code = offline_review.main(
+        [
+            "--users-dir",
+            str(users),
+            "--owner",
+            candidate.owner_user_id,
+            "--workspace",
+            candidate.workspace_scope,
+            "--candidate",
+            candidate.digest,
+            "--publisher-review",
+            str(publisher),
+            "--publisher-pin",
+            hashlib.sha256(publisher_bytes).hexdigest(),
+            "--wheel-dir",
+            str(wheels),
+            "--input-example",
+            str(input_example),
+            "--output-example",
+            str(output_example),
+        ]
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert output_reads == 2
+    assert code == 2
+    assert result == {"status": "review_unavailable", "reason": reason}
+    assert store.get(candidate.digest, **scope) == (
+        None if changed_input == "candidate" else candidate
+    )
 
 
 def test_forge_offline_review_checks_local_inputs_against_the_sealed_candidate(
@@ -819,7 +1022,7 @@ def test_forge_offline_review_checks_local_inputs_against_the_sealed_candidate(
 
     def capture_review(args):
         checked = run_review(args)
-        _, _, _, inputs = checked
+        _, _, _, inputs, _, _ = checked
         snapshots.append(inputs)
         return checked
 
@@ -878,6 +1081,28 @@ def test_forge_offline_review_checks_local_inputs_against_the_sealed_candidate(
     assert code == 1
     assert result["windows_handoff_status"] == "unverified"
     assert result["status"] == "quarantined"
+
+    handoff_changes = (
+        (document, original + b" ", original, "publisher evidence changed"),
+        (wheel_path, wheel[:-1] + bytes((wheel[-1] ^ 1,)), wheel, "wheel bytes changed"),
+        (wheels / "extra-1-py3-none-any.whl", b"unreviewed bytes", None, "unexpected wheel"),
+    )
+    for path, changed_bytes, original_bytes, reason in handoff_changes:
+
+        def change_after_handoff(*args, target=path, data=changed_bytes, **kwargs):
+            verify_handoff(*args, **kwargs)
+            target.write_bytes(data)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(offline_review, "verify_windows_review_handoff", change_after_handoff)
+            code, result = review(check_handoff=True)
+        if original_bytes is None:
+            path.unlink()
+        else:
+            path.write_bytes(original_bytes)
+        assert code == 2 and reason in result["reason"]
+        assert "windows_handoff_status" not in result
+        assert "review_inputs_sha256" not in result
 
     for changed in (
         replace(snapshot, candidate_files=candidate.files[:-1]),
@@ -1005,6 +1230,22 @@ def test_forge_offline_review_checks_local_inputs_against_the_sealed_candidate(
     code, result = quarantine_result
     assert code == 2 and "quarantine changed" in result["reason"]
 
+    def retire_quarantine_during_handoff(*args, **kwargs):
+        verify_handoff(*args, **kwargs)
+        record.unlink()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            offline_review, "verify_windows_review_handoff", retire_quarantine_during_handoff
+        )
+        code, result = review(check_handoff=True)
+    record.write_bytes(record_bytes)
+    assert code == 2
+    assert result == {
+        "status": "review_unavailable",
+        "reason": "Forge quarantine changed during handoff",
+    }
+
     wheel_path.write_bytes(alternative)
 
     def unexpected_archive_review(*args, **kwargs):
@@ -1105,6 +1346,8 @@ def test_forge_offline_review_checks_local_inputs_against_the_sealed_candidate(
         ("invalid wheel syntax", False),
         ("invalid wheel scope", False),
         ("invalid wheel encoding", False),
+        ("incompatible wheel Python", False),
+        ("unsealed wheel requirement", False),
         ("capability.py", True),
     ],
 )
@@ -1117,9 +1360,14 @@ def test_offline_review_distinguishes_candidate_failures_from_valid_wheels(
         "invalid wheel encoding": b"# coding: latin-1\n",
     }
     invalid_wheel_source = invalid_file in invalid_wheel_sources
+    wheel_headers = {
+        "incompatible wheel Python": "Requires-Python: >=4.0\n",
+        "unsealed wheel requirement": "Requires-Dist: fixture-missing\n",
+    }
     wheel = wheel_fixture(
         "sample",
         "1",
+        headers=wheel_headers.get(invalid_file, ""),
         extra_files={
             "bundle/present.py": invalid_wheel_sources.get(invalid_file, b""),
             "bundle/nested/present.py": b"",
@@ -1142,7 +1390,7 @@ def test_offline_review_distinguishes_candidate_failures_from_valid_wheels(
     unresolved_import = invalid_file in bad_imports
     if unresolved_import:
         files["capability.py"] = bad_imports[invalid_file]
-    elif not invalid_wheel_source:
+    elif not invalid_wheel_source and invalid_file not in wheel_headers:
         files[invalid_file] = {
             "capability.py": b"def incomplete(",
             "input.json": b'{"type":"array"}',
@@ -1214,11 +1462,21 @@ def test_offline_review_distinguishes_candidate_failures_from_valid_wheels(
         assert "review_inputs_sha256" not in result
         assert result["status"] == "quarantined"
         assert result["candidate_digest"] == candidate.digest
-        assert result["approved_publishers_closed"] is (not invalid_wheel_source)
+        assert result["dependency_manifest_status"] == "pinned_hashes"
+        metadata_status = (
+            "invalid_wheel_source"
+            if invalid_wheel_source
+            else {
+                "incompatible wheel Python": "python_incompatible",
+                "unsealed wheel requirement": "unsealed_requirements",
+            }.get(invalid_file, "requirements_sealed")
+        )
+        assert result["wheel_metadata_status_counts"] == {metadata_status: 1}
+        assert result["approved_publishers_closed"] is (metadata_status == "requirements_sealed")
         assert result["unmatched_source_import_count"] == int(unresolved_import)
         assert result["source_status"] == (
             "parsed"
-            if unresolved_import or invalid_wheel_source
+            if unresolved_import or invalid_wheel_source or invalid_file in wheel_headers
             else {
                 "capability.py": "invalid_source",
                 "input.json": "parsed",

@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from rex.file_transactions import (
     atomic_write_text,
@@ -22,6 +23,12 @@ from rex.runtime_paths import users_data_dir as canonical_users_data_dir
 from .definition import AgentDefinition, AgentDefinitionValidationError, _require_identifier
 from .lifecycle import AgentLifecycle, transition
 
+if TYPE_CHECKING:
+    from rex.procedural_memory import ProcedureRecord
+
+
+ACTIVE_PROCEDURE_REVIEW = "active_procedure_review"
+
 
 def _encode_definition(definition: AgentDefinition) -> str:
     return definition.to_json() + "\n"
@@ -32,11 +39,44 @@ def definition_revision(definition: AgentDefinition) -> str:
     return sha256(_encode_definition(definition).encode("utf-8")).hexdigest()
 
 
-def activation_review_digest(revision: str, workspace_revision: str) -> str:
-    """Bind a desktop activation review to the definition and its workspace grant."""
-    return sha256(
-        f"rex.agent.activation/1:{revision}:{workspace_revision}".encode("ascii")
-    ).hexdigest()
+def activation_review_digest(
+    revision: str, workspace_revision: str, procedures: tuple[ProcedureRecord, ...] = ()
+) -> str:
+    """Bind confirmation to the definition, workspace grant and exact linked records."""
+    if not procedures:
+        evidence = f"rex.agent.activation/1:{revision}:{workspace_revision}"
+        return sha256(evidence.encode("utf-8")).hexdigest()
+    return _procedure_review_digest(
+        "rex.agent.activation/2", revision, workspace_revision, procedures
+    )
+
+
+def approval_review_digest(
+    revision: str, workspace_revision: str, procedures: tuple[ProcedureRecord, ...]
+) -> str:
+    """Bind Approve or Reapprove to the exact reviewed private records."""
+    return _procedure_review_digest(
+        "rex.agent.approval/1", revision, workspace_revision, procedures
+    )
+
+
+def _procedure_review_digest(
+    domain: str, revision: str, workspace_revision: str, procedures: tuple[ProcedureRecord, ...]
+) -> str:
+    evidence = json.dumps(
+        [domain, revision, workspace_revision, [record.model_dump_json() for record in procedures]],
+        separators=(",", ":"),
+    )
+    return sha256(evidence.encode("utf-8")).hexdigest()
+
+
+def procedure_context_revision(procedures: tuple[ProcedureRecord, ...]) -> str:
+    """Identify the exact linked context records reviewed for an active definition."""
+    evidence = json.dumps(
+        ["rex.agent.procedure-context/1", [record.model_dump_json() for record in procedures]],
+        separators=(",", ":"),
+    )
+    return sha256(evidence.encode("utf-8")).hexdigest()
 
 
 def _file_revision(path: Path) -> tuple[int, int, int, int, int]:
@@ -229,12 +269,17 @@ class AgentDefinitionStore:
         expected_status: AgentLifecycle,
         target_status: AgentLifecycle,
         new_approval: bool = False,
+        reviewed_procedure_revision: str | None = None,
     ) -> AgentDefinition:
         if draft.lifecycle_status is not expected_status:
             raise AgentDraftConflictError("agent draft lifecycle changed")
+        provenance = draft.provenance
+        if reviewed_procedure_revision is not None:
+            provenance = {**provenance, ACTIVE_PROCEDURE_REVIEW: reviewed_procedure_revision}
         return self._save(
             replace(
                 draft,
+                provenance=provenance,
                 lifecycle_status=transition(
                     draft.lifecycle_status, target_status, new_approval=new_approval
                 ),
@@ -255,6 +300,7 @@ class AgentDefinitionStore:
         confirmed_revision: str,
         authorize: Callable[[], bool],
         ready_to_activate: Callable[[AgentDefinition], bool],
+        reviewed_procedures: tuple[ProcedureRecord, ...] = (),
     ) -> AgentDefinition:
         """Activate or resume the exact revision confirmed by trusted Core ingress."""
         source = draft.lifecycle_status
@@ -269,6 +315,9 @@ class AgentDefinitionStore:
             references_resolve=ready_to_activate,
             expected_status=source,
             target_status=AgentLifecycle.ACTIVE,
+            reviewed_procedure_revision=(
+                procedure_context_revision(reviewed_procedures) if reviewed_procedures else None
+            ),
         )
 
     def restrict_definition(
@@ -404,8 +453,8 @@ class AgentDefinitionStore:
         expected_revision: str,
         authorize: Callable[[], bool],
         revision_of: Callable[[AgentDefinition], str] = definition_revision,
-    ) -> None:
-        """Check a monitor binding across live authority reads and atomic saves."""
+    ) -> AgentDefinition:
+        """Return the active definition after checking the exact monitor binding."""
         owner = validate_user_id(actor_user_id)
         path = self.path_for(owner, agent_id)
 
@@ -440,6 +489,7 @@ class AgentDefinitionStore:
             raise AgentStoreCorruptRecordError(
                 "agent monitor definition could not be checked"
             ) from None
+        return current
 
     def _save(
         self,

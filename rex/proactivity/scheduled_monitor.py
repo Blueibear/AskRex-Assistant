@@ -16,6 +16,7 @@ from typing import Generic, TypeVar
 
 from rex.agents.definition import AgentDefinition
 from rex.agents.lifecycle import AgentLifecycle
+from rex.agents.policy import supports_agent_execution_policy
 from rex.agents.run import (
     AgentOccurrenceClaimed,
     AgentRun,
@@ -82,8 +83,11 @@ def monitor_registration_binding(definition: AgentDefinition) -> AgentMonitorBin
 def owner_monitor_is_available(binding: AgentMonitorBinding) -> bool:
     """Read current registration eligibility for an already owner-scoped Tasks row."""
     owner = binding.owner_user_id
-    authority = UnattendedAuthority()
-    _, ticket = authority.admit(owner, UnattendedKind.MONITOR, "schedule")
+    try:
+        authority = UnattendedAuthority()
+        _, ticket = authority.admit(owner, UnattendedKind.MONITOR, "schedule")
+    except (OSError, sqlite3.Error, ValueError):
+        return False
     if ticket is None:
         return False
 
@@ -110,6 +114,7 @@ def owner_monitor_is_available(binding: AgentMonitorBinding) -> bool:
             definition is None
             or definition.lifecycle_status is not AgentLifecycle.ACTIVE
             or monitor_registration_binding(definition) != binding
+            or not supports_agent_execution_policy(definition)
         ):
             return False
         definitions.require_current_definition(
@@ -130,7 +135,7 @@ def set_owner_monitor_inbox_consent(
     confirmed_digest: str,
     allowed: bool,
     visit_open: Callable[[], bool],
-    read_workspaces: Callable[[str], frozenset[str]] = read_agent_workspace_grants,
+    read_workspaces: Callable[[str], frozenset[str]] | None = None,
 ) -> datetime | None:
     """Apply trusted owner confirmation for an exact Inbox destination and schedule."""
     owner = validate_user_id(actor_user_id)
@@ -156,15 +161,28 @@ def set_owner_monitor_inbox_consent(
         if not consent_is_current():
             raise PermissionError("monitor Inbox confirmation is no longer current")
 
+    admitted_revision = None
+    if allowed and read_workspaces is None:
+        require_current_consent()
+        admitted_revision = read_agent_workspace_grant_revision(owner, binding.workspace_scope)
+        if admitted_revision is None:
+            raise PermissionError("current monitor workspace required")
+
     def definition_access_is_current() -> bool:
         if not consent_is_current():
             return False
-        workspaces = read_workspaces(owner)
-        return (
-            isinstance(workspaces, frozenset)
-            and binding.workspace_scope in workspaces
-            and consent_is_current()
-        )
+        if read_workspaces is None:
+            workspace_is_current = (
+                admitted_revision is not None
+                and read_agent_workspace_grant_revision(owner, binding.workspace_scope)
+                == admitted_revision
+            )
+        else:
+            workspaces = read_workspaces(owner)
+            workspace_is_current = (
+                isinstance(workspaces, frozenset) and binding.workspace_scope in workspaces
+            )
+        return workspace_is_current and consent_is_current()
 
     def require_definition_access() -> None:
         if not definition_access_is_current():
@@ -184,6 +202,8 @@ def set_owner_monitor_inbox_consent(
             or monitor_registration_binding(definition) != binding
         ):
             raise PermissionError("current active monitor definition required")
+        if not supports_agent_execution_policy(definition):
+            raise PermissionError("scheduled monitor execution policy is unsupported")
         try:
             definitions.require_current_definition(
                 definition, actor_user_id=owner, authorize=definition_access_is_current
@@ -256,6 +276,8 @@ def register_owner_monitor(
         or (expected_workspace is not None and definition.workspace_scope != expected_workspace)
     ):
         raise PermissionError("current agent, workspace and monitoring authority required")
+    if not supports_agent_execution_policy(definition):
+        raise PermissionError("agent execution policy is unsupported for scheduling")
 
     def can_register() -> bool:
         scope = definition.workspace_scope
@@ -332,6 +354,13 @@ class OwnerAgentMonitors(Generic[T]):
         )
         self._inbox_runs = inbox_runs
 
+    def _resident_workspace_revision(self, owner: str, scope: str) -> str | None:
+        if self._read_workspace_revision is not None:
+            return self._read_workspace_revision(owner, scope)
+        # Membership-only readers are supplied by isolated callers.
+        workspaces = self._read_workspaces(owner)
+        return "membership" if isinstance(workspaces, frozenset) and scope in workspaces else None
+
     def register(self, *, actor_user_id: str, agent_id: str, interval_seconds: int) -> ScheduledJob:
         """Accept an explicit request from a trusted local owner adapter."""
         return register_owner_monitor(
@@ -406,7 +435,7 @@ class OwnerAgentMonitors(Generic[T]):
 
             def require_recovery_access() -> None:
                 try:
-                    self._definitions.require_active_revision(
+                    definition = self._definitions.require_active_revision(
                         binding.agent_id,
                         actor_user_id=owner,
                         workspace_scope=binding.workspace_scope,
@@ -418,6 +447,10 @@ class OwnerAgentMonitors(Generic[T]):
                     raise AgentMonitorGrantDenied(
                         "Scheduled monitor recovery authority changed"
                     ) from None
+                if not supports_agent_execution_policy(definition):
+                    raise AgentMonitorGrantDenied(
+                        "Scheduled monitor execution policy is unsupported"
+                    )
 
             ticket = None
             digest = self._scheduler.monitor_inbox_revision(job)
@@ -441,21 +474,23 @@ class OwnerAgentMonitors(Generic[T]):
                         self._scheduler.resident_occurrence_is_current(job)
                     )
 
-                def delivery_allowed() -> bool:
+                def consent_current() -> bool:
                     return (
                         ticket is not None
-                        and self._authority.check(owner, UnattendedKind.MONITOR, "schedule").allowed
+                        and self._authority.recheck(monitoring_ticket).allowed
                         and self._authority.recheck(ticket).allowed
-                        and schedule_current()
                     )
 
                 def has_current_access() -> bool:
-                    # The registration lookup can wait after the first workspace check.
+                    # Check access again after the registration lookup and consent again
+                    # after the last workspace read, which can wait for a writer.
                     return (
-                        delivery_allowed()
+                        consent_current()
+                        and schedule_current()
                         and workspace_allowed()
-                        and delivery_allowed()
+                        and schedule_current()
                         and workspace_allowed()
+                        and consent_current()
                     )
 
                 def require_current_access() -> None:
@@ -497,6 +532,8 @@ class OwnerAgentMonitors(Generic[T]):
                 workspace_scope=binding.workspace_scope,
                 check_schedule=check_schedule,
                 require_recovery_access=require_recovery_access,
+                monitoring_ticket=monitoring_ticket,
+                expected_workspace_revision=admitted_revision,
                 clock=self._scheduler.monitor_clock,
                 observe_result=observe_result,
             )(job)
@@ -510,7 +547,7 @@ class OwnerAgentMonitors(Generic[T]):
                 self._inbox_runs,
                 self._definitions,
                 self._authority,
-                read_workspaces=self._read_workspaces,
+                read_workspace_revision=self._resident_workspace_revision,
                 is_stopping=lambda: stopping is not None and stopping.is_set(),
             )
             install_resident_home_light_monitor(
@@ -520,7 +557,7 @@ class OwnerAgentMonitors(Generic[T]):
                 self._inbox_runs,
                 self._definitions,
                 self._authority,
-                read_workspaces=self._read_workspaces,
+                read_workspace_revision=self._resident_workspace_revision,
                 is_stopping=lambda: stopping is not None and stopping.is_set(),
             )
             install_resident_repository_monitor(
@@ -529,7 +566,7 @@ class OwnerAgentMonitors(Generic[T]):
                 self._runtime,
                 self._definitions,
                 self._authority,
-                read_workspaces=self._read_workspaces,
+                read_workspace_revision=self._resident_workspace_revision,
                 is_stopping=lambda: stopping is not None and stopping.is_set(),
             )
             install_resident_timer_monitor(
@@ -539,7 +576,7 @@ class OwnerAgentMonitors(Generic[T]):
                 self._inbox_runs,
                 self._definitions,
                 self._authority,
-                read_workspaces=self._read_workspaces,
+                read_workspace_revision=self._resident_workspace_revision,
                 is_stopping=lambda: stopping is not None and stopping.is_set(),
             )
             install_resident_file_monitor(
@@ -548,7 +585,7 @@ class OwnerAgentMonitors(Generic[T]):
                 self._runtime,
                 self._definitions,
                 self._authority,
-                read_workspaces=self._read_workspaces,
+                read_workspace_revision=self._resident_workspace_revision,
                 is_stopping=lambda: stopping is not None and stopping.is_set(),
             )
 
@@ -582,25 +619,40 @@ class OwnerAgentMonitors(Generic[T]):
         if not candidates:
             return
 
+        read_revision = self._read_workspace_revision
+
+        def workspace_current() -> bool:
+            if read_revision is not None:
+                return read_revision(owner, target.workspace_scope) == workspace_revision
+            return target.workspace_scope in self._read_workspaces(owner)
+
         def access_current() -> bool:
             return (
                 source_is_current()
                 and self._authority.admit_calendar_agent(monitor) == approval
-                and target.workspace_scope in self._read_workspaces(owner)
+                and workspace_current()
                 and self._authority.admit_calendar_agent(monitor) == approval
                 and source_is_current()
+                and (read_revision is None or workspace_current())
             )
 
         def require_current_access() -> None:
-            self._definitions.require_active_revision(
+            definition = self._definitions.require_active_revision(
                 target.agent_id,
                 actor_user_id=owner,
                 workspace_scope=target.workspace_scope,
                 expected_revision=target.definition_digest,
                 authorize=access_current,
             )
+            if not supports_agent_execution_policy(definition):
+                raise PermissionError("Calendar agent execution policy is unsupported")
 
         try:
+            workspace_revision = (
+                read_revision(owner, target.workspace_scope) if read_revision is not None else None
+            )
+            if read_revision is not None and workspace_revision is None:
+                return
             self._runtime.reconcile_interrupted(
                 owner,
                 workspace_scope=target.workspace_scope,
@@ -636,6 +688,7 @@ class OwnerAgentMonitors(Generic[T]):
             approval=approval,
             occurrence=occurrence,
             source_is_current=source_is_current,
+            expected_workspace_revision=workspace_revision,
         )
         try:
             future = asyncio.run_coroutine_threadsafe(work, core_loop)
@@ -673,6 +726,8 @@ class ScheduledAgentMonitor(Generic[T]):
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         check_schedule: Callable[[AgentDefinition], bool] | None = None,
         require_recovery_access: Callable[[], None] | None = None,
+        monitoring_ticket: UnattendedTicket | None = None,
+        expected_workspace_revision: str | None = None,
         observe_result: Callable[[AgentRun], None] | None = None,
     ) -> None:
         self._runtime = runtime
@@ -684,6 +739,8 @@ class ScheduledAgentMonitor(Generic[T]):
         self._clock = clock
         self._check_schedule = check_schedule
         self._require_recovery_access = require_recovery_access
+        self._monitoring_ticket = monitoring_ticket
+        self._expected_workspace_revision = expected_workspace_revision
         self._observe_result = observe_result
         self._reconciled = False
         self._reconcile_guard = threading.Lock()
@@ -754,6 +811,8 @@ class ScheduledAgentMonitor(Generic[T]):
             trigger_id=self._job_id,
             due_at=due_at,
             check_schedule=self._check_schedule,
+            monitoring_ticket=self._monitoring_ticket,
+            expected_workspace_revision=self._expected_workspace_revision,
         )
         try:
             future = asyncio.run_coroutine_threadsafe(work, self._loop)

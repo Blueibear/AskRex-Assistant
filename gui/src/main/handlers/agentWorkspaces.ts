@@ -469,7 +469,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
   let mcpDrafts: {
     scope: string; workspaceRevision: string; ids: Set<string>; revisions: Map<string, string>
   } | undefined
-  let mcpListRead: AbortController | undefined
+  let mcpInventoryRequest: { requestId: number; controller: AbortController } | undefined
   let mcpOperation: { requestId: number; cancel: () => void } | undefined
   let cancelDraftConfirmation: (() => void) | undefined
   let cancelDraftRequest: (() => void) | undefined
@@ -485,7 +485,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
   const endMcpVisit = (): void => {
     mcpVisit += 1
     mcpDrafts = undefined
-    mcpListRead?.abort()
+    mcpInventoryRequest?.controller.abort()
+    mcpInventoryRequest = undefined
     mcpOperation?.cancel()
   }
   const endFocusedReads = (): void => {
@@ -1630,8 +1631,9 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
         return unavailable
       }
       const approving = operation === 'approve' || reapproving
-      const { workspaceGrantRevision } = preview
-      if (approving && !isWorkspaceGrantRevision(workspaceGrantRevision)) return unavailable
+      const { approvalDigest, workspaceGrantRevision } = preview
+      if (approving && (!isWorkspaceGrantRevision(workspaceGrantRevision) ||
+        typeof approvalDigest !== 'string' || !isRevision(approvalDigest))) return unavailable
       const name = draft.name
       let automationNotice = ''
       const lifecycle = preview.lifecycle
@@ -1660,7 +1662,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       if (response !== 1 || !current()) return { status: 'cancelled' }
       const payload = {
         action: confirmation.action, ...target, ...(restriction ? { restriction } : {}),
-        ...(approving ? { workspace_grant_revision: workspaceGrantRevision } : {}),
+        ...(approving ? { workspace_grant_revision: workspaceGrantRevision, confirmed_approval: approvalDigest } : {}),
         ...((activating || resuming) ? { confirmed_activation: activationDigest } : {})
       }
       const { status, draft: saved, lifecycle: savedLifecycle } =
@@ -2064,12 +2066,15 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       return { status: 'unavailable' }
     })
   })
-  ipcMain.handle(listMcpDraftsChannel, async (event, scope: unknown): Promise<McpDraftsResult> => {
-    if (!currentSender(event) || !window.isFocused() || !isScope(scope)) return { status: 'unavailable' }
+  ipcMain.handle(listMcpDraftsChannel, async (event, scope: unknown, requestId: unknown): Promise<McpDraftsResult> => {
+    if (!currentSender(event) || !window.isFocused() || !isScope(scope) ||
+      typeof requestId !== 'number' || !Number.isSafeInteger(requestId) || requestId < 1 ||
+      mcpInventoryRequest?.requestId === requestId) return { status: 'unavailable' }
     endMcpVisit()
     const origin = mcpVisit
     const controller = new AbortController()
-    mcpListRead = controller
+    const request = { requestId, controller }
+    mcpInventoryRequest = request
     try {
       const { status, drafts, workspaceRevision } = await new Promise<Record<string, unknown>>((resolve) => {
         const child = execFile(
@@ -2115,7 +2120,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     } catch {
       return { status: 'unavailable' }
     } finally {
-      if (mcpListRead === controller) mcpListRead = undefined
+      if (mcpInventoryRequest === request && !mcpDrafts) mcpInventoryRequest = undefined
     }
   })
   ipcMain.handle(reviewMcpCatalogChannel, async (event, scope: unknown, serverId: unknown,
@@ -2235,7 +2240,12 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
   ipcMain.handle(createMcpDraftChannel, (event, scope, serverId, listedVisit, requestId, endpoint) =>
     saveMcpDraft(event, scope, serverId, listedVisit, requestId, endpoint, true))
   ipcMain.handle(cancelMcpDraftOperationChannel, (event, requestId: unknown) => {
-    if (currentSender(event) && mcpOperation?.requestId === requestId) mcpOperation?.cancel()
+    if (!currentSender(event)) return
+    if (mcpInventoryRequest && mcpInventoryRequest.requestId === requestId) {
+      endMcpVisit()
+    } else if (mcpOperation?.requestId === requestId) {
+      mcpOperation?.cancel()
+    }
   })
   async function noteRequest(
     event: IpcMainInvokeEvent,

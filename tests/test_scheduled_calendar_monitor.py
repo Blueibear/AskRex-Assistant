@@ -523,6 +523,8 @@ def test_resident_calendar_runs_only_the_preset_poll_and_preserves_its_schedule(
         "recovery_lock",
         "definition_during_recovery",
         "claim_lookup",
+        "workspace_renewed_before_admission",
+        "unsupported_policy",
     ],
 )
 def test_resident_calendar_dispatch_replay_and_retirement(
@@ -530,6 +532,7 @@ def test_resident_calendar_dispatch_replay_and_retirement(
 ):
     from pathlib import Path
 
+    from rex import permissions
     from rex.agents.lifecycle import AgentLifecycle
     from rex.agents.run import AgentRunStore
     from rex.agents.runtime import AgentRuntime
@@ -556,7 +559,13 @@ def test_resident_calendar_dispatch_replay_and_retirement(
     read_ticket = _grant(authority, "monitor")
     paths = tmp_path / "agents"
     definitions = AgentDefinitionStore(users_data_dir=paths)
-    definition = definitions.save(_definition(owner_user_id="alice"), actor_user_id="alice")
+    definition = definitions.save(
+        _definition(
+            owner_user_id="alice",
+            audit_policy={"custom": True} if retire == "unsupported_policy" else {},
+        ),
+        actor_user_id="alice",
+    )
     target = CalendarAgentTarget(
         definition.agent_id, definition.workspace_scope, definition_revision(definition)
     )
@@ -576,6 +585,16 @@ def test_resident_calendar_dispatch_replay_and_retirement(
     lookups = []
     recovery_reads = []
     pause_during_workspace_check = False
+    workspace_renewed = False
+
+    def set_workspace(allowed):
+        permissions.set_agent_workspace_grant(
+            "alice", target.workspace_scope, actor_user_id="alice", allowed=allowed
+        )
+
+    if retire == "workspace_renewed_before_admission":
+        monkeypatch.setattr(permissions, "_get_db_path", lambda: tmp_path / "users.db")
+        set_workspace(True)
 
     def revoke_monitor():
         assert authority.revoke(
@@ -586,14 +605,14 @@ def test_resident_calendar_dispatch_replay_and_retirement(
         @contextmanager
         def _connect(self, owner, **kwargs):
             with super()._connect(owner, **kwargs) as db:
-                if retire in {"recovery_lock", "definition_during_recovery"}:
+                if retire in {"recovery_lock", "definition_during_recovery", "unsupported_policy"}:
 
                     def trace(statement):
                         nonlocal pause_during_workspace_check
                         if statement == "BEGIN IMMEDIATE":
                             if retire == "recovery_lock":
                                 revoke_monitor()
-                            else:
+                            elif retire == "definition_during_recovery":
                                 pause_during_workspace_check = True
                         if "SELECT run_id, holder_id FROM agent_runs" in statement:
                             recovery_reads.append(statement)
@@ -622,16 +641,33 @@ def test_resident_calendar_dispatch_replay_and_retirement(
                     )
                 return frozenset({target.workspace_scope})
 
+            workspace_options = (
+                {}
+                if retire == "workspace_renewed_before_admission"
+                else {"read_workspaces": read_workspaces}
+            )
             runtime = AgentRuntime(
                 definitions=definitions,
                 runs=runs,
                 engine=TurnEngine(),
                 registry=ToolRegistry().capability_registry,
-                read_workspaces=read_workspaces,
                 read_permissions=lambda _owner: frozenset(),
                 pipeline=pipeline,
                 unattended_authority=authority,
+                **workspace_options,
             )
+            if retire == "workspace_renewed_before_admission":
+                invoke = runtime.invoke_calendar_monitor
+
+                async def renew_then_invoke(*args, **kwargs):
+                    nonlocal workspace_renewed
+                    if not workspace_renewed:
+                        set_workspace(False)
+                        set_workspace(True)
+                        workspace_renewed = True
+                    return await invoke(*args, **kwargs)
+
+                monkeypatch.setattr(runtime, "invoke_calendar_monitor", renew_then_invoke)
             if retire == "recovery":
                 reconcile = runtime.reconcile_interrupted
 
@@ -653,7 +689,7 @@ def test_resident_calendar_dispatch_replay_and_retirement(
 
                 monkeypatch.setattr(runtime, "monitor_was_claimed", lookup)
             monitors = OwnerAgentMonitors(
-                scheduler, runtime, definitions, authority, read_workspaces=read_workspaces
+                scheduler, runtime, definitions, authority, **workspace_options
             )
             on_events = partial(monitors.run_calendar_events, asyncio.get_running_loop())
 
@@ -674,7 +710,11 @@ def test_resident_calendar_dispatch_replay_and_retirement(
             scheduler = open_poll(runs)
             now += timedelta(minutes=5)
             await asyncio.to_thread(scheduler.run_due_jobs, owner_automation_only=True)
-        if retire in {None, "resume"}:
+            if retire == "workspace_renewed_before_admission":
+                assert workspace_renewed and executed == []
+                with runs._connect("alice") as db:
+                    assert db.execute("SELECT 1 FROM agent_monitor_occurrences").fetchall() == []
+        if retire in {None, "resume", "workspace_renewed_before_admission"}:
             with closing(AgentRunStore(root=paths)) as restarted:
                 scheduler = open_poll(restarted)
                 if retire == "resume":
@@ -690,9 +730,13 @@ def test_resident_calendar_dispatch_replay_and_retirement(
                 assert due_at == "2030-01-05T12:00:00+00:00"
 
     asyncio.run(run())
-    assert executed == ([("alice", target.agent_id)] if retire in {None, "resume"} else [])
+    assert executed == (
+        [("alice", target.agent_id)]
+        if retire in {None, "resume", "workspace_renewed_before_admission"}
+        else []
+    )
     assert len(lookups) == (1 if retire == "claim_lookup" else 0)
-    if retire in {"recovery_lock", "definition_during_recovery"}:
+    if retire in {"recovery_lock", "definition_during_recovery", "unsupported_policy"}:
         assert not recovery_reads
     assert inbox("alice").get_unread() == []
 
@@ -713,6 +757,8 @@ def test_resident_calendar_dispatch_replay_and_retirement(
         "expiry",
         "quiet-hours-during-review",
         "opt-out-during-review",
+        "shutdown-during-registration-read",
+        "shutdown-during-source-read",
     ],
 )
 def test_resident_calendar_reuses_one_authorized_read_for_passive_overlap_review(
@@ -731,6 +777,7 @@ def test_resident_calendar_reuses_one_authorized_read_for_passive_overlap_review
     authority, raw, inbox = calendar_monitor_setup
     now = datetime(2030, 1, 5, 11, 55, tzinfo=UTC)
     quiet = False
+    stopping = False
 
     class Clock(datetime):
         @classmethod
@@ -788,7 +835,7 @@ def test_resident_calendar_reuses_one_authorized_read_for_passive_overlap_review
 
     scheduler = Scheduler(tmp_path / "scheduler.json", now_func=lambda: now)
     calendar_monitor.install_resident_calendar_monitor(
-        scheduler, is_stopping=lambda: False, record_review=assistant.record_calendar_review
+        scheduler, is_stopping=lambda: stopping, record_review=assistant.record_calendar_review
     )
     now += timedelta(minutes=5)
     assert scheduler.run_due_jobs(owner_automation_only=True) == [CALENDAR_MONITOR_JOB_ID]
@@ -821,6 +868,31 @@ def test_resident_calendar_reuses_one_authorized_read_for_passive_overlap_review
         )
     elif retire == "revoke":
         authority.revoke(owner_user_id="alice", actor_user_id="alice", grant_id=monitor.grant_id)
+    elif retire in {"shutdown-during-registration-read", "shutdown-during-source-read"}:
+
+        def stop_after_read(read):
+            def read_then_stop(*args):
+                nonlocal stopping
+                result = read(*args)
+                stopping = True
+                return result
+
+            return read_then_stop
+
+        if retire == "shutdown-during-registration-read":
+            monkeypatch.setattr(
+                scheduler,
+                "resident_registration_is_current",
+                stop_after_read(scheduler.resident_registration_is_current),
+            )
+        else:
+            monkeypatch.setattr(
+                CalendarAccountResolver,
+                "load",
+                staticmethod(stop_after_read(CalendarAccountResolver.load)),
+            )
+        read_consent = Mock(wraps=authority.recheck)
+        monkeypatch.setattr(authority, "recheck", read_consent)
     elif retire.endswith("-during-review"):
         read_policy = policy.context_eligible_policy
 
@@ -842,6 +914,9 @@ def test_resident_calendar_reuses_one_authorized_read_for_passive_overlap_review
             feed.write_text(original, encoding="utf-8")
             assert scheduler.run_due_jobs(owner_automation_only=True) == [CALENDAR_MONITOR_JOB_ID]
     assert assistant.review_deferred_contextual_suggestions("alice") == ()
+    if retire.startswith("shutdown-during-"):
+        assert stopping
+        read_consent.assert_not_called()
     restored = {"source-reenabled", "pause-resume", "replace-job"}
     if retire in restored:
         now += timedelta(minutes=5)

@@ -81,7 +81,11 @@ def install_resident_calendar_monitor(
             return is_stopping() or scheduler.get_job(occurrence.job_id) != occurrence
 
         def review_current() -> bool:
-            return not is_stopping() and scheduler.resident_registration_is_current(occurrence)
+            return (
+                not is_stopping()
+                and scheduler.resident_registration_is_current(occurrence)
+                and not is_stopping()
+            )
 
         run_calendar_monitor(
             is_stopping=poll_ended,
@@ -168,11 +172,19 @@ def _poll_owner(
     def source_matches() -> bool:
         return CalendarAccountResolver.load().resolve_account(owner) == definition
 
-    def source_current() -> bool:
-        return source_matches() and authority.recheck(monitor).allowed and source_matches()
+    def source_current(is_current: Callable[[], bool]) -> bool:
+        return (
+            is_current()
+            and source_matches()
+            and is_current()
+            and authority.recheck(monitor).allowed
+            and is_current()
+            and source_matches()
+            and is_current()
+        )
 
     def may_read() -> bool:
-        return not is_stopping() and source_current() and not is_stopping()
+        return source_current(lambda: not is_stopping())
 
     if not may_read():
         return
@@ -186,7 +198,7 @@ def _poll_owner(
                     owner,
                     events,
                     observed_at,
-                    lambda: review_current() and source_current() and review_current(),
+                    lambda: source_current(review_current),
                 )
         except Exception as exc:
             logger.debug("Calendar review unavailable (%s)", type(exc).__name__)

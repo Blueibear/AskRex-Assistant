@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { AgentDraftLifecycle } from './AgentDraftLifecycle'
 import { AgentDraftReferences } from './AgentDraftReferences'
+import { DisabledMcpDrafts } from './AgentWorkspaceAccess'
 
 const hooks = vi.hoisted(() => {
   const values = new Map<number, unknown>()
@@ -10,7 +11,18 @@ const hooks = vi.hoisted(() => {
   function dependenciesChanged(previous: readonly unknown[] | undefined, next: readonly unknown[]): boolean {
     return !previous || previous.length !== next.length || next.some((value, index) => !Object.is(value, previous[index]))
   }
-  return { cursor: 0, values, effects, dependenciesChanged }
+  const state = { cursor: 0, values, effects, dependenciesChanged, scheduleEffect }
+  function scheduleEffect(effect: () => void | (() => void), deps: readonly unknown[]): void {
+    const index = state.cursor++
+    const previous = values.get(index) as { deps: readonly unknown[]; cleanup?: () => void } | undefined
+    if (!previous || dependenciesChanged(previous.deps, deps)) {
+      effects.push(() => {
+        previous?.cleanup?.()
+        values.set(index, { deps, cleanup: effect() })
+      })
+    }
+  }
+  return state
 })
 
 vi.mock('react', async (original) => ({
@@ -36,16 +48,8 @@ vi.mock('react', async (original) => ({
     hooks.values.set(index, { deps, value })
     return value
   },
-  useLayoutEffect(effect: () => void | (() => void), deps: readonly unknown[]) {
-    const index = hooks.cursor++
-    const previous = hooks.values.get(index) as { deps: readonly unknown[]; cleanup?: () => void } | undefined
-    if (!previous || hooks.dependenciesChanged(previous.deps, deps)) {
-      hooks.effects.push(() => {
-        previous?.cleanup?.()
-        hooks.values.set(index, { deps, cleanup: effect() })
-      })
-    }
-  }
+  useLayoutEffect: hooks.scheduleEffect,
+  useEffect: hooks.scheduleEffect
 }))
 
 beforeEach(() => {
@@ -83,6 +87,70 @@ function renderWithHooks(render: () => ReactElement | null): ReactElement | null
 function renderLifecycle(props: Parameters<typeof AgentDraftLifecycle>[0]): ReactElement | null {
   return renderWithHooks(() => AgentDraftLifecycle(props))
 }
+
+it('withholds a catalog delivered after the Settings document loses focus', async () => {
+  const catalog = { status: 'ready', tools: ['private_tool'], resources: null, prompts: null, rejected: 0 }
+  let finishReview!: (value: typeof catalog) => void
+  const reviewMcpCatalog = vi.fn()
+    .mockImplementationOnce(() => new Promise(resolve => { finishReview = resolve }))
+    .mockResolvedValue(catalog)
+  const listMcpDrafts = vi.fn()
+    .mockResolvedValueOnce({ status: 'ready', visit: 1, drafts: [{ serverId: 'saved', transport: 'http' }] })
+    .mockResolvedValueOnce({ status: 'ready', visit: 2, drafts: [{ serverId: 'saved', transport: 'http' }] })
+  const cancelMcpDraftOperation = vi.fn().mockResolvedValue(undefined)
+  const windowFixture = Object.assign(new EventTarget(), { rex: { listMcpDrafts, reviewMcpCatalog, cancelMcpDraftOperation } })
+  const documentFixture = Object.assign(new EventTarget(), { hidden: false, hasFocus: vi.fn(() => true) })
+  vi.stubGlobal('React', React)
+  vi.stubGlobal('window', windowFixture)
+  vi.stubGlobal('document', documentFixture)
+  const render = () => renderWithHooks(() => DisabledMcpDrafts({ scope: 'project' }))
+  const inspect = () => find<{ onClick(): void }>(render(), element =>
+    element.type === 'button' && (element.props as Record<string, unknown>)['aria-label'] === 'Inspect catalog for saved')
+
+  render()
+  await Promise.resolve()
+  const earlierControl = inspect()
+  earlierControl.onClick()
+  expect(renderToStaticMarkup(render())).toContain('Reading catalog')
+  documentFixture.hasFocus.mockReturnValue(false)
+  finishReview(catalog)
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(renderToStaticMarkup(render())).not.toContain('private_tool')
+
+  documentFixture.hasFocus.mockReturnValue(true)
+  windowFixture.dispatchEvent(new Event('focus'))
+  await Promise.resolve()
+  expect(cancelMcpDraftOperation).toHaveBeenCalledWith(listMcpDrafts.mock.calls[0][1])
+  earlierControl.onClick()
+  expect(reviewMcpCatalog).toHaveBeenCalledTimes(1)
+  inspect().onClick()
+  await vi.waitFor(() => expect(renderToStaticMarkup(render())).toContain('private_tool'))
+  expect(reviewMcpCatalog).toHaveBeenLastCalledWith('project', 'saved', 2, expect.any(Number))
+})
+
+it('cancels a pending MCP draft list when the Settings panel leaves its workspace', async () => {
+  let finishList!: (value: unknown) => void
+  const listMcpDrafts = vi.fn()
+    .mockImplementationOnce(() => new Promise(resolve => { finishList = resolve }))
+    .mockResolvedValueOnce({ status: 'ready', visit: 2, drafts: [] })
+  const cancelMcpDraftOperation = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { rex: { listMcpDrafts, cancelMcpDraftOperation } }))
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, hasFocus: () => true }))
+  vi.stubGlobal('React', React)
+  const render = (scope: string) => renderWithHooks(() => DisabledMcpDrafts({ scope }))
+
+  render('first')
+  const oldRequestId = listMcpDrafts.mock.calls[0][1]
+  render('second')
+  expect(cancelMcpDraftOperation).toHaveBeenCalledExactlyOnceWith(oldRequestId)
+  expect(listMcpDrafts.mock.calls[1][1]).not.toBe(oldRequestId)
+  finishList({ status: 'ready', visit: 1, drafts: [{ serverId: 'old-draft', transport: 'http' }] })
+  await Promise.resolve()
+  const markup = renderToStaticMarkup(render('second'))
+  expect(markup).toContain('No disabled MCP drafts in this workspace.')
+  expect(markup).not.toContain('old-draft')
+})
 
 it('retires an unconfirmed creation form and refreshes the saved drafts without resubmitting', async () => {
   const createAgentDraft = vi.fn().mockResolvedValue({ status: 'unavailable' })

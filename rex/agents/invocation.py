@@ -27,6 +27,7 @@ from .policy import (
     resolve_skill_references,
 )
 from .run import AgentRun
+from .store import ACTIVE_PROCEDURE_REVIEW, procedure_context_revision
 
 if TYPE_CHECKING:
     from rex.memory import MemoryEntry
@@ -217,6 +218,13 @@ class AgentInvocation:
             can_read=can_read,
             authorize_dependencies=self._authorize_procedures,
         )
+        if (
+            records
+            and ACTIVE_PROCEDURE_REVIEW in self._definition.provenance
+            and self._definition.provenance[ACTIVE_PROCEDURE_REVIEW]
+            != procedure_context_revision(records)
+        ):
+            return ()
         return records
 
     def private_procedure_entries(self) -> tuple[ProcedureRecord, ...]:

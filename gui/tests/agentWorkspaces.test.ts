@@ -40,6 +40,7 @@ function setup() {
     webContents: contents, isDestroyed: () => false, isVisible: () => true, isFocused: (): boolean => true
   })
   registerAgentWorkspaceHandlers(window as unknown as BrowserWindow, session)
+  let nextListRequest = 1_000
   return {
     window, contents, frame,
     sender: { sender: contents, senderFrame: frame },
@@ -71,7 +72,8 @@ function setup() {
     clearDraftAutomation: handlers.get('rex:clearAgentDraftAutomation')!,
     clearDraftPolicy: handlers.get('rex:clearAgentDraftPolicy')!,
     setDraftAutomation: handlers.get('rex:setAgentDraftAutomation')!,
-    listMcpDrafts: handlers.get('rex:listMcpDrafts')!,
+    listMcpDrafts: (event: unknown, scope: unknown, requestId: unknown = ++nextListRequest, ...extra: unknown[]) =>
+      handlers.get('rex:listMcpDrafts')!(event, scope, requestId, ...extra),
     reviewMcpCatalog: handlers.get('rex:reviewMcpCatalog')!,
     replaceMcpEndpoint: handlers.get('rex:replaceMcpEndpoint')!,
     createMcpDraft: handlers.get('rex:createMcpDraft')!,
@@ -886,7 +888,7 @@ it('withholds native draft creation and approval when Core omits the reviewed wo
   const approval = pendingWorkspaceBridge()
   const approving = approveDraft(sender, draft.agentId, draft.scope, draft.revision, 'review-1')
   await approval.written
-  approval.reply({ status: 'draft_approval_ready', draft })
+  approval.reply({ status: 'draft_approval_ready', draft, approvalDigest: 'c'.repeat(64) })
   await expect(approving).resolves.toEqual({ status: 'unavailable' })
   expect(showMessageBox).not.toHaveBeenCalled()
   expect(execFile).toHaveBeenCalledTimes(2)
@@ -2113,6 +2115,7 @@ it('approves only the exact validated revision from a current owner confirmation
   const { sender, window, approveDraft } = setup()
   const draft = { agentId: 'agent', name: 'Fixture', scope: 'project', revision: 'a'.repeat(64) }
   const saved = { ...draft, revision: 'b'.repeat(64) }
+  const approvalDigest = 'c'.repeat(64)
   const args = [draft.agentId, draft.scope, draft.revision, 'request-1']
   async function finishPreview(preview: ReturnType<typeof pendingWorkspaceBridge>, revision = draft.revision) {
     await preview.written
@@ -2122,7 +2125,7 @@ it('approves only the exact validated revision from a current owner confirmation
       data_scope: 'private', agent_id: draft.agentId, workspace: draft.scope, expected_revision: revision
     })
     preview.reply({ status: 'draft_approval_ready', draft: { ...draft, privateValue: 'withheld' },
-      workspaceGrantRevision })
+      workspaceGrantRevision, approvalDigest })
   }
   await expect(approveDraft({ ...sender, senderFrame: {} }, ...args)).resolves.toEqual({ status: 'unavailable' })
   expect(execFile).not.toHaveBeenCalled()
@@ -2147,7 +2150,7 @@ it('approves only the exact validated revision from a current owner confirmation
   expect(bridge.payload()).toEqual({
     user: session.userId, session_id: session.sessionId, data_scope: 'private',
     action: 'approve_agent_draft', agent_id: draft.agentId, workspace: draft.scope,
-    expected_revision: draft.revision, workspace_grant_revision: workspaceGrantRevision
+    expected_revision: draft.revision, workspace_grant_revision: workspaceGrantRevision, confirmed_approval: approvalDigest
   })
   expect(execFile.mock.lastCall![1]).toContain('--approve-agent')
   expect(showMessageBox.mock.lastCall![1]).toMatchObject({
@@ -2315,8 +2318,9 @@ it.each([
   const agent = { agentId: 'agent', name: 'Fixture', scope: 'project', revision: 'a'.repeat(64) }
   const args = [agent.agentId, agent.scope, agent.revision, 'recover-1']
   const activationDigest = 'c'.repeat(64)
+  const approvalDigest = 'e'.repeat(64)
   const ready = { status: readyStatus, draft: agent,
-    ...(channel === 'resumeAgent' ? { activationDigest } : { workspaceGrantRevision }) }
+    ...(channel === 'resumeAgent' ? { activationDigest } : { workspaceGrantRevision, approvalDigest }) }
   const wrong = pendingWorkspaceBridge()
   const conflict = change(sender, ...args)
   await wrong.written
@@ -2356,7 +2360,9 @@ it.each([
     bridge.reply({ status: 'activated' })
     await expect(pending).resolves.toEqual({ status: 'resumed' })
   } else {
-    expect(bridge.payload()).toMatchObject({ workspace_grant_revision: workspaceGrantRevision })
+    expect(bridge.payload()).toMatchObject({
+      workspace_grant_revision: workspaceGrantRevision, confirmed_approval: approvalDigest
+    })
     const draft = { ...agent, revision: 'b'.repeat(64) }
     bridge.reply({ status: 'draft_approved', draft })
     await expect(pending).resolves.toEqual({ status: 'approved', draft })
@@ -2476,10 +2482,11 @@ it('lists only sanitized disabled MCP drafts for the current main-frame workspac
   const { sender, window, listMcpDrafts } = setup()
   await expect(listMcpDrafts({ ...sender, senderFrame: {} }, 'project')).resolves.toEqual({ status: 'unavailable' })
   await expect(listMcpDrafts(sender, '../project')).resolves.toEqual({ status: 'unavailable' })
+  await expect(listMcpDrafts(sender, 'project', null)).resolves.toEqual({ status: 'unavailable' })
   expect(spawnSync).not.toHaveBeenCalled()
   expect(execFile).not.toHaveBeenCalled()
   stubMcpDraftList([{ ...httpDraft, endpoint: 'synthetic-private' }])
-  await expect(listMcpDrafts(sender, 'project', { user: 'ignored' })).resolves.toEqual({
+  await expect(listMcpDrafts(sender, 'project', 101, { user: 'ignored' })).resolves.toEqual({
     status: 'ready', visit: 1, drafts: [{ serverId: 'saved-draft', transport: 'http' }]
   })
   expect(execFile.mock.lastCall![1]).toContain('--list-mcp-drafts')
@@ -2544,6 +2551,74 @@ it('retires a superseded MCP inventory without clearing the next visit', async (
   expect(nextSignal.aborted).toBe(true)
   current.reply({ status: 'mcp_drafts_ready', drafts: [] })
   await expect(next).resolves.toEqual({ status: 'unavailable' })
+})
+
+it('retires a pending MCP inventory only for its own Settings request', async () => {
+  const { sender, listMcpDrafts, cancelMcpDraftOperation } = setup()
+  const oldBridge = pendingWorkspaceBridge()
+  const oldResult = listMcpDrafts(sender, 'project', 101)
+  await oldBridge.written
+  const oldSignal = execFile.mock.lastCall![2].signal
+  cancelMcpDraftOperation({ ...sender, senderFrame: {} }, 101)
+  expect(oldSignal.aborted).toBe(false)
+  cancelMcpDraftOperation(sender, 101)
+  expect(oldSignal.aborted).toBe(true)
+
+  const newBridge = pendingWorkspaceBridge()
+  const newResult = listMcpDrafts(sender, 'project', 102)
+  await newBridge.written
+  cancelMcpDraftOperation(sender, 101)
+  expect(execFile.mock.lastCall![2].signal.aborted).toBe(false)
+  const inventory = { status: 'mcp_drafts_ready', workspaceRevision: mcpWorkspaceRevision, drafts: [httpDraft] }
+  oldBridge.reply(inventory)
+  await expect(oldResult).resolves.toEqual({ status: 'unavailable' })
+  newBridge.reply(inventory)
+  await expect(newResult).resolves.toMatchObject({ status: 'ready' })
+})
+
+it('invalidates a delivered MCP inventory when its Settings panel retires', async () => {
+  const { sender, listMcpDrafts, cancelMcpDraftOperation, reviewMcpCatalog, createMcpDraft } = setup()
+  stubMcpDraftList([httpDraft])
+  const { visit } = await listMcpDrafts(sender, 'project', 101) as { visit: number }
+  expect(visit).toBe(1)
+  cancelMcpDraftOperation(sender, 101)
+
+  await expect(reviewMcpCatalog(sender, 'project', 'saved-draft', visit, 102))
+    .resolves.toEqual({ status: 'unavailable' })
+  await expect(createMcpDraft(sender, 'project', 'new-draft', visit, 103, 'http://127.0.0.1:8123/mcp'))
+    .resolves.toEqual({ status: 'unavailable' })
+  expect(execFile).toHaveBeenCalledTimes(1)
+  expect(showMessageBox).not.toHaveBeenCalled()
+})
+
+it('withholds an MCP catalog already in flight when its Settings inventory retires', async () => {
+  const { sender, listMcpDrafts, cancelMcpDraftOperation, reviewMcpCatalog } = setup()
+  stubMcpDraftList([httpDraft])
+  const { visit } = await listMcpDrafts(sender, 'project', 101) as { visit: number }
+  const bridge = pendingWorkspaceBridge()
+  const result = reviewMcpCatalog(sender, 'project', httpDraft.serverId, visit, 102)
+  await bridge.written
+
+  cancelMcpDraftOperation(sender, 101)
+  expect(bridge.stdin.writableEnded).toBe(true)
+  bridge.reply({
+    status: 'mcp_catalog_ready', workspace: 'project', serverId: httpDraft.serverId,
+    draftRevision: httpDraft.revision, tools: ['read'], resources: null, prompts: null, rejected: 0
+  })
+  await expect(result).resolves.toEqual({ status: 'unavailable' })
+})
+
+it('retires an MCP creation confirmation when its Settings inventory retires', async () => {
+  const { sender, listMcpDrafts, cancelMcpDraftOperation, createMcpDraft } = setup()
+  stubMcpDraftList([httpDraft])
+  const { visit } = await listMcpDrafts(sender, 'project', 101) as { visit: number }
+  showMessageBox.mockResolvedValueOnce({ response: 1 })
+  const result = createMcpDraft(sender, 'project', 'new-draft', visit, 102, 'http://127.0.0.1/mcp')
+  expect(showMessageBox).toHaveBeenCalledTimes(1)
+
+  cancelMcpDraftOperation(sender, 101)
+  await expect(result).resolves.toEqual({ status: 'cancelled' })
+  expect(execFile).toHaveBeenCalledTimes(1)
 })
 
 it('reads only projected run summaries for the focused authenticated owner', async () => {

@@ -168,6 +168,8 @@ If the local Voice Agent gives no startup result within 90 seconds, the supervis
 
 After startup, the supervisor stops the local Voice Agent if its last valid heartbeat is older than five seconds and no fresh record is available. Rex Core stays available. The tray reports that background voice stopped responding and offers the same recovery controls.
 
+While wake detection is armed, 30 seconds without a successful detector frame produces a wake-word failure. Speech capture and replies do not count toward this interval. The tray shows the failure and offers Voice settings. The user can retry with the existing recovery controls or pause and resume listening while background listening is enabled.
+
 ## Final consumer acceptance gate
 
 AskRex is not finished as a household voice assistant if normal voice use requires the Electron window or mobile app to remain open.

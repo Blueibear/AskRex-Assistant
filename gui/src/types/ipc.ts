@@ -58,6 +58,19 @@ export interface ContextLocationSetting {
   shared_with: string[]
 }
 
+export interface DreamingReviewObservation {
+  text: string
+  source: 'cli' | 'desktop'
+  created_at: string
+}
+
+export interface DreamingReview {
+  status: 'pending' | 'ready'
+  conflicts: [DreamingReviewObservation, DreamingReviewObservation][]
+  complete: boolean
+  has_more: boolean
+}
+
 export interface ContextPrivacyResponse {
   ok: boolean
   sources?: ContextSourceSetting[]
@@ -66,6 +79,7 @@ export interface ContextPrivacyResponse {
   proactive_assistance?: boolean
   contextual_daily_limit?: 1 | 2
   dreaming_consent?: boolean
+  dreaming_review?: DreamingReview
   commute_destination_consents?: {
     source_id: string
     kind: 'traffic' | 'weather'
@@ -1190,7 +1204,7 @@ export interface RexAPI {
   exportTurnDiagnostics: (id: string) => Promise<TurnDiagnosticExport>
   cancelTurnDiagnostics: (id: string) => Promise<void>
   cancelDesktopAgent: (id: string) => Promise<void>
-  listMcpDrafts: (scope: string) => Promise<McpDraftsResult>
+  listMcpDrafts: (scope: string, requestId: number) => Promise<McpDraftsResult>
   reviewMcpCatalog: (scope: string, serverId: string, visit: number, requestId: number) => Promise<McpCatalogReviewResult>
   replaceMcpEndpoint: (scope: string, serverId: string, visit: number, requestId: number,
     endpoint: string) => Promise<McpDraftEditResult>
@@ -1225,6 +1239,7 @@ export interface RexAPI {
   chatGptPlan: (action: ChatGptPlanAction, requestId: string, accountId?: string, modelSlug?: string, text?: string) => Promise<ChatGptPlanResult>
   cancelChatGptPlan: (requestId: string) => Promise<void>
   getContextPrivacy: () => Promise<ContextPrivacyResponse>
+  reviewDreamingConflicts: () => Promise<ContextPrivacyResponse>
   updateContextPrivacy: (
     command: string,
     payload: Record<string, unknown>

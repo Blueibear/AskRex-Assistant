@@ -13,6 +13,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -20,12 +21,14 @@ import pytest
 from rex import user_facts
 from rex.commands.memory import cmd_remember
 from rex.user_facts import (
+    FactRecord,
     UserFactsUnreadableError,
     UserFactsWriteError,
     facts_path,
     quarantine_unreadable_facts,
     recall,
     recall_all,
+    recall_records,
     store,
 )
 
@@ -98,6 +101,30 @@ def test_interrupted_replacement_keeps_previous_facts(memory_root, monkeypatch) 
     assert not [p for p in path.parent.iterdir() if p.name.endswith(".tmp")]
 
 
+@pytest.mark.parametrize("reopen", ["read", "write", "recover"])
+def test_fact_snapshot_clears_only_its_own_abandoned_stage(memory_root, reopen) -> None:
+    store("alice", "city", "Austin")
+    store("bob", "city", "Boston")
+    alice_path = facts_path("alice")
+    alice_stage = memory_root / f".{alice_path.name}.abcdefgh.tmp"
+    bob_stage = memory_root / f".{facts_path('bob').name}.abcdefgh.tmp"
+    unrelated = memory_root / f".{alice_path.name}.manual-backup.tmp"
+    for path in (alice_stage, bob_stage, unrelated):
+        path.write_text("synthetic staged data", encoding="utf-8")
+
+    if reopen == "read":
+        assert recall("alice", "city") == "Austin"
+    elif reopen == "write":
+        assert store("alice", "country", "US") == "US"
+    else:
+        assert quarantine_unreadable_facts("alice") is None
+
+    assert not alice_stage.exists()
+    assert bob_stage.exists()
+    assert unrelated.exists()
+    assert recall("alice", "city") == "Austin"
+
+
 def test_readback_mismatch_is_a_failure(memory_root, monkeypatch) -> None:
     real = user_facts.atomic_write_text
 
@@ -109,6 +136,22 @@ def test_readback_mismatch_is_a_failure(memory_root, monkeypatch) -> None:
     monkeypatch.setattr(user_facts, "atomic_write_text", drops_value)
     with pytest.raises(UserFactsWriteError, match="read back"):
         store("alice", "dog_name", "Max")
+
+
+def test_cli_never_acknowledges_a_write_that_lost_its_provenance(
+    memory_root, monkeypatch, capsys
+) -> None:
+    real = user_facts.atomic_write_text
+
+    def drops_provenance(path, text):
+        data = json.loads(text)
+        data["dog_name"] = data["dog_name"]["value"]
+        real(path, json.dumps(data))
+
+    monkeypatch.setattr(user_facts, "atomic_write_text", drops_provenance)
+    assert cmd_remember(_remember_args(fact="x", key="dog_name", value="Max")) == 1
+    assert "Remembered" not in capsys.readouterr().out
+    assert recall_records("alice") == {"dog_name": FactRecord("Max")}
 
 
 def test_corrupt_store_is_preserved_never_overwritten(memory_root, capsys) -> None:
@@ -143,6 +186,25 @@ def test_non_object_json_is_unreadable_not_empty(memory_root) -> None:
     with pytest.raises(UserFactsUnreadableError):
         store("alice", "k", "v")
     assert json.loads(path.read_text(encoding="utf-8")) == ["not", "a", "dict"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"source": "desktop"}, {"saved_at": "2026-12-21"}, {"_askrex_fact": 2}],
+)
+def test_malformed_fact_provenance_is_preserved_for_recovery(memory_root, change) -> None:
+    store("alice", "city", "Austin", source="cli")
+    path = facts_path("alice")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["city"].update(change)
+    damaged = json.dumps(data).encode()
+    path.write_bytes(damaged)
+
+    with pytest.raises(UserFactsUnreadableError):
+        recall_records("alice")
+    with pytest.raises(UserFactsUnreadableError):
+        store("alice", "pet", "Max")
+    assert path.read_bytes() == damaged
 
 
 def test_concurrent_threads_writing_distinct_keys_lose_nothing(memory_root) -> None:
@@ -188,7 +250,11 @@ def test_same_key_writes_serialize_and_last_commit_wins(memory_root) -> None:
         thread.join(30)
     final = recall("alice", "pet")
     assert final in values  # one complete committed value, never torn or empty
-    assert json.loads(facts_path("alice").read_text(encoding="utf-8")) == {"pet": final}
+    record = recall_records("alice")["pet"]
+    assert record.value == final
+    assert record.source is None
+    assert record.saved_at is not None
+    assert record.saved_at.tzinfo == UTC
 
 
 def test_owner_isolation(memory_root) -> None:
@@ -236,9 +302,14 @@ def test_diagnostics_never_contain_fact_content_or_owner(memory_root, monkeypatc
 
 
 def test_cli_success_path_is_unchanged(memory_root, capsys) -> None:
+    earliest = datetime.now(UTC)
     assert cmd_remember(_remember_args(fact="x", key="dog_name", value="Max")) == 0
     assert "Remembered: dog_name = Max" in capsys.readouterr().out
     assert recall("alice", "dog_name") == "Max"
+    record = recall_records("alice")["dog_name"]
+    assert record.source == "cli"
+    assert record.saved_at is not None
+    assert earliest <= record.saved_at <= datetime.now(UTC)
 
 
 def test_remember_parser_has_no_automatic_default_profile(memory_root, monkeypatch, capsys) -> None:

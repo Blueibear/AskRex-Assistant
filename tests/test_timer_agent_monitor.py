@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from rex import permissions
 from rex.agents.run import (
     TIMER_AGENT_SOURCE,
     AgentOccurrenceClaimed,
@@ -139,14 +140,20 @@ def test_pause_retires_timer_permission_without_retiring_other_grants(timer_case
         "definition_after_read",
         "claim_lookup",
         "recovery_lock",
+        "workspace_handoff",
+        "registration_during_consent",
         "journal_insert",
         "worker_timeout",
+        "unsupported_policy",
     ],
 )
 async def test_resident_timer_recovers_one_committed_read_only_run(
     tmp_path, monkeypatch, timer_case, retire_at
 ):
     clock, timers, timer, definition, definitions, authority, approve = timer_case
+    if retire_at == "unsupported_policy":
+        definition = replace(definition, resource_policy={"max_tool_calls": True})
+        definitions.save(definition, actor_user_id=OWNER)
     approval = approve(definition)
     # A separate supported writer owns the durable transition before the resident poll starts.
     clock.return_value = timer.deadline_at
@@ -181,6 +188,16 @@ async def test_resident_timer_recovers_one_committed_read_only_run(
     claim_reads = 0
     recovery_reads = []
     retire_on_claim_lookup = retire_at == "claim_lookup"
+    workspace_renewed = False
+
+    def set_workspace(allowed):
+        permissions.set_agent_workspace_grant(
+            OWNER, definition.workspace_scope, actor_user_id=OWNER, allowed=allowed
+        )
+
+    if retire_at == "workspace_handoff":
+        monkeypatch.setattr(permissions, "_get_db_path", lambda: tmp_path / "users.db")
+        set_workspace(True)
 
     class Runs(AgentRunStore):
         def has_timer_occurrence(self, occurrence, **kwargs):
@@ -226,20 +243,40 @@ async def test_resident_timer_recovers_one_committed_read_only_run(
     def read_workspaces(owner):
         return frozenset({definition.workspace_scope}) if owner == OWNER else frozenset()
 
+    def read_workspace_revision(owner, scope):
+        if retire_at == "workspace_handoff":
+            return permissions.read_agent_workspace_grant_revision(owner, scope)
+        return "membership" if scope in read_workspaces(owner) else None
+
     def install():
         journal = Runs(root=db_root)
         scheduler = Scheduler(tmp_path / "jobs.json", now_func=clock)
+        workspace_options = (
+            {} if retire_at == "workspace_handoff" else {"read_workspaces": read_workspaces}
+        )
         runtime = AgentRuntime(
             definitions=definitions,
             runs=journal,
             engine=TurnEngine(),
             registry=tools.capability_registry,
-            read_workspaces=read_workspaces,
             read_permissions=lambda _: frozenset(),
             pipeline=pipeline,
             tools=tools,
             unattended_authority=authority,
+            **workspace_options,
         )
+        if retire_at == "workspace_handoff":
+            reconcile = runtime.reconcile_interrupted
+
+            def renew_after_recovery(*args, **kwargs):
+                nonlocal workspace_renewed
+                reconcile(*args, **kwargs)
+                if not workspace_renewed:
+                    set_workspace(False)
+                    set_workspace(True)
+                    workspace_renewed = True
+
+            monkeypatch.setattr(runtime, "reconcile_interrupted", renew_after_recovery)
         timer_monitor.install_resident_timer_monitor(
             scheduler,
             asyncio.get_running_loop(),
@@ -247,7 +284,7 @@ async def test_resident_timer_recovers_one_committed_read_only_run(
             journal,
             definitions,
             authority,
-            read_workspaces=read_workspaces,
+            read_workspace_revision=read_workspace_revision,
             is_stopping=lambda: False,
         )
         return scheduler, journal, runtime
@@ -295,24 +332,41 @@ async def test_resident_timer_recovers_one_committed_read_only_run(
 
     read_timer = Mock(wraps=read_then_replace)
     monkeypatch.setattr(timers, "get_timer", read_timer)
+    if retire_at == "registration_during_consent":
+        workspace_read = Mock(wraps=read_workspaces)
+        read_approval = authority.timer_agent_approval
+
+        def pause_after_consent(owner):
+            saved = read_approval(owner)
+            assert saved == approval
+            scheduler.update_job(TIMER_AGENT_JOB_ID, enabled=False)
+            return saved
+
+        read_workspaces = workspace_read
+        monkeypatch.setattr(authority, "timer_agent_approval", pause_after_consent)
     clock.return_value += timedelta(minutes=1)
     try:
-        assert TIMER_AGENT_JOB_ID in await asyncio.to_thread(
-            scheduler.run_due_jobs, owner_automation_only=True
-        )
+        settled = await asyncio.to_thread(scheduler.run_due_jobs, owner_automation_only=True)
+        assert (TIMER_AGENT_JOB_ID in settled) == (retire_at != "registration_during_consent")
         if retire_at in {"claim_lookup", "definition_after_read"}:
             assert not claim_reads
         if retire_at == "recovery_lock":
             assert not recovery_reads
+        if retire_at == "registration_during_consent":
+            workspace_read.assert_not_called()
+            read_timer.assert_not_called()
         claimed = retire_at in {None, "worker_timeout"}
         assert journal.has_timer_occurrence(occurrence, actor_user_id=OWNER) == claimed
         assert read.call_count == int(claimed)
         write.assert_not_called()
-        if retire_at in {"service_lookup", "definition_service_lookup"}:
+        if retire_at in {"service_lookup", "definition_service_lookup", "unsupported_policy"}:
             read_timer.assert_not_called()
         elif retire_at == "definition_after_read":
             read_timer.assert_called_once()
-        if not claimed:
+        if retire_at == "workspace_handoff":
+            assert workspace_renewed
+            read_timer.assert_called_once()
+        elif not claimed:
             return
         if retire_at == "worker_timeout":
             assert contexts[0].cancellation.reason is None
@@ -324,7 +378,9 @@ async def test_resident_timer_recovers_one_committed_read_only_run(
             workspace_scope=definition.workspace_scope,
             is_current_visit=lambda: True,
         )
-        assert len(history) == 1 and history[0][3] == TIMER_AGENT_SOURCE
+        assert len(history) == int(claimed)
+        if claimed:
+            assert history[0][3] == TIMER_AGENT_SOURCE
     finally:
         journal.close()
 
@@ -336,6 +392,10 @@ async def test_resident_timer_recovers_one_committed_read_only_run(
         )
         assert reopened.has_timer_occurrence(occurrence, actor_user_id=OWNER)
         assert read.call_count == 1
+        if retire_at == "workspace_handoff":
+            clock.return_value += timedelta(minutes=1)
+            await asyncio.to_thread(restarted.run_due_jobs, owner_automation_only=True)
+            assert read.call_count == 1
         with pytest.raises(AgentOccurrenceClaimed):
             reopened.start(
                 replace(definition, workspace_scope="new-workspace"),
@@ -372,6 +432,9 @@ async def test_claimed_timer_only_recovers_an_authorized_orphan(
 
     def read_workspaces(owner):
         return frozenset(workspaces) if owner == OWNER else frozenset()
+
+    def read_workspace_revision(owner, workspace):
+        return "membership" if workspace in read_workspaces(owner) else None
 
     def require_approval():
         assert authority.timer_agent_approval(OWNER) == approval
@@ -443,7 +506,7 @@ async def test_claimed_timer_only_recovers_an_authorized_orphan(
             runs,
             definitions,
             authority,
-            read_workspaces=read_workspaces,
+            read_workspace_revision=read_workspace_revision,
             is_stopping=lambda: stopping,
         )
         for _ in range(2):

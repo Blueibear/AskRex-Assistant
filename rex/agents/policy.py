@@ -327,9 +327,7 @@ def resolve_agent_references(
     """Check the saved policies and resolve private references under current authority."""
     if can_read is not None and not can_read():
         return None
-    try:
-        resolve_agent_limits(definition)
-    except ValueError:
+    if not supports_agent_execution_policy(definition):
         return None
     if inspect_capability_bindings(definition, registry) != "resolved" or (
         load_route is not None and can_read is not None and not can_read()
@@ -418,6 +416,15 @@ def resolve_agent_limits(definition: AgentDefinition) -> AgentLimits:
             retries, "max_read_retries", DEFAULT_AGENT_READ_RETRIES, MAX_AGENT_READ_RETRIES
         ),
     )
+
+
+def supports_agent_execution_policy(definition: AgentDefinition) -> bool:
+    """Use runtime admission rules when projecting eligibility for an agent."""
+    try:
+        resolve_agent_limits(definition)
+    except ValueError:
+        return False
+    return True
 
 
 def agent_capability_available(capability: Capability | None) -> bool:
