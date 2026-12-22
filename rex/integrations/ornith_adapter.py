@@ -111,6 +111,24 @@ def validate_schema_definition(schema: dict[str, Any]) -> None:
         raise ValueError("Invalid enum")
 
 
+def _validate_object(schema: dict[str, Any], value: dict[str, Any], path: str) -> None:
+    properties = schema.get("properties", {})
+    if not set(schema.get("required", [])).issubset(value):
+        raise InvalidProposal(f"{path}: missing required fields")
+    if schema.get("additionalProperties", False) is False and set(value) - set(properties):
+        raise InvalidProposal(f"{path}: unknown fields")
+    for key, item in value.items():
+        if key in properties:
+            validate_value(properties[key], item, f"{path}.{key}")
+
+
+def _validate_array(schema: dict[str, Any], value: list[Any], path: str) -> None:
+    if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", 100000):
+        raise InvalidProposal(f"{path}: array length")
+    for index, item in enumerate(value):
+        validate_value(schema["items"], item, f"{path}[{index}]")
+
+
 def validate_value(schema: dict[str, Any], value: Any, path: str = "$") -> None:
     """Fail closed on type, enum, unknown fields and supported constraints."""
     validate_schema_definition(schema)
@@ -128,19 +146,9 @@ def validate_value(schema: dict[str, Any], value: Any, path: str = "$") -> None:
     if "enum" in schema and value not in schema["enum"]:
         raise InvalidProposal(f"{path}: invalid enum")
     if typ == "object":
-        properties = schema.get("properties", {})
-        if not set(schema.get("required", [])).issubset(value):
-            raise InvalidProposal(f"{path}: missing required fields")
-        if schema.get("additionalProperties", False) is False and set(value) - set(properties):
-            raise InvalidProposal(f"{path}: unknown fields")
-        for key, item in value.items():
-            if key in properties:
-                validate_value(properties[key], item, f"{path}.{key}")
+        _validate_object(schema, value, path)
     elif typ == "array":
-        if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", 100000):
-            raise InvalidProposal(f"{path}: array length")
-        for index, item in enumerate(value):
-            validate_value(schema["items"], item, f"{path}[{index}]")
+        _validate_array(schema, value, path)
     elif typ == "string":
         if len(value) < schema.get("minLength", 0) or len(value) > schema.get("maxLength", 100000):
             raise InvalidProposal(f"{path}: string length")
