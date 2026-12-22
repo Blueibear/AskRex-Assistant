@@ -686,16 +686,18 @@ class AsyncRexAssistant:
             return
 
         if self._maybe_switch_user(transcript):
-            logger.info("Switched active user to %s", self.active_user)
+            logger.info("Switched active user")
             return
 
-        logger.info("User (%s): %s", self.active_user, transcript)
+        logger.info("Voice request received")
+        retain = getattr(self.config, "transcripts_enabled", False) is True
         # Offload synchronous file I/O to a thread so the event loop is not blocked.
-        await asyncio.to_thread(
-            append_history_entry,
-            self.active_user,
-            {"role": "user", "text": transcript},
-        )
+        if retain:
+            await asyncio.to_thread(
+                append_history_entry,
+                self.active_user,
+                {"role": "user", "text": transcript},
+            )
 
         import time as _time
 
@@ -719,13 +721,14 @@ class AsyncRexAssistant:
             logger.warning("LLM returned empty or whitespace-only response; skipping TTS")
             return
 
-        await asyncio.to_thread(
-            append_history_entry,
-            self.active_user,
-            {"role": "assistant", "text": response},
-        )
+        if retain:
+            await asyncio.to_thread(
+                append_history_entry,
+                self.active_user,
+                {"role": "assistant", "text": response},
+            )
 
-        if self.config.conversation_export:
+        if retain and getattr(self.config, "conversation_export", False) is True:
             await asyncio.to_thread(
                 export_transcript,
                 self.active_user,

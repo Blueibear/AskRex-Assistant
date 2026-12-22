@@ -70,7 +70,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "memory_max_bytes": 131072,
         "warm_runtime_max_cost_mb": 6144.0,
         "warm_runtime_idle_timeout_s": 900.0,
-        "transcripts_enabled": True,
+        "transcripts_enabled": False,
         "transcripts_dir": "transcripts",
         "active_user": None,
         "user_id": "default",
@@ -78,7 +78,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "command_duration": 5.0,
         "capture_seconds": 5.0,
         "detection_frame_seconds": 1.0,
-        "conversation_export": True,
+        "conversation_export": False,
         "speak_language": "en",
     },
     "search": {

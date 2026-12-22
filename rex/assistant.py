@@ -2691,7 +2691,7 @@ class Assistant:
         if uid is None:
             raise IdentityRequiredError(_IDENTITY_REQUIRED_MESSAGE)
         uid = validate_user_id(uid)
-        if getattr(getattr(self, "_settings", None), "transcripts_enabled", True) is False:
+        if getattr(getattr(self, "_settings", None), "transcripts_enabled", False) is not True:
             return
         try:
             self._transcripts_dir.mkdir(parents=True, exist_ok=True)

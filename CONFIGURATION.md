@@ -348,7 +348,7 @@ To add new local model-routed tools, update `rex/openclaw/tool_executor.py` and 
   "runtime": {
     "log_level": "INFO",                // DEBUG, INFO, WARNING, ERROR, CRITICAL
     "file_logging_enabled": false,
-    "transcripts_enabled": true,
+    "transcripts_enabled": false,
     "transcripts_dir": "transcripts",
     "active_user": null,                // Active user profile
     "user_id": "default",
@@ -356,7 +356,7 @@ To add new local model-routed tools, update `rex/openclaw/tool_executor.py` and 
     "command_duration": 5.0,            // Command recording duration (seconds)
     "capture_seconds": 5.0,
     "detection_frame_seconds": 1.0,
-    "conversation_export": true,
+    "conversation_export": false,
     "speak_language": "en"
   }
 }

@@ -42,7 +42,7 @@
     "file_logging_enabled": false,
     "log_path": "data/logs/rex.log",
     "error_log_path": "data/logs/error.log",
-    "transcripts_enabled": true,
+    "transcripts_enabled": false,
     "transcripts_dir": "transcripts",
     "active_user": null,
     "user_id": "default",
@@ -52,7 +52,7 @@
     "command_duration": 5.0,
     "capture_seconds": 5.0,
     "detection_frame_seconds": 1.0,
-    "conversation_export": true,
+    "conversation_export": false,
     "speak_language": "en"
   },
   "search": {

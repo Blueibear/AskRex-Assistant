@@ -544,7 +544,7 @@ class AppConfig:
     allowed_origins: List[str] = field(default_factory=lambda: ["*"])
 
     memory_max_turns: int = 50
-    transcripts_enabled: bool = True
+    transcripts_enabled: bool = False
     transcripts_dir: Path = Path("transcripts")
     session_ttl_hours: int = 8
     default_user: Optional[str] = None
@@ -581,7 +581,7 @@ class AppConfig:
     memory_max_bytes: int = 131072
     warm_runtime_max_cost_mb: float = 6144.0
     warm_runtime_idle_timeout_s: float = 900.0
-    conversation_export: bool = True
+    conversation_export: bool = False
 
     brave_api_key: Optional[str] = None
     voicestudio_api_key: Optional[str] = None
@@ -1447,11 +1447,11 @@ def build_app_config(json_config: dict) -> AppConfig:
         detection_frame_seconds=_coerce_float(json_config, "runtime.detection_frame_seconds", 1.0),
         capture_seconds=_coerce_float(json_config, "runtime.capture_seconds", 5.0),
         memory_max_turns=_coerce_int(json_config, "runtime.memory_max_turns", 50),
-        transcripts_enabled=bool(_get_nested(json_config, "runtime.transcripts_enabled", True)),
+        transcripts_enabled=_get_nested(json_config, "runtime.transcripts_enabled", False) is True,
         transcripts_dir=Path(_get_nested(json_config, "runtime.transcripts_dir", "transcripts")),
         session_ttl_hours=_coerce_int(json_config, "runtime.session_ttl_hours", 8),
         default_user=_get_nested(json_config, "runtime.active_user"),
-        conversation_export=bool(_get_nested(json_config, "runtime.conversation_export", True)),
+        conversation_export=_get_nested(json_config, "runtime.conversation_export", False) is True,
         speak_language=_get_nested(json_config, "runtime.speak_language", "en"),
         user_id=_get_nested(json_config, "runtime.user_id", "default"),
         # Audio settings from JSON
