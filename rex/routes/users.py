@@ -218,7 +218,8 @@ def _register_avatar_routes(bp: Blueprint, avatar_dir: Path) -> None:
             return jsonify({"error": "file too large (max 2 MB)"}), 413
 
         try:
-            img = Image.open(io.BytesIO(raw)).convert("RGB")
+            with Image.open(io.BytesIO(raw), formats=("JPEG", "PNG")) as upload_image:
+                img = upload_image.convert("RGB")
         except Exception:
             return jsonify({"error": "invalid image file"}), 400
 
