@@ -817,6 +817,66 @@ def test_settings_workspace_read_stops_before_private_open_after_path_check(
     assert definition_reads == []
 
 
+@pytest.mark.parametrize("retirement", ["visit_at_open", "visit_during_scan", "grant_during_scan"])
+def test_settings_workspace_inventory_stops_enumerating_when_authority_ends(
+    definitions, monkeypatch, retirement
+):
+    definition = definitions.get(OWNER, "fixture-agent", actor_user_id=OWNER)
+    assert definition is not None
+    definitions.save(replace(definition, agent_id="second-agent"), actor_user_id=OWNER)
+    workspace = "own-project"
+    set_agent_workspace_grant(OWNER, workspace, actor_user_id=OWNER, allowed=True)
+    payload = request(action="list_settings_workspaces", workspace=workspace)
+    agents_dir = definitions.path_for(OWNER, "fixture-agent").parent
+    scandir = file_transactions.os.scandir
+    visited = []
+    closed = False
+    visit_open = True
+
+    @contextmanager
+    def observe_scandir(directory):
+        nonlocal visit_open, closed
+        with scandir(directory) as entries:
+            if Path(directory) != agents_dir:
+                yield entries
+                return
+            if retirement == "visit_at_open":
+                visit_open = False
+
+            def observed_entries():
+                nonlocal visit_open
+                for entry in entries:
+                    visited.append(entry.name)
+                    if len(visited) == 1:
+                        if retirement == "visit_during_scan":
+                            visit_open = False
+                        if retirement == "grant_during_scan":
+                            set_agent_workspace_grant(
+                                OWNER, workspace, actor_user_id=OWNER, allowed=False
+                            )
+                            set_agent_workspace_grant(
+                                OWNER, workspace, actor_user_id=OWNER, allowed=True
+                            )
+                    yield entry
+
+            try:
+                yield observed_entries()
+            finally:
+                closed = True
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_transactions.os, "scandir", observe_scandir)
+        get = Mock(side_effect=AssertionError("Retired inventory opened a definition"))
+        patch.setattr(AgentDefinitionStore, "get", get)
+        with pytest.raises(PermissionError, match="no longer current|access is unavailable"):
+            manage_workspaces(payload, visit_open=lambda: visit_open)
+        get.assert_not_called()
+    assert closed
+    assert len(visited) == (0 if retirement == "visit_at_open" else 1)
+    ready = manage_workspaces(payload, visit_open=lambda: True)
+    assert [row["agentId"] for row in ready["draftAgents"]] == ["fixture-agent", "second-agent"]
+
+
 def test_settings_inventory_requires_visit_and_rechecks_after_final_grant_read(
     definitions, monkeypatch
 ):
@@ -983,6 +1043,7 @@ def test_agent_revision_preview_is_exact_owner_scoped_and_read_only(definitions)
         },
         "lifecycle": "paused",
         "privateMemory": True,
+        "workspaceGrantRevision": read_agent_workspace_grant_revision(OWNER, agent.workspace_scope),
     }
     assert manage_workspaces(
         {**payload, "expected_revision": "a" * 64}, visit_open=current_visit
@@ -2737,6 +2798,49 @@ def test_desktop_projects_only_granted_current_agent_revision(definitions, lifec
     )
 
 
+@pytest.mark.parametrize(
+    ("restriction", "expected"),
+    [("pause", "paused"), ("revoke", "revoked"), ("private_memory", "private_memory_withdrawn")],
+)
+def test_agent_restriction_requires_the_workspace_grant_seen_at_review(
+    definitions, restriction, expected
+):
+    original = definitions.get(OWNER, "fixture-agent", actor_user_id=OWNER)
+    active = definitions.save(
+        replace(
+            original,
+            lifecycle_status=AgentLifecycle.ACTIVE,
+            memory_policy={"read_private_workspace": True},
+        ),
+        actor_user_id=OWNER,
+    )
+    workspace = active.workspace_scope
+    manage_workspaces(request(action="set", workspace=workspace, allowed=True))
+    selection = {
+        "agent_id": active.agent_id,
+        "workspace": workspace,
+        "expected_revision": definition_revision(active),
+    }
+    preview = request(action="get_agent_revision", **selection)
+    reviewed = manage_workspaces(preview, visit_open=lambda: True)
+    assert reviewed.get("workspaceGrantRevision") == read_agent_workspace_grant_revision(
+        OWNER, workspace
+    )
+    target = request(action="restrict_agent", restriction=restriction, **selection)
+    manage_workspaces(request(action="set", workspace=workspace, allowed=False))
+    manage_workspaces(request(action="set", workspace=workspace, allowed=True))
+    with pytest.raises(ValueError, match="Invalid workspace request"):
+        manage_workspaces(target, visit_open=lambda: True)
+    target["workspace_grant_revision"] = reviewed["workspaceGrantRevision"]
+    assert manage_workspaces(target, visit_open=lambda: True) == {"status": "draft_conflict"}
+    assert definitions.get(OWNER, active.agent_id, actor_user_id=OWNER) == active
+
+    fresh = manage_workspaces(preview, visit_open=lambda: True)
+    assert fresh["workspaceGrantRevision"] != reviewed["workspaceGrantRevision"]
+    target["workspace_grant_revision"] = fresh["workspaceGrantRevision"]
+    assert manage_workspaces(target, visit_open=lambda: True)["status"] == expected
+
+
 def test_owner_can_pause_and_revoke_only_the_current_agent_revision(definitions):
     original = definitions.get(OWNER, "fixture-agent", actor_user_id=OWNER)
     active = definitions.save(
@@ -2748,6 +2852,9 @@ def test_owner_can_pause_and_revoke_only_the_current_agent_revision(definitions)
         "agent_id": active.agent_id,
         "workspace": active.workspace_scope,
         "expected_revision": definition_revision(active),
+        "workspace_grant_revision": read_agent_workspace_grant_revision(
+            OWNER, active.workspace_scope
+        ),
         "restriction": "pause",
     }
     with pytest.raises(ValueError):
@@ -2807,6 +2914,9 @@ def test_owner_withdraws_private_memory_without_changing_lifecycle(definitions, 
         "agent_id": current.agent_id,
         "workspace": current.workspace_scope,
         "expected_revision": definition_revision(current),
+        "workspace_grant_revision": read_agent_workspace_grant_revision(
+            OWNER, current.workspace_scope
+        ),
         "restriction": "private_memory",
     }
     with pytest.raises(ValueError):
@@ -2863,6 +2973,9 @@ def test_private_memory_withdrawal_refuses_other_states_and_shapes(
             agent_id=current.agent_id,
             workspace=current.workspace_scope,
             expected_revision=definition_revision(current),
+            workspace_grant_revision=read_agent_workspace_grant_revision(
+                OWNER, current.workspace_scope
+            ),
             restriction="private_memory",
         ),
         visit_open=lambda: True,
@@ -2887,6 +3000,7 @@ def test_private_memory_withdrawal_requires_current_visit_and_receipt(definition
         agent_id=active.agent_id,
         workspace=active.workspace_scope,
         expected_revision=definition_revision(active),
+        workspace_grant_revision=read_agent_workspace_grant_revision(OWNER, active.workspace_scope),
         restriction="private_memory",
     )
     visit_open = True
@@ -2934,6 +3048,9 @@ def test_agent_restriction_rechecks_visit_at_record_replacement(definitions, mon
             agent_id=active.agent_id,
             workspace=active.workspace_scope,
             expected_revision=definition_revision(active),
+            workspace_grant_revision=read_agent_workspace_grant_revision(
+                OWNER, active.workspace_scope
+            ),
             restriction="revoke",
         ),
         visit_open=lambda: visit_open,
@@ -2961,13 +3078,12 @@ def test_agent_restriction_and_archive_require_current_receipt(
         agent_id=current.agent_id,
         workspace=current.workspace_scope,
         expected_revision=definition_revision(current),
+        workspace_grant_revision=read_agent_workspace_grant_revision(
+            OWNER, current.workspace_scope
+        ),
     )
     if restriction is not None:
         target["restriction"] = restriction
-    else:
-        target["workspace_grant_revision"] = read_agent_workspace_grant_revision(
-            OWNER, current.workspace_scope
-        )
 
     def replace_after_save(owner, _action, _outcome):
         saved = definitions.get(owner, current.agent_id, actor_user_id=owner)
@@ -3637,7 +3753,8 @@ def test_draft_model_review_reports_policy_without_claiming_model_availability(
 
     reads = []
 
-    def read_config():
+    def read_config(*, reload):
+        assert reload
         reads.append(True)
         return config.AppConfig(
             llm_provider=provider, llm_model=model, llm_routing_mode=mode, openai_model="test-cloud"
@@ -3689,7 +3806,7 @@ def test_draft_model_review_reports_policy_without_claiming_model_availability(
         assert live_result == {**result, "residentModel": "busy"}
 
 
-@pytest.mark.parametrize("change", ["draft_replaced", "workspace_revoked"])
+@pytest.mark.parametrize("change", ["draft_replaced", "workspace_revoked", "final_grant_replaced"])
 def test_draft_model_review_retires_on_private_authority_change(definitions, monkeypatch, change):
     from rex import config
 
@@ -3704,14 +3821,19 @@ def test_draft_model_review_retires_on_private_authority_change(definitions, mon
     )
     observations = []
 
-    def read_config():
+    def read_config(*, reload):
+        assert reload
         if change == "draft_replaced":
             definitions.save(replace(draft, name="Replaced draft"), actor_user_id=OWNER)
+        if change == "final_grant_replaced" and observations:
+            manage_workspaces(request(action="set", workspace="own-project", allowed=False))
+            manage_workspaces(request(action="set", workspace="own-project", allowed=True))
         return config.AppConfig(llm_provider="transformers", llm_model="test-local")
 
     def observe_model(_draft, _revision, can_read):
         assert can_read()
-        manage_workspaces(request(action="set", workspace="own-project", allowed=False))
+        if change == "workspace_revoked":
+            manage_workspaces(request(action="set", workspace="own-project", allowed=False))
         observations.append(can_read())
         return "ready"
 
@@ -3727,7 +3849,12 @@ def test_draft_model_review_retires_on_private_authority_change(definitions, mon
         inspect_resident=observe_model,
     )
     assert result == {"status": "draft_conflict"}
-    assert observations == ([] if change == "draft_replaced" else [False])
+    expected_observations = {
+        "draft_replaced": [],
+        "workspace_revoked": [False],
+        "final_grant_replaced": [True],
+    }
+    assert observations == expected_observations[change]
 
 
 @pytest.mark.parametrize(
@@ -3897,9 +4024,18 @@ def test_draft_capability_review_rechecks_after_catalog_read(definitions, monkey
     ) == {"status": "draft_conflict"}
 
 
-@pytest.mark.parametrize("withdraw_during", [None, "configuration", "resident"])
+@pytest.mark.parametrize(
+    ("withdraw_during", "replacement"),
+    [
+        (None, None),
+        ("configuration", None),
+        ("resident", None),
+        (None, "another-allowed-model"),
+        (None, "outside-model"),
+    ],
+)
 def test_draft_reference_review_reports_current_procedure_after_model_checks(
-    definitions, monkeypatch, withdraw_during
+    definitions, monkeypatch, withdraw_during, replacement
 ):
     manage_workspaces(request(action="set", workspace="own-project", allowed=True))
     original = definitions.get(OWNER, "fixture-agent", actor_user_id=OWNER)
@@ -3927,24 +4063,42 @@ def test_draft_reference_review_reports_current_procedure_after_model_checks(
             original,
             capability_bindings=({"capability_id": card.id, "effect": "allow"},),
             skill_refs=(f"{procedure.procedure_id}@{procedure.version}",),
-            model_policy={"allowed_providers": ["transformers"], "allowed_models": ["test-local"]},
+            model_policy={
+                "allowed_providers": ["transformers"],
+                "allowed_models": ["test-local", "another-allowed-model"],
+            },
         ),
         actor_user_id=OWNER,
     )
 
-    def read_route():
+    current_model = "test-local"
+    resident_observed = False
+    inspect_skills = workspace_bridge.inspect_skill_references
+
+    def read_route(**_):
         if withdraw_during == "configuration":
             memory.revoke(procedure.procedure_id, requester_user_id=OWNER)
-        return ProviderRouteSelection("transformers", "test-local")
+        return ProviderRouteSelection("transformers", current_model)
+
+    def inspect_and_change_route(checked, *, can_read):
+        nonlocal current_model
+        status = inspect_skills(checked, can_read=can_read)
+        if resident_observed and replacement is not None:
+            current_model = replacement
+        return status
 
     def observe_model(_draft, revision, can_read):
+        nonlocal resident_observed
         assert revision == definition_revision(draft)
         assert can_read()
+        assert current_model == "test-local"
+        resident_observed = True
         if withdraw_during == "resident":
             memory.revoke(procedure.procedure_id, requester_user_id=OWNER)
         return "ready"
 
     monkeypatch.setattr(workspace_bridge, "configured_agent_route", read_route)
+    monkeypatch.setattr(workspace_bridge, "inspect_skill_references", inspect_and_change_route)
     result = manage_workspaces(
         request(
             action="inspect_agent_draft_references",
@@ -3956,7 +4110,13 @@ def test_draft_reference_review_reports_current_procedure_after_model_checks(
         inspect_resident=observe_model,
     )
     assert result["status"] == "draft_references_checked"
-    assert result["residentModel"] == "ready"
+    assert resident_observed
+    if replacement == "outside-model":
+        assert result["configuredModel"] == "outside_allowlist"
+        assert result["residentModel"] == "not_applicable"
+    else:
+        assert result["configuredModel"] == "matches_configuration"
+        assert result["residentModel"] == ("ready" if replacement is None else "unavailable")
     assert result["skills"] == ("resolved" if withdraw_during is None else "unavailable")
     assert "obsoleteProcedures" not in result
     assert definitions.get(OWNER, draft.agent_id, actor_user_id=OWNER) == draft
@@ -4075,13 +4235,13 @@ def test_draft_reference_review_skips_reads_after_retirement(definitions, monkey
             )
         return "resolved"
 
-    def review_config(_draft):
+    def review_config(**_):
         remaining_reads.append("config")
-        return "outside_allowlist"
+        return ProviderRouteSelection("transformers", "other")
 
     monkeypatch.setattr(bridge, "_review_draft_capabilities", review_catalog)
     monkeypatch.setattr(bridge, "inspect_skill_references", review_skills)
-    monkeypatch.setattr(bridge, "_inspect_configured_model", review_config)
+    monkeypatch.setattr(bridge, "configured_agent_route", review_config)
     result = manage_workspaces(
         request(
             action="inspect_agent_draft_references",
@@ -6147,6 +6307,40 @@ def test_monitoring_status_requires_an_open_desktop_visit(definitions, monkeypat
     monkeypatch.setattr(UnattendedAuthority, "scheduled_monitoring_status", retire_after_read)
     with pytest.raises(PermissionError, match="visit ended"):
         manage_workspaces(query, visit_open=lambda: current)
+
+
+def test_settings_inventory_stops_before_reading_schedules_when_scheduler_lookup_retires_visit(
+    definitions, monkeypatch
+):
+    definition = definitions.get(OWNER, "fixture-agent", actor_user_id=OWNER)
+    assert definition is not None
+    definitions.save(
+        replace(definition, lifecycle_status=AgentLifecycle.ACTIVE), actor_user_id=OWNER
+    )
+    set_agent_workspace_grant(OWNER, "own-project", actor_user_id=OWNER, allowed=True)
+    manage_workspaces(
+        request(action="set_scheduled_monitoring", allowed=True), visit_open=lambda: True
+    )
+    current = True
+    list_jobs = Mock(return_value=[])
+    scheduler = SimpleNamespace(list_jobs=list_jobs)
+
+    def retire_during_lookup():
+        nonlocal current
+        current = False
+        return scheduler
+
+    query = request(action="list_settings_workspaces")
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace_bridge, "get_scheduler", retire_during_lookup)
+        with pytest.raises(PermissionError, match="no longer current"):
+            manage_workspaces(query, visit_open=lambda: current)
+        list_jobs.assert_not_called()
+
+    monkeypatch.setattr(workspace_bridge, "get_scheduler", lambda: scheduler)
+    ready = manage_workspaces(query, visit_open=lambda: True)
+    list_jobs.assert_called_once_with()
+    assert [agent["agentId"] for agent in ready["monitorCandidates"]] == ["fixture-agent"]
 
 
 def test_monitoring_can_be_revoked_during_an_independent_workspace_outage(definitions, monkeypatch):

@@ -95,6 +95,7 @@ from rex.mcp.store import (
     McpServerDefinitionStore,
 )
 from rex.memory import AgentNoteReadbackDenied, AgentNoteReadbackFailed, LongTermMemory
+from rex.model_router import ProviderRouteSelection
 from rex.permissions import (
     Permission,
     create_first_agent_workspace_grant,
@@ -201,6 +202,7 @@ REVIEWED_DRAFT_WRITES = {
     "rename_agent_draft",
     "archive_agent_draft",
     "clone_agent_draft",
+    "restrict_agent",
     "set_agent_draft_text",
     "set_agent_draft_wall_limit",
     "set_agent_draft_tool_limit",
@@ -442,8 +444,7 @@ def _draft_procedure_review(
     return reference, version, hashlib.sha256(evidence).hexdigest()
 
 
-def _inspect_configured_model(draft: AgentDefinition) -> str:
-    route = configured_agent_route()
+def _configured_model_status(draft: AgentDefinition, route: ProviderRouteSelection) -> str:
     if not route.provider:
         return "route_unavailable"
     return "matches_configuration" if allows_agent_route(draft, route) else "outside_allowlist"
@@ -2934,11 +2935,7 @@ def _manage_draft_revision_or_restriction(
             "draft": _draft_summary(draft),
             "lifecycle": draft.lifecycle_status.value,
             "privateMemory": _permits_private_memory(draft),
-            **(
-                {"workspaceGrantRevision": workspace_revision}
-                if draft.lifecycle_status is AgentLifecycle.DRAFT
-                else {}
-            ),
+            "workspaceGrantRevision": workspace_revision,
         }
     if action == "restrict_agent":
         restriction = payload["restriction"]
@@ -3096,11 +3093,13 @@ def _read_agent_draft_details(
             else:
                 runtime_policy = "supported"
             configured = "not_applicable"
+            route = None
             if model == "local_policy":
                 definitions.require_current_draft(
                     draft, actor_user_id=owner, authorize=may_edit_draft
                 )
-                configured = _inspect_configured_model(draft)
+                route = configured_agent_route(fresh=True)
+                configured = _configured_model_status(draft, route)
             resident = "not_applicable"
             if configured == "matches_configuration":
                 definitions.require_current_draft(
@@ -3125,6 +3124,23 @@ def _read_agent_draft_details(
                     draft, actor_user_id=owner, authorize=may_edit_draft
                 )
                 obsolete = obsolete_skill_reference_indexes(draft, can_read=may_edit_draft)
+            # A resident observation applies only to the route sampled before these reads.
+            if route is not None and (
+                draft.skill_refs
+                or (configured == "matches_configuration" and inspect_resident is not None)
+            ):
+                definitions.require_current_draft(
+                    draft, actor_user_id=owner, authorize=may_edit_draft
+                )
+                current_route = configured_agent_route(fresh=True)
+                if (current_route.provider, current_route.model) != (
+                    route.provider,
+                    route.model,
+                ):
+                    configured = _configured_model_status(draft, current_route)
+                    resident = (
+                        "unavailable" if configured == "matches_configuration" else "not_applicable"
+                    )
             definitions.require_current_draft(draft, actor_user_id=owner, authorize=may_edit_draft)
         except AgentDraftConflictError:
             return {"status": "draft_conflict"}
@@ -3874,8 +3890,12 @@ def _monitor_candidates(
         return [], []
     require_current()
     try:
+        scheduler = get_scheduler()
+        require_current()
+        jobs = scheduler.list_jobs()
+        require_current()
         scheduled = {}
-        for job in get_scheduler().list_jobs():
+        for job in jobs:
             if job.agent_monitor is not None and job.agent_monitor.owner_user_id == owner:
                 agent_id = job.agent_monitor.agent_id
                 if agent_id in scheduled:

@@ -1632,8 +1632,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       }
       const approving = operation === 'approve' || reapproving
       const { approvalDigest, workspaceGrantRevision } = preview
-      if (approving && (!isWorkspaceGrantRevision(workspaceGrantRevision) ||
-        typeof approvalDigest !== 'string' || !isRevision(approvalDigest))) return unavailable
+      if ((approving || lifecyclePreview) && !isWorkspaceGrantRevision(workspaceGrantRevision)) return unavailable
+      if (approving && (typeof approvalDigest !== 'string' || !isRevision(approvalDigest))) return unavailable
       const name = draft.name
       let automationNotice = ''
       const lifecycle = preview.lifecycle
@@ -1662,7 +1662,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       if (response !== 1 || !current()) return { status: 'cancelled' }
       const payload = {
         action: confirmation.action, ...target, ...(restriction ? { restriction } : {}),
-        ...(approving ? { workspace_grant_revision: workspaceGrantRevision, confirmed_approval: approvalDigest } : {}),
+        ...((approving || lifecyclePreview) ? { workspace_grant_revision: workspaceGrantRevision } : {}),
+        ...(approving ? { confirmed_approval: approvalDigest } : {}),
         ...((activating || resuming) ? { confirmed_activation: activationDigest } : {})
       }
       const { status, draft: saved, lifecycle: savedLifecycle } =

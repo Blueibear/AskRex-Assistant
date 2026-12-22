@@ -2380,6 +2380,12 @@ it('binds paused or revoked authority to the current owner and exact reviewed st
   await expect(restrictAgent(sender, agent.agentId, agent.scope, 'b'.repeat(64), 'restriction-1', 'pause'))
     .resolves.toEqual({ status: 'conflict' })
   expect(showMessageBox).not.toHaveBeenCalled()
+  const unboundPreview = pendingWorkspaceBridge()
+  const unbound = restrictAgent(sender, ...args, 'revoke')
+  await unboundPreview.written
+  unboundPreview.reply({ status: 'agent_revision_ready', draft: agent, lifecycle: 'active', privateMemory: false })
+  await expect(unbound).resolves.toEqual({ status: 'unavailable' })
+  expect(showMessageBox).not.toHaveBeenCalled()
   showMessageBox.mockResolvedValue({ response: 1 })
   stubAgentRevision(agent, 'active')
   const revoked = pendingWorkspaceBridge()
@@ -2389,7 +2395,8 @@ it('binds paused or revoked authority to the current owner and exact reviewed st
   expect(execFile.mock.lastCall![1]).toContain('--restrict-agent')
   expect(revoked.payload()).toMatchObject({
     user: session.userId, action: 'restrict_agent', workspace: agent.scope,
-    agent_id: agent.agentId, expected_revision: agent.revision, restriction: 'revoke'
+    agent_id: agent.agentId, expected_revision: agent.revision, restriction: 'revoke',
+    workspace_grant_revision: 'd'.repeat(32)
   })
   revoked.reply({ status: 'revoked' })
   await expect(pending).resolves.toEqual({ status: 'revoked' })
@@ -2437,7 +2444,8 @@ it.each(['approved', 'active', 'paused', 'revoked'])(
     expect(execFile.mock.lastCall![1]).toContain('--restrict-agent')
     expect(withdrawn.payload()).toMatchObject({
       user: session.userId, action: 'restrict_agent', workspace: agent.scope,
-      agent_id: agent.agentId, expected_revision: agent.revision, restriction: 'private_memory'
+      agent_id: agent.agentId, expected_revision: agent.revision, restriction: 'private_memory',
+      workspace_grant_revision: 'd'.repeat(32)
     })
     withdrawn.reply({ status: 'private_memory_withdrawn', lifecycle })
     await expect(pending).resolves.toEqual({ status: 'private_memory_withdrawn' })

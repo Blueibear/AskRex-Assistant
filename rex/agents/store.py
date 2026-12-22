@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime
+from fnmatch import fnmatch
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -624,8 +626,24 @@ class AgentDefinitionStore:
         self._check_path(directory)
         if require_current_access is not None:
             require_current_access()
-        paths = sorted(directory.glob("*.json"))
+        paths: list[Path] = []
+        try:
+            entries = os.scandir(directory)
+        except FileNotFoundError:
+            pass
+        else:
+            with entries as stream:
+                if require_current_access is not None:
+                    require_current_access()
+                for entry in stream:
+                    if require_current_access is not None:
+                        require_current_access()
+                    if fnmatch(entry.name, "*.json"):
+                        paths.append(directory / entry.name)
         self._check_path(directory)
+        if require_current_access is not None:
+            require_current_access()
+        paths.sort()
         definitions: list[AgentDefinition] = []
         for path in paths:
             try:
