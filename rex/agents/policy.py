@@ -241,6 +241,15 @@ def resolve_skill_references(
                 required.update(card.required_permissions)
         return required, used
 
+    def has_dependency_authority(required: set[str], used: dict[str, Capability]) -> bool:
+        if authorize_dependencies is not None:
+            return authorize_dependencies(required, set(used))
+        for capability in used:
+            bindings = _capability_bindings(definition, capability)
+            if not bindings or any(rule.get("requires_approval", False) for rule in bindings):
+                return False
+        return not required or set(get_permissions(definition.owner_user_id)).issuperset(required)
+
     try:
         records = read_records()
         if refs.keys() != records.keys():
@@ -255,18 +264,16 @@ def resolve_skill_references(
         required, used = checked
         if can_read is not None and not can_read():
             return "unavailable", ()
-        if authorize_dependencies is None:
-            for capability in used:
-                bindings = _capability_bindings(definition, capability)
-                if not bindings or any(rule.get("requires_approval", False) for rule in bindings):
-                    return "unavailable", ()
-            if required and not set(get_permissions(definition.owner_user_id)).issuperset(required):
-                return "unavailable", ()
-        else:
-            if not authorize_dependencies(required, set(used)):
-                return "unavailable", ()
-        if (required or authorize_dependencies is not None) and (
-            read_records() != records or dependencies(registry) != checked
+        if not has_dependency_authority(required, used):
+            return "unavailable", ()
+        # Each lookup can outlast the other authority. Recheck permissions
+        # after readback and the exact records again after that permission read.
+        if (
+            read_records() != records
+            or (can_read is not None and not can_read())
+            or not has_dependency_authority(required, used)
+            or read_records() != records
+            or dependencies(registry) != checked
         ):
             return "unavailable", ()
         if can_read is not None and not can_read():
@@ -302,17 +309,42 @@ def agent_references_resolve(
     registry: CapabilityRegistry,
     *,
     can_read: Callable[[], bool] | None = None,
+    load_route: Callable[[], ProviderRouteSelection] | None = None,
 ) -> bool:
-    try:
-        resolve_agent_limits(definition)
-    except ValueError:
-        return False
     return (
-        inspect_capability_bindings(definition, registry) == "resolved"
-        and inspect_skill_references(definition, registry, can_read=can_read)
-        in {"none", "resolved"}
-        and inspect_model_policy(definition) == "local_policy"
+        resolve_agent_references(definition, registry, can_read=can_read, load_route=load_route)
+        is not None
     )
+
+
+def resolve_agent_references(
+    definition: AgentDefinition,
+    registry: CapabilityRegistry,
+    *,
+    can_read: Callable[[], bool] | None = None,
+    load_route: Callable[[], ProviderRouteSelection] | None = None,
+) -> tuple[ProcedureRecord, ...] | None:
+    """Check the saved policies and resolve private references under current authority."""
+    if can_read is not None and not can_read():
+        return None
+    if not supports_agent_execution_policy(definition):
+        return None
+    if inspect_capability_bindings(definition, registry) != "resolved" or (
+        load_route is not None and can_read is not None and not can_read()
+    ):
+        return None
+    route = load_route() if load_route is not None else None
+    # Configuration loading can outlast the visit or a private procedure's grant.
+    if can_read is not None and not can_read():
+        return None
+    status, records = resolve_skill_references(definition, registry, can_read=can_read)
+    if (
+        status not in {"none", "resolved"}
+        or inspect_model_policy(definition) != "local_policy"
+        or (load_route is not None and (route is None or not allows_agent_route(definition, route)))
+    ):
+        return None
+    return records
 
 
 @dataclass(frozen=True, slots=True)
@@ -384,6 +416,15 @@ def resolve_agent_limits(definition: AgentDefinition) -> AgentLimits:
             retries, "max_read_retries", DEFAULT_AGENT_READ_RETRIES, MAX_AGENT_READ_RETRIES
         ),
     )
+
+
+def supports_agent_execution_policy(definition: AgentDefinition) -> bool:
+    """Use runtime admission rules when projecting eligibility for an agent."""
+    try:
+        resolve_agent_limits(definition)
+    except ValueError:
+        return False
+    return True
 
 
 def agent_capability_available(capability: Capability | None) -> bool:

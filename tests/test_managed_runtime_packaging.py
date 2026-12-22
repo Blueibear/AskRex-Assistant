@@ -161,11 +161,20 @@ def test_packaged_resources_require_every_voice_runtime_dependency(
 
 def test_electron_packaging_never_falls_back_to_machine_python() -> None:
     resolver = (ROOT / "gui/src/main/bridgeResolver.ts").read_text(encoding="utf-8")
-    packaged_block = resolver.split("if (app.isPackaged)", 1)[1].split(
-        "const bundledVenvPython", 1
-    )[0]
-    assert "resourcesPath, 'python', 'python.exe'" in packaged_block
-    assert "return 'python'" not in packaged_block
+    helper = resolver.split("function managedPythonPath(", 1)[1].split("\n}", 1)[0]
+    assert "return join(process.resourcesPath, 'python', executable)" in helper
+    for suffix in ("", "w"):
+        function = resolver.split(f"export function resolvePython{suffix}Command()", 1)[1]
+        packaged_block = function.split("if (app.isPackaged)", 1)[1].split(
+            "const bundledVenvPython", 1
+        )[0]
+        variable = f"managedPython{suffix}"
+        assert f"const {variable} = managedPythonPath('python{suffix}.exe')" in packaged_block
+        assert f"if (!existsSync({variable}))" in packaged_block
+        assert "throw new Error(" in packaged_block
+        assert [line.strip() for line in packaged_block.splitlines() if "return " in line] == [
+            f"return {variable}"
+        ]
 
 
 def test_runtime_builder_is_pinned_and_package_filters_private_config() -> None:

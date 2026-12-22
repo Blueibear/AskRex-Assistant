@@ -14,7 +14,7 @@ function callRexBackend(message: string, session: ElectronSessionIdentity): Prom
     const scriptPath = resolveBridgePath('rex_chat_bridge.py')
 
     const py = spawn(resolvePythonCommand(), [scriptPath], {
-      ...bridgeSpawnOptions(),
+      ...bridgeSpawnOptions('artifact-smoke-chat'),
       stdio: ['pipe', 'pipe', 'pipe']
     })
 

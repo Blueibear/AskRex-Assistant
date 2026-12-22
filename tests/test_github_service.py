@@ -74,12 +74,14 @@ class TestGitHubService:
         assert prs[0].title == "Test PR"
         assert prs[0].state == "open"
 
-    def test_create_issue_mock_mode(self):
+    @pytest.mark.parametrize("body, observed_body", [("Test body", "Test body"), ("", None)])
+    def test_create_issue_mock_mode(self, body, observed_body):
         """Test creating an issue in mock mode."""
         mock_data = {
             "POST:/repos/user/repo/issues": {
                 "number": 1,
                 "title": "Test Issue",
+                "body": observed_body,
                 "state": "open",
                 "html_url": "https://github.com/user/repo/issues/1",
                 "user": {"login": "user"},
@@ -88,11 +90,13 @@ class TestGitHubService:
                 "labels": [],
             }
         }
+        # Success is reported only after an independent read of the new issue.
+        mock_data["GET:/repos/user/repo/issues/1"] = dict(mock_data["POST:/repos/user/repo/issues"])
 
         service = GitHubService(mock_mode=True)
         service._mock_data = mock_data
 
-        issue = service.create_issue("user/repo", "Test Issue", "Test body")
+        issue = service.create_issue("user/repo", "Test Issue", body)
 
         assert issue.number == 1
         assert issue.title == "Test Issue"
@@ -104,6 +108,7 @@ class TestGitHubService:
             "POST:/repos/user/repo/pulls": {
                 "number": 1,
                 "title": "Test PR",
+                "body": "Test body",
                 "state": "open",
                 "html_url": "https://github.com/user/repo/pull/1",
                 "user": {"login": "user"},
@@ -113,6 +118,7 @@ class TestGitHubService:
                 "updated_at": "2024-01-01T00:00:00Z",
             }
         }
+        mock_data["GET:/repos/user/repo/pulls/1"] = dict(mock_data["POST:/repos/user/repo/pulls"])
 
         service = GitHubService(mock_mode=True)
         service._mock_data = mock_data
@@ -123,6 +129,81 @@ class TestGitHubService:
         assert pr.title == "Test PR"
         assert pr.head_branch == "feature"
         assert pr.base_branch == "main"
+
+    @staticmethod
+    def _created_issue(**changes):
+        issue = {
+            "number": 7,
+            "title": "Test Issue",
+            "body": "Test body",
+            "state": "open",
+            "html_url": "https://github.com/user/repo/issues/7",
+            "user": {"login": "user"},
+            "created_at": "2024-01-01T00:00:00Z",
+            "updated_at": "2024-01-01T00:00:00Z",
+            "labels": [],
+        }
+        return {**issue, **changes}
+
+    @pytest.mark.parametrize(
+        "read_back",
+        [
+            None,  # the new issue cannot be read
+            {"title": "Different title"},
+            {"body": "Different body"},
+            {"body": None},
+            {"number": 8},
+            {"html_url": "http://github.com/user/repo/issues/7"},
+        ],
+    )
+    def test_create_issue_without_confirming_read_is_unverified(self, read_back):
+        """An accepted POST alone, or a read that disagrees, is never reported as created."""
+        from rex.github_service import GitHubWriteUnverified
+
+        mock_data = {"POST:/repos/user/repo/issues": self._created_issue()}
+        if read_back is not None:
+            mock_data["GET:/repos/user/repo/issues/7"] = self._created_issue(**read_back)
+        service = GitHubService(mock_mode=True)
+        service._mock_data = mock_data
+
+        with pytest.raises(GitHubWriteUnverified) as raised:
+            service.create_issue("user/repo", "Test Issue", "Test body")
+        assert raised.value.number == 7
+        assert "may exist" in str(raised.value)
+
+    def test_create_issue_with_unnumbered_acceptance_is_unverified(self):
+        from rex.github_service import GitHubWriteUnverified
+
+        service = GitHubService(mock_mode=True)
+        service._mock_data = {"POST:/repos/user/repo/issues": {"message": "accepted"}}
+        with pytest.raises(GitHubWriteUnverified):
+            service.create_issue("user/repo", "Test Issue", "Test body")
+
+    @pytest.mark.parametrize(
+        "mismatch", [{"base": {"ref": "release"}}, {"head": {"ref": "other"}}, {"body": "other"}]
+    )
+    def test_create_pr_read_back_must_match_both_branches_and_body(self, mismatch):
+        from rex.github_service import GitHubWriteUnverified
+
+        accepted = {
+            "number": 3,
+            "title": "Test PR",
+            "body": "Test body",
+            "state": "open",
+            "html_url": "https://github.com/user/repo/pull/3",
+            "user": {"login": "user"},
+            "head": {"ref": "feature"},
+            "base": {"ref": "main"},
+            "created_at": "2024-01-01T00:00:00Z",
+            "updated_at": "2024-01-01T00:00:00Z",
+        }
+        service = GitHubService(mock_mode=True)
+        service._mock_data = {
+            "POST:/repos/user/repo/pulls": accepted,
+            "GET:/repos/user/repo/pulls/3": {**accepted, **mismatch},
+        }
+        with pytest.raises(GitHubWriteUnverified):
+            service.create_pr("user/repo", "feature", "main", "Test PR", "Test body")
 
     def test_get_token_missing(self):
         """Test that missing token raises error."""

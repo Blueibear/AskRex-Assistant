@@ -5,7 +5,7 @@ import { WaveformVisualizer } from '../components/voice/WaveformVisualizer'
 import { useMicrophoneCapture } from '../components/voice/useMicrophoneCapture'
 import { EmptyState } from '../components/ui/EmptyState'
 import { Tooltip } from '../components/ui/Tooltip'
-import type { ChatStreamCancelHandle, VoiceSettings, VoiceTranscriptEntry } from '../types/ipc'
+import type { ChatStreamCancelHandle, VoiceSettings, VoiceTranscriptEntry, WakeDetectorStatus } from '../types/ipc'
 import { voiceProvider } from '../types/voiceProvider'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -81,40 +81,83 @@ interface WakeWordStatusBadgeProps {
   state: VoiceState
 }
 
-const statusConfig: Record<string, { label: string; color: string }> = {
-  inactive: { label: 'Inactive', color: 'bg-surface-raised text-text-muted' },
-  starting: { label: 'Starting voice mode', color: 'bg-accent/20 text-accent' },
-  idle: { label: 'Idle', color: 'bg-surface-raised text-text-muted' },
-  listening_wake: { label: 'Listening for wake word', color: 'bg-red-600/20 text-red-400' },
-  detected: { label: 'Wake word detected', color: 'bg-red-600/20 text-red-400' },
-  followup: { label: 'Listening for your answer', color: 'bg-red-600/20 text-red-400' },
-  processing: { label: 'Processing', color: 'bg-accent/20 text-accent' },
-  speaking: { label: 'Speaking', color: 'bg-green-600/20 text-green-400' },
-  cooldown: { label: 'Resetting microphone', color: 'bg-accent/20 text-accent' },
+const statusConfig: Record<VoiceState | 'inactive', { label: string; color: string; dot: string }> = {
+  inactive: { label: 'Inactive', color: 'bg-surface-raised text-text-muted', dot: 'bg-text-muted' },
+  starting: { label: 'Starting voice mode', color: 'bg-accent/20 text-accent', dot: 'bg-accent animate-pulse' },
+  idle: { label: 'Idle', color: 'bg-surface-raised text-text-muted', dot: 'bg-text-muted' },
+  wake_listening: { label: 'Listening for wake word', color: 'bg-red-600/20 text-red-400', dot: 'bg-red-400 animate-pulse' },
+  listening: { label: 'Wake word detected', color: 'bg-red-600/20 text-red-400', dot: 'bg-red-400 animate-pulse' },
+  followup_listening: { label: 'Listening for your answer', color: 'bg-red-600/20 text-red-400', dot: 'bg-red-400 animate-pulse' },
+  processing: { label: 'Processing', color: 'bg-accent/20 text-accent', dot: 'bg-accent animate-spin' },
+  speaking: { label: 'Speaking', color: 'bg-green-600/20 text-green-400', dot: 'bg-green-400 animate-pulse' },
+  cooldown: { label: 'Resetting microphone', color: 'bg-accent/20 text-accent', dot: 'bg-accent animate-pulse' },
+}
+
+const wakeDetectorLabels: Record<WakeDetectorStatus['backend'], string> = {
+  openwakeword: 'Built-in wake word',
+  custom_onnx: 'Custom ONNX wake word',
+  custom_embedding: 'Custom voice embedding',
+}
+
+const wakeFallbackMessages: Record<NonNullable<WakeDetectorStatus['fallbackReason']>, string> = {
+  asset_missing_or_empty: 'The custom wake-word file is missing or empty.',
+  asset_load_failed: 'The custom wake-word file could not be loaded.',
+  asset_unreadable: 'The custom wake-word file could not be accessed. Check file permissions.',
+  custom_model_unreliable: 'The custom detector reported a high score on quiet audio.',
+  builtin_keyword_unavailable: 'The selected built-in phrase was unavailable.',
+}
+
+function WakeDetectorSummary({ detector }: { detector: WakeDetectorStatus }): React.ReactElement {
+  return (
+    <p className="text-center text-sm text-text-muted" role="status">
+      {wakeDetectorLabels[detector.backend]}
+      {detector.fallbackReason && (
+        <> (fallback). {wakeFallbackMessages[detector.fallbackReason]} Check Voice settings.</>
+      )}
+    </p>
+  )
+}
+
+function VoiceModeHint({ state, label }: { state: VoiceState; label: string | null }): React.ReactElement | null {
+  switch (state) {
+    case 'idle':
+      return (
+        <p className="max-w-xs text-center text-xs text-danger" role="status" aria-live="polite">
+          Voice bridge is idle, so wake listening is not armed. Stop and start wake word mode again.
+        </p>
+      )
+    case 'wake_listening':
+      return (
+        <p className="max-w-xs text-center text-xs text-text-muted">
+          Waiting for the configured wake word. If nothing happens when you say it, check the selected microphone and wake-word threshold in Settings, or use Hold to talk for immediate capture.
+        </p>
+      )
+    case 'followup_listening':
+      return (
+        <p className="max-w-xs text-center text-xs text-text-muted" role="status" aria-live="polite">
+          Rex is waiting for your answer. You can reply now without saying the wake word again.
+        </p>
+      )
+    case 'cooldown':
+      return (
+        <p className="max-w-xs text-center text-xs text-text-muted" role="status" aria-live="polite">
+          Resetting the detector before listening again.
+        </p>
+      )
+    case 'speaking':
+      if (!label) return null
+      return (
+        <p className="max-w-xs text-center text-xs text-text-muted" role="status" aria-live="polite">
+          {label}
+        </p>
+      )
+    default:
+      return null
+  }
 }
 
 const WakeWordStatusBadge: React.FC<WakeWordStatusBadgeProps> = ({ isActive, state }) => {
-  let key: string
-  if (!isActive) {
-    key = 'inactive'
-  } else if (state === 'starting') {
-    key = 'starting'
-  } else if (state === 'wake_listening') {
-    key = 'listening_wake'
-  } else if (state === 'idle') {
-    key = 'idle'
-  } else if (state === 'listening') {
-    key = 'detected'
-  } else if (state === 'followup_listening') {
-    key = 'followup'
-  } else if (state === 'processing') {
-    key = 'processing'
-  } else if (state === 'cooldown') {
-    key = 'cooldown'
-  } else {
-    key = 'speaking'
-  }
-  const cfg = statusConfig[key] ?? statusConfig['inactive']!
+  const cfg = isActive ? statusConfig[state] ?? statusConfig.speaking : statusConfig.inactive
 
   return (
     <div className="flex items-center gap-2">
@@ -125,21 +168,7 @@ const WakeWordStatusBadge: React.FC<WakeWordStatusBadgeProps> = ({ isActive, sta
         className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium select-none ${cfg.color}`}
       >
         <span
-          className={`w-1.5 h-1.5 rounded-full ${
-            key === 'detected'
-              ? 'bg-red-400 animate-pulse'
-              : key === 'starting'
-                ? 'bg-accent animate-pulse'
-              : key === 'listening_wake' || key === 'followup'
-                ? 'bg-red-400 animate-pulse'
-                : key === 'processing'
-                  ? 'bg-accent animate-spin'
-                  : key === 'cooldown'
-                    ? 'bg-accent animate-pulse'
-                  : key === 'speaking'
-                    ? 'bg-green-400 animate-pulse'
-                    : 'bg-text-muted'
-          }`}
+          className={`w-1.5 h-1.5 rounded-full ${cfg.dot}`}
           aria-hidden="true"
         />
         {cfg.label}
@@ -633,6 +662,7 @@ const MicOffIcon: React.FC = () => (
 
 export function VoicePage(): React.ReactElement {
   const [voiceState, setVoiceState] = useState<VoiceState>('idle')
+  const [wakeDetector, setWakeDetector] = useState<WakeDetectorStatus>()
   const [isActive, setIsActive] = useState(false)
   const [startingWakeMode, setStartingWakeMode] = useState(false)
   const [voiceStatusLabel, setVoiceStatusLabel] = useState<string | null>(null)
@@ -832,10 +862,11 @@ export function VoicePage(): React.ReactElement {
     setTranscripts([])
   }, [])
 
-  const handleVoiceState = useCallback((state: string) => {
+  const handleVoiceState = useCallback((state: string, detector?: WakeDetectorStatus) => {
     if (!isKnownVoiceState(state)) return
 
     setVoiceState(state)
+    setWakeDetector(detector)
     setIsActive(isWakeSessionActive(state))
     setStartingWakeMode(state === 'starting')
 
@@ -851,6 +882,7 @@ export function VoicePage(): React.ReactElement {
 
   const handleVoiceError = useCallback((err: string) => {
     setError(err)
+    setWakeDetector(undefined)
     setVoiceState('idle')
     setIsActive(false)
     setStartingWakeMode(false)
@@ -862,8 +894,12 @@ export function VoicePage(): React.ReactElement {
   }, [])
 
   useEffect(() => {
+    let receivedVoiceState = false
     const cleanup = window.rex.attachVoiceSession(
-      handleVoiceState,
+      (state, detector) => {
+        receivedVoiceState = true
+        handleVoiceState(state, detector)
+      },
       handleVoiceTranscript,
       handleVoiceError,
       handleVoiceStatus
@@ -873,16 +909,16 @@ export function VoicePage(): React.ReactElement {
     void window.rex
       .getStatus()
       .then((result) => {
-        if (cancelled) return
+        if (cancelled || receivedVoiceState) return
         const status = result.status ?? 'idle'
         if (isKnownVoiceState(status)) {
-          handleVoiceState(status)
+          handleVoiceState(status, result.wakeDetector)
         } else {
           handleVoiceState('idle')
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!cancelled && !receivedVoiceState) {
           handleVoiceState('idle')
         }
       })
@@ -900,6 +936,7 @@ export function VoicePage(): React.ReactElement {
       setTranscripts([])
       setStartingWakeMode(true)
       setVoiceState('starting')
+      setWakeDetector(undefined)
       setVoiceStatusLabel('Starting bridge process')
       try {
         const microphoneLabel = selectedMicId
@@ -912,12 +949,10 @@ export function VoicePage(): React.ReactElement {
           handleVoiceStatus,
           microphoneLabel ? { microphoneLabel } : undefined
         )
-        setIsActive(true)
-        setVoiceState('wake_listening')
-        setVoiceStatusLabel('Ready and listening for wake word')
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e))
         setVoiceState('idle')
+        setWakeDetector(undefined)
       } finally {
         setStartingWakeMode(false)
       }
@@ -925,6 +960,7 @@ export function VoicePage(): React.ReactElement {
       await window.rex.stopVoice()
       setIsActive(false)
       setVoiceState('idle')
+      setWakeDetector(undefined)
       setVoiceStatusLabel(null)
     }
   }, [
@@ -981,6 +1017,7 @@ export function VoicePage(): React.ReactElement {
     )
   }
 
+  const wakeModeEnabled = isActive || startingWakeMode
   const showTranscriptPanel =
     transcripts.length > 0 || voiceState === 'listening' || voiceState === 'followup_listening'
 
@@ -988,6 +1025,7 @@ export function VoicePage(): React.ReactElement {
     <div className="flex flex-col items-center justify-start h-full pt-8 gap-6 overflow-y-auto pb-8">
       {/* Wake word status indicator */}
       <WakeWordStatusBadge isActive={isActive} state={voiceState} />
+      {wakeModeEnabled && wakeDetector && <WakeDetectorSummary detector={wakeDetector} />}
 
       {/* Audio waveform visualization */}
       <WaveformVisualizer state={voiceState} width={320} height={80} />
@@ -995,7 +1033,7 @@ export function VoicePage(): React.ReactElement {
       {/* Main voice loop toggle (wake-word mode) */}
       <VoiceToggle
         state={voiceState}
-        isActive={isActive || startingWakeMode}
+        isActive={wakeModeEnabled}
         busy={startingWakeMode}
         onToggle={() => void handleToggle()}
       />
@@ -1012,35 +1050,7 @@ export function VoicePage(): React.ReactElement {
         </div>
       )}
 
-      {isActive && voiceState === 'idle' && (
-        <p className="max-w-xs text-center text-xs text-danger" role="status" aria-live="polite">
-          Voice bridge is idle, so wake listening is not armed. Stop and start wake word mode again.
-        </p>
-      )}
-
-      {isActive && voiceState === 'wake_listening' && (
-        <p className="max-w-xs text-center text-xs text-text-muted">
-          Waiting for the configured wake word. If nothing happens when you say it, check the selected microphone and wake-word threshold in Settings, or use Hold to talk for immediate capture.
-        </p>
-      )}
-
-      {isActive && voiceState === 'followup_listening' && (
-        <p className="max-w-xs text-center text-xs text-text-muted" role="status" aria-live="polite">
-          Rex is waiting for your answer. You can reply now without saying the wake word again.
-        </p>
-      )}
-
-      {isActive && voiceState === 'cooldown' && (
-        <p className="max-w-xs text-center text-xs text-text-muted" role="status" aria-live="polite">
-          Resetting the detector before listening again.
-        </p>
-      )}
-
-      {isActive && voiceState === 'speaking' && voiceStatusLabel && (
-        <p className="max-w-xs text-center text-xs text-text-muted" role="status" aria-live="polite">
-          {voiceStatusLabel}
-        </p>
-      )}
+      {isActive && <VoiceModeHint key={voiceState} state={voiceState} label={voiceStatusLabel} />}
 
       {/* Separator */}
       <div className="w-full max-w-xs border-t border-white/10 pt-4 flex flex-col items-center gap-4">

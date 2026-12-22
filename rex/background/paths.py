@@ -20,6 +20,10 @@ class BackgroundPaths:
     voice_recovery_file: Path
     supervisor_lock: Path
 
+    @property
+    def config_file(self) -> Path:
+        return self.runtime_root / "config" / "rex_config.json"
+
     @classmethod
     def from_runtime_root(cls, runtime_root: Path) -> BackgroundPaths:
         """Resolve canonical paths without creating runtime state as a side effect."""

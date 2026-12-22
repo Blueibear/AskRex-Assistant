@@ -37,6 +37,7 @@ def _grant(**overrides) -> GitHubGrant:
         "expires_at": NOW + timedelta(minutes=30),
         "credential_ref": "vault:github/app/installation-1",
         "installation_id": 1,
+        "rex_owner_user_id": "alice",
     }
     values.update(overrides)
     return GitHubGrant(**values)
@@ -61,7 +62,12 @@ def _authority(grants=None, policies=None) -> GitHubAuthority:
 
 
 def _request(operation=GitHubOperation.READ, **overrides) -> GitHubRequest:
-    values = {"operation": operation, "repository": REPO, "owner": "example-owner"}
+    values = {
+        "operation": operation,
+        "repository": REPO,
+        "owner": "example-owner",
+        "user_id": "alice",
+    }
     values.update(overrides)
     return GitHubRequest(**values)
 
@@ -70,6 +76,12 @@ def test_read_with_a_valid_grant_and_policy_is_allowed() -> None:
     decision = _authority().evaluate(_request())
     assert decision.decision is Decision.ALLOW
     assert decision.audit_record()["reason"] == "allowed"
+
+
+def test_read_cannot_select_another_owners_private_grant() -> None:
+    assert _authority().evaluate(_request(user_id="bob")).reason == "no_grant"
+    shared = _grant(rex_owner_user_id=None)
+    assert _authority(grants=[shared]).evaluate(_request(user_id=None)).allowed
 
 
 @pytest.mark.parametrize(

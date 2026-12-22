@@ -7,12 +7,18 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from rex.doctor import (
+    AudioCheckState,
     CheckResult,
     DiagnosticsReport,
     Status,
+    check_audio_input_device,
+    check_audio_output_device,
     check_binary,
     check_config_file,
     check_config_permissions,
@@ -24,6 +30,57 @@ from rex.doctor import (
     check_python_version,
     run_diagnostics,
 )
+
+
+@pytest.mark.parametrize(
+    ("direction", "check"),
+    [("input", check_audio_input_device), ("output", check_audio_output_device)],
+)
+@pytest.mark.parametrize("saved_index", [None, 1, 2, 3])
+def test_audio_inventory_checks_saved_selection(monkeypatch, direction, check, saved_index):
+    channels = f"max_{direction}_channels"
+    devices = [
+        {"name": "System default", channels: 1},
+        {"name": "Saved device", channels: 1},
+        {"name": "Other direction", channels: 0},
+    ]
+    monkeypatch.delenv("ASKREX_DEVELOPER_CONTAINER", raising=False)
+    monkeypatch.setattr(
+        "rex.config_manager.read_config_snapshot",
+        lambda: {"audio": {f"{direction}_device_index": saved_index}},
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sounddevice",
+        SimpleNamespace(
+            default=SimpleNamespace(device=(0, 0)),
+            query_devices=lambda *, kind=None: devices if kind is None else devices[0],
+        ),
+    )
+
+    result = check()
+
+    if saved_index in {2, 3}:
+        assert result.status is Status.ERROR
+        assert result.audio_state is AudioCheckState.SELECTION_UNAVAILABLE
+        assert "Settings > Voice" in result.details
+        assert "System default" not in result.message
+    else:
+        assert result.status is Status.OK
+        selected_name = devices[1 if saved_index == 1 else 0]["name"]
+        assert selected_name in result.message.split(" (available:", 1)[0]
+        assert "has not been tested" in result.message
+
+
+def test_audio_inventory_withholds_default_when_saved_settings_cannot_be_read(monkeypatch):
+    monkeypatch.delenv("ASKREX_DEVELOPER_CONTAINER", raising=False)
+    with patch("rex.config_manager.read_config_snapshot", side_effect=OSError("private detail")):
+        result = check_audio_input_device()
+
+    assert result.status is Status.ERROR
+    assert result.audio_state is AudioCheckState.QUERY_FAILED
+    assert "Settings > Voice" in result.details
+    assert "private detail" not in result.message + result.details
 
 
 class TestCheckResult:
@@ -194,11 +251,17 @@ class TestConfigFileCheck:
 class TestEnvFileCheck:
     """Tests for .env file checking."""
 
-    def test_env_not_found(self):
-        """Test when .env file doesn't exist."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            result = check_env_file(Path(tmpdir))
-            assert result.status == Status.WARNING
+    @pytest.mark.parametrize("packaged", [False, True])
+    def test_missing_env_is_expected_with_vault_only_credentials(self, tmp_path, packaged):
+        (tmp_path / ".env.example").touch()
+        env = {}
+        if packaged:
+            env.update(ASKREX_PACKAGED="1", REX_ALLOW_PLAINTEXT_CREDENTIAL_FALLBACK="1")
+        with patch.dict(os.environ, env, clear=True):
+            result = check_env_file(tmp_path)
+        assert result.status == Status.INFO
+        assert "vault" in result.message
+        assert not result.release_blocking
 
     def test_env_found(self):
         """Test when .env file exists."""
@@ -215,9 +278,13 @@ class TestEnvFileCheck:
             example_file = Path(tmpdir) / ".env.example"
             example_file.write_text("EXAMPLE_VAR=value")
 
-            result = check_env_file(Path(tmpdir))
+            with patch.dict(
+                os.environ, {"REX_ALLOW_PLAINTEXT_CREDENTIAL_FALLBACK": "1"}, clear=True
+            ):
+                result = check_env_file(Path(tmpdir))
             assert result.status == Status.WARNING
             assert "example" in result.message.lower()
+            assert "vault" in result.details
 
 
 class TestCredentialVaultBackendCheck:
@@ -254,19 +321,21 @@ class TestEnvironmentVariablesCheck:
             assert result.status == Status.INFO
             assert "plaintext" in result.message.lower()
 
-    def test_some_api_keys(self):
-        """Test when some API keys are set."""
-        with patch.dict(
-            os.environ,
-            {"OPENAI_API_KEY": "sk-test123"},  # pragma: allowlist secret
-            clear=True,
-        ):
+    @pytest.mark.parametrize("packaged", [False, True])
+    def test_plaintext_api_key_is_ignored_in_vault_only_mode(self, packaged):
+        env = {"OPENAI_API_KEY": "synthetic-ignored-value"}  # pragma: allowlist secret
+        if packaged:
+            env.update(ASKREX_PACKAGED="1", REX_ALLOW_PLAINTEXT_CREDENTIAL_FALLBACK="1")
+        with patch.dict(os.environ, env, clear=True):
             result = check_environment_variables()
-            assert result.status in (Status.OK, Status.INFO)
+        assert result.status == Status.INFO
+        assert "disabled" in result.message.lower()
+        assert env["OPENAI_API_KEY"] not in (result.message + result.details)
 
     def test_all_api_keys(self):
         """Test when all common API keys are set."""
         env_vars = {
+            "REX_ALLOW_PLAINTEXT_CREDENTIAL_FALLBACK": "1",
             "OPENAI_API_KEY": "sk-test",  # pragma: allowlist secret
             "OLLAMA_API_KEY": "ollama-test",  # pragma: allowlist secret
             "BRAVE_API_KEY": "brave-test",  # pragma: allowlist secret

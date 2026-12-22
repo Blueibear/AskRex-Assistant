@@ -91,9 +91,8 @@ ALWAYS_HUMAN_GATED = frozenset(
 # Operations an agent or automation may never request, even with approval.
 AGENT_FORBIDDEN = frozenset({GitHubOperation.ADMIN, GitHubOperation.DESTRUCTIVE})
 
-# Trusted runtime marker for agent/automation execution.  Set only by the
-# canonical runtime (a future AgentRuntime run, a scheduler trigger); a
-# request flag can add this restriction but can never remove it.
+# Additional restriction for automation outside AgentRuntime. A request
+# flag may add a restriction but cannot remove either trusted context.
 _AGENT_RUN: ContextVar[str | None] = ContextVar("askrex_github_agent_run", default=None)
 
 
@@ -110,6 +109,12 @@ def agent_run_context(agent_id: str) -> Iterator[None]:
 
 
 def current_agent_run() -> str | None:
+    """Keep even a closing or cancelled invocation restricted until scope exit."""
+    from rex.agents.invocation import current_agent_invocation
+
+    invocation = current_agent_invocation()
+    if invocation is not None:
+        return invocation.run.agent_id
     return _AGENT_RUN.get()
 
 
@@ -127,6 +132,7 @@ class GitHubGrant:
     revoked: bool = False
     rex_owner_user_id: str | None = None
     observation_repository_id: int | None = None
+    require_human_approval: bool = False
 
     def __post_init__(self) -> None:
         if self.expires_at.tzinfo is None:
@@ -172,6 +178,8 @@ class GitHubRequest:
     # code computes the digest from the arguments it will send.
     user_id: str | None = None
     action_digest: str | None = None
+    # The enclosing Rex tool policy may require stricter approval.
+    require_human_approval: bool = False
 
 
 @dataclass(frozen=True)
@@ -185,9 +193,10 @@ class GitHubDecision:
     # The vault reference of the grant this decision evaluated.  The caller
     # must use exactly this credential for the mutation.
     credential_ref: str | None = None
-    # Set when the decision relies on a ledger approval that must be consumed
-    # at the mutation boundary (see GitHubAuthority.authorize_mutation).
+    # Exact binding from the evaluated grant. A required approval can be
+    # previewed with it. An allowed decision must consume it before mutation.
     approval_binding: ApprovalBinding | None = None
+    rex_owner_user_id: str | None = field(default=None, repr=False)
 
     @property
     def allowed(self) -> bool:
@@ -314,7 +323,15 @@ class GitHubAuthority:
                 return _deny(request, "protected_branch_write_forbidden", policy)
 
         if observation_credential is None:
-            grant, failure = self._grant_for(repository, owner)
+            is_write = request.operation is not GitHubOperation.READ
+            if is_write:
+                if request.user_id is None:
+                    return _deny(request, "write_identity_required", policy)
+                try:
+                    validate_user_id(request.user_id)
+                except ValueError:
+                    return _deny(request, "write_identity_required", policy)
+            grant, failure = self._grant_for(repository, owner, request.user_id, is_write=is_write)
         else:
             matching = [
                 candidate
@@ -344,6 +361,12 @@ class GitHubAuthority:
             failure = "allowed"
         if grant is None:
             return _deny(request, failure, policy)
+        if (
+            request.operation is GitHubOperation.ISSUE_WRITE
+            and grant.kind is GrantKind.APP_INSTALLATION
+            and (by_agent or current_agent_run() is not None)
+        ):
+            return _deny(request, "agent_issue_app_forbidden", policy)
         missing = tuple(
             name
             for name, level in _REQUIRED_PERMISSIONS[request.operation]
@@ -353,8 +376,15 @@ class GitHubAuthority:
             return _deny(request, "insufficient_grant", policy, missing_permissions=missing)
 
         revision = policy.policy_revision if policy else None
-        needs_approval = request.operation in ALWAYS_HUMAN_GATED or (
-            policy is not None and request.operation in policy.require_approval
+        needs_approval = (
+            request.require_human_approval
+            or (grant.require_human_approval and request.operation is not GitHubOperation.READ)
+            or request.operation in ALWAYS_HUMAN_GATED
+            or (policy is not None and request.operation in policy.require_approval)
+            or (
+                request.operation is not GitHubOperation.READ
+                and request.approval_digest is not None
+            )
         )
         binding: ApprovalBinding | None = None
         if needs_approval:
@@ -362,7 +392,8 @@ class GitHubAuthority:
             # operation, branch, argument digest, credential grant, and
             # policy revision counts.  Any other string, a well-formed hash,
             # or a missing ledger is "approval required", never "allow".
-            status, binding = self._approval_status(request, grant, revision)
+            binding = self._binding(request, grant, revision)
+            status = self._approval_status(request, binding)
             if status is not ApprovalCheck.VALID:
                 return GitHubDecision(
                     Decision.REQUIRE_APPROVAL,
@@ -371,6 +402,7 @@ class GitHubAuthority:
                     request.repository,
                     revision,
                     credential_ref=grant.credential_ref,
+                    approval_binding=binding,
                 )
         return GitHubDecision(
             Decision.ALLOW,
@@ -380,6 +412,7 @@ class GitHubAuthority:
             revision,
             credential_ref=grant.credential_ref,
             approval_binding=binding,
+            rex_owner_user_id=grant.rex_owner_user_id,
         )
 
     def authorize_mutation(self, request: GitHubRequest) -> GitHubDecision:
@@ -414,6 +447,46 @@ class GitHubAuthority:
             )
         return decision
 
+    def write_grant_is_current(self, decision: GitHubDecision) -> bool:
+        """Check transport admission without checking or consuming approval again."""
+        if (
+            not decision.allowed
+            or decision.operation is GitHubOperation.READ
+            or not decision.repository
+            or not decision.rex_owner_user_id
+        ):
+            return False
+        repository = decision.repository.lower()
+        policy = self._policies.get(repository)
+        if (
+            policy is None
+            or policy.policy_revision != decision.policy_revision
+            or decision.operation not in policy.allowed
+        ):
+            return False
+        grant, _ = self._grant_for(
+            repository, repository.split("/", 1)[0], decision.rex_owner_user_id, is_write=True
+        )
+        return (
+            grant is not None
+            and grant.credential_ref == decision.credential_ref
+            and grant.expires_at > self._clock()
+            and not (
+                decision.operation is GitHubOperation.ISSUE_WRITE
+                and grant.kind is GrantKind.APP_INSTALLATION
+                and current_agent_run() is not None
+            )
+            and (not grant.require_human_approval or decision.approval_binding is not None)
+            and (
+                decision.approval_binding is None
+                or grant.installation_id == decision.approval_binding.installation_id
+            )
+            and all(
+                _LEVELS.get(grant.permissions.get(name, "none"), 0) >= _LEVELS[level]
+                for name, level in _REQUIRED_PERMISSIONS[decision.operation]
+            )
+        )
+
     def approval_binding_for(self, request: GitHubRequest) -> ApprovalBinding | None:
         """The binding a human must approve for *request*, or ``None``.
 
@@ -423,11 +496,7 @@ class GitHubAuthority:
         decision = self.evaluate(replace(request, approval_digest=None))
         if decision.decision is not Decision.REQUIRE_APPROVAL:
             return None
-        repository = request.repository.lower() if request.repository else None
-        grant, _failure = self._grant_for(repository, request.owner.lower())
-        if grant is None:
-            return None
-        return self._binding(request, grant, decision.policy_revision)
+        return decision.approval_binding
 
     @staticmethod
     def _binding(
@@ -447,20 +516,26 @@ class GitHubAuthority:
         )
 
     def _approval_status(
-        self, request: GitHubRequest, grant: GitHubGrant, revision: str | None
-    ) -> tuple[ApprovalCheck, ApprovalBinding | None]:
+        self, request: GitHubRequest, binding: ApprovalBinding | None
+    ) -> ApprovalCheck:
         if self._approvals is None or request.approval_digest is None:
-            return ApprovalCheck.UNKNOWN, None
-        binding = self._binding(request, grant, revision)
+            return ApprovalCheck.UNKNOWN
         if binding is None:
-            return ApprovalCheck.MISMATCH, None
-        return self._approvals.check(request.approval_digest, binding), binding
+            return ApprovalCheck.MISMATCH
+        return self._approvals.check(request.approval_digest, binding)
 
-    def _grant_for(self, repository: str | None, owner: str) -> tuple[GitHubGrant | None, str]:
+    def _grant_for(
+        self, repository: str | None, owner: str, user_id: str | None, *, is_write: bool
+    ) -> tuple[GitHubGrant | None, str]:
         now = self._clock()
         failure = "no_grant"
+        selected = None
         for grant in self._grant_source():
             if grant.observation_repository_id is not None:
+                continue
+            if grant.rex_owner_user_id != user_id and (
+                is_write or grant.rex_owner_user_id is not None
+            ):
                 continue
             if grant.owner != owner:
                 failure = "wrong_owner" if failure == "no_grant" else failure
@@ -474,8 +549,12 @@ class GitHubAuthority:
             if grant.expires_at <= now:
                 failure = "grant_expired"
                 continue
-            return grant, "allowed"
-        return None, failure
+            if not is_write:
+                return grant, "allowed"
+            if selected is not None:
+                return None, "write_grant_ambiguous"
+            selected = grant
+        return (selected, "allowed") if selected is not None else (None, failure)
 
 
 __all__ = [

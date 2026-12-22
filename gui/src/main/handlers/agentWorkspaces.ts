@@ -23,6 +23,7 @@ import { FILE_AGENT_REVIEW_MS, reviewFileAgentInDialogs } from './fileAgentRevie
 const SCOPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const MCP_SERVER = /^[a-z0-9][a-z0-9_-]{0,47}$/
 const MCP_TOOL = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/
+const MCP_RESOURCE_NON_PRINTABLE = /(?! )[\p{C}\p{Z}]/u
 const MCP_ENDPOINT = /^https?:\/\/(?:127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?(\/[A-Za-z0-9._~/-]*)$/
 const AGENT_STATES = ['draft', 'validated', 'approved', 'active', 'paused', 'revoked'] as const
 const REQUEST_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
@@ -54,6 +55,10 @@ function isNote(value: unknown): value is string {
 
 function isRevision(value: unknown): value is string | null {
   return value === null || (typeof value === 'string' && /^[0-9a-f]{64}$/.test(value))
+}
+
+function isWorkspaceGrantRevision(value: unknown): value is string {
+  return typeof value === 'string' && (value === 'legacy' || /^[0-9a-f]{32}$/.test(value))
 }
 
 function isDraftText(value: unknown, limit: number): value is string {
@@ -229,28 +234,135 @@ type AgentDraftConfirmationResult =
   | { status: Exclude<AgentDraftLifecycleResult['status'], 'approved' | 'validated'> }
 type AgentConfirmation = 'approve' | 'activate' | 'resume' | 'reapprove' | AgentRestriction
 const AGENT_CONFIRMATION = {
-  approve: { label: 'Approve draft', message: 'Approve this validated agent draft?',
+  approve: { preview: 'get_validated_agent_draft', ready: 'draft_approval_ready',
+    label: 'Approve draft', message: 'Approve this validated agent draft?',
     detail: 'Save approval for this exact revision. Activation requires a separate step.',
     flag: '--approve-agent', action: 'approve_agent_draft' },
-  activate: { label: 'Activate agent', message: 'Activate this approved agent?',
+  activate: { preview: 'get_approved_agent_draft', ready: 'draft_activation_ready',
+    label: 'Activate agent', message: 'Activate this approved agent?',
     detail: 'Activate this exact revision if the local model is ready. Scheduled runs, calendar runs, and Inbox notices each require separate approval in Context & Privacy.',
     flag: '--activate-agent', action: 'activate_agent_draft' },
-  resume: { label: 'Resume agent', message: 'Resume this paused agent?',
+  resume: { preview: 'get_paused_agent_draft', ready: 'draft_resume_ready',
+    label: 'Resume agent', message: 'Resume this paused agent?',
     detail: 'Allow interactive runs for this exact revision if the local model is ready.',
     flag: '--resume-agent', action: 'resume_agent' },
-  reapprove: { label: 'Approve again', message: 'Approve this revoked agent again?',
+  reapprove: { preview: 'get_revoked_agent_draft', ready: 'draft_approval_ready',
+    label: 'Approve again', message: 'Approve this revoked agent again?',
     detail: 'Save new approval for this exact revision. Activation requires a separate step.',
     flag: '--reapprove-agent', action: 'reapprove_agent' },
-  pause: { label: 'Pause agent', message: 'Pause this agent?',
+  pause: { preview: 'get_agent_revision', ready: 'agent_revision_ready',
+    label: 'Pause agent', message: 'Pause this agent?',
     detail: 'The agent cannot start new runs while paused.', flag: '--restrict-agent', action: 'restrict_agent' },
-  revoke: { label: 'Revoke approval', message: 'Revoke approval for this agent?',
+  revoke: { preview: 'get_agent_revision', ready: 'agent_revision_ready',
+    label: 'Revoke approval', message: 'Revoke approval for this agent?',
     detail: 'The agent will lose approval to run. Existing records are preserved.',
     flag: '--restrict-agent', action: 'restrict_agent' },
-  private_memory: { label: 'Stop memory use', message: 'Stop this agent using its private memory?',
+  private_memory: { preview: 'get_agent_revision', ready: 'agent_revision_ready',
+    label: 'Stop memory use', message: 'Stop this agent using its private memory?',
     detail: 'The agent keeps its current status but can no longer read its private notes. ' +
       'A run that already started stops. The saved notes are kept.',
     flag: '--restrict-agent', action: 'restrict_agent' }
 } as const
+
+type AgentChangeTarget = { agent_id: string; workspace: string; expected_revision: string }
+type AgentChangeFields =
+  | { confirmed_activation: string }
+  | { workspace_grant_revision: string; confirmed_approval: string }
+  | { workspace_grant_revision: string; restriction: AgentRestriction }
+type AgentChangeReview =
+  | { status: 'ready'; name: string; fields: AgentChangeFields }
+  | { status: 'blocked' | 'conflict' | 'unavailable' }
+
+function agentChangeTarget(agentId: unknown, scope: unknown, revision: unknown): AgentChangeTarget | null {
+  if (!isScope(agentId) || !isScope(scope) || typeof revision !== 'string' || !isRevision(revision)) return null
+  return { agent_id: agentId, workspace: scope, expected_revision: revision }
+}
+
+function restrictionEligible(restriction: AgentRestriction, lifecycle: unknown, privateMemory: boolean): boolean {
+  switch (restriction) {
+    case 'pause': return lifecycle === 'active'
+    case 'revoke': return lifecycle === 'active' || lifecycle === 'approved' || lifecycle === 'paused'
+    case 'private_memory': return privateMemory && lifecycle !== 'draft' && lifecycle !== 'validated'
+  }
+}
+
+function reviewAgentChange(operation: AgentConfirmation, target: AgentChangeTarget,
+  preview: Record<string, unknown>): AgentChangeReview {
+  const { status } = preview
+  if (status === 'draft_conflict') return { status: 'conflict' }
+  if ((operation === 'activate' || operation === 'resume') && status === 'activation_blocked') {
+    return { status: 'blocked' }
+  }
+  if ((operation === 'approve' || operation === 'reapprove') && status === 'draft_validation_blocked') {
+    return { status: 'blocked' }
+  }
+  const draft = preview.draft as Record<string, unknown> | undefined
+  if (status !== AGENT_CONFIRMATION[operation].ready || draft?.agentId !== target.agent_id ||
+    draft.scope !== target.workspace || draft.revision !== target.expected_revision || !isDraftName(draft.name)) {
+    return { status: 'unavailable' }
+  }
+  return reviewAgentAuthority(operation, draft.name, preview)
+}
+
+function reviewAgentAuthority(operation: AgentConfirmation, name: string,
+  preview: Record<string, unknown>): AgentChangeReview {
+  const unavailable = { status: 'unavailable' } as const
+  if (operation === 'activate' || operation === 'resume') {
+    const { activationDigest } = preview
+    if (typeof activationDigest !== 'string' || !isRevision(activationDigest)) return unavailable
+    return { status: 'ready', name, fields: { confirmed_activation: activationDigest } }
+  }
+
+  const { workspaceGrantRevision } = preview
+  if (!isWorkspaceGrantRevision(workspaceGrantRevision)) return unavailable
+  const grant = { workspace_grant_revision: workspaceGrantRevision }
+  if (operation === 'approve' || operation === 'reapprove') {
+    const { approvalDigest } = preview
+    if (typeof approvalDigest !== 'string' || !isRevision(approvalDigest)) return unavailable
+    return { status: 'ready', name, fields: { ...grant, confirmed_approval: approvalDigest } }
+  }
+
+  const { lifecycle, privateMemory } = preview
+  if (!AGENT_STATES.some(state => state === lifecycle) || typeof privateMemory !== 'boolean') return unavailable
+  if (!restrictionEligible(operation, lifecycle, privateMemory)) return { status: 'conflict' }
+  return { status: 'ready', name, fields: { restriction: operation, ...grant } }
+}
+
+function projectAgentChange(operation: AgentConfirmation, target: AgentChangeTarget, name: string,
+  lifecycle: unknown, reply: Record<string, unknown>): AgentDraftConfirmationResult {
+  const unavailable = { status: 'unavailable' } as const
+  const { status } = reply
+  if (status === 'draft_conflict') return { status: 'conflict' }
+  if (operation === 'private_memory') {
+    // Withdrawal narrows authority only, so the lifecycle must be unchanged.
+    return status === 'private_memory_withdrawn' && reply.lifecycle === lifecycle
+      ? { status: 'private_memory_withdrawn' }
+      : unavailable
+  }
+  if (operation === 'pause' || operation === 'revoke') {
+    const expected = operation === 'pause' ? 'paused' : 'revoked'
+    return status === expected ? { status: expected } : unavailable
+  }
+  if (operation === 'activate' || operation === 'resume') {
+    if (status === 'activated') return { status: operation === 'resume' ? 'resumed' : 'activated' }
+    return status === 'activation_blocked' ? { status: 'blocked' } : unavailable
+  }
+  return projectAgentApproval(target, name, reply)
+}
+
+function projectAgentApproval(target: AgentChangeTarget, name: string,
+  reply: Record<string, unknown>): AgentDraftConfirmationResult {
+  if (reply.status === 'draft_validation_blocked') return { status: 'blocked' }
+  const { agent_id: agentId, workspace: scope, expected_revision: revision } = target
+  const approved = reply.draft as Record<string, unknown> | undefined
+  if (reply.status === 'draft_approved' && approved?.agentId === agentId && approved.scope === scope &&
+    approved.name === name && typeof approved.revision === 'string' &&
+    isRevision(approved.revision) && approved.revision !== revision) {
+    return { status: 'approved', draft: { agentId, scope, name, revision: approved.revision } }
+  }
+  return { status: 'unavailable' }
+}
+
 type WorkspacePreview = Omit<Extract<AgentWorkspacesResult, { status: 'ready' }>, 'monitorCandidates' | 'monitorInbox'> & {
   draftAgents?: AgentDraftSummary[]
   monitorCandidates: MonitorPreview[]
@@ -395,6 +507,57 @@ function projectCalendarConsent(result: Record<string, unknown>): CalendarConsen
   return { status: 'ready', configured, paused, monitorExpiresAt, notifyExpiresAt }
 }
 
+function calendarConsentReview(preview: Record<string, unknown>, allowed: boolean) {
+  const state = projectCalendarConsent(preview)
+  if (state.status !== 'ready') return null
+  if (!allowed) return { sourceReview: '', binding: null }
+  const { binding, source, sourceKind } = preview
+  if (state.paused || !state.configured || typeof binding !== 'string' ||
+    !isRevision(binding) || !isDraftText(source, 1000) ||
+    (sourceKind !== 'local' && sourceKind !== 'https')) return null
+  const sourceReview = sourceKind === 'https'
+    ? `Configured feed server: ${source}\nFeed reference: ${binding.slice(0, 12)}`
+    : `Local calendar: ${source}`
+  return { sourceReview, binding }
+}
+
+function calendarConsentPrompt(kind: 'monitor' | 'notify', allowed: boolean, sourceReview: string) {
+  const operation = kind === 'monitor' ? 'background calendar reads' : 'private mobile calendar notices'
+  return {
+    title: 'AskRex calendar permissions',
+    message: `${allowed ? 'Allow' : 'Revoke'} ${operation}?`,
+    detail: allowed ? `${sourceReview}\n\nThis permission expires after 24 hours. ` +
+      'Background reads and saving notices to your personal AskRex Inbox require separate permissions.'
+      : 'This removes this calendar permission from your profile across all calendar sources.',
+    confirmLabel: allowed ? 'Allow for 24 hours' : 'Revoke permission'
+  }
+}
+
+function monitorSelection(listing: WorkspacePreview | null, agentId: string, resume: boolean, daily: string | undefined) {
+  const preview = listing?.monitorCandidates.find(row => row.agentId === agentId)
+  if (!preview || preview.paused !== resume || (daily && preview.fixedSchedule)) return null
+  const schedule = preview.fixedSchedule ?? daily ?? HOURLY_MONITOR
+  return { preview, schedule, label: dailyMonitorLabel(schedule) }
+}
+
+function monitorPrompt(preview: MonitorPreview, resume: boolean, label: string | undefined): MessageBoxOptions {
+  const button = label ? (resume ? 'Resume daily run' : 'Schedule daily run')
+    : (resume ? 'Resume hourly run' : 'Schedule hourly run')
+  return {
+    title: 'AskRex background monitoring',
+    type: 'question',
+    message: label
+      ? `${resume ? 'Resume monitoring' : 'Schedule monitoring'} for ${preview.name} ${label}?`
+      : resume ? `Resume hourly monitoring for ${preview.name}?` : `Schedule ${preview.name} to run hourly?`,
+    detail: `Agent ${preview.agentId} in workspace ${preview.scope} needs current read-only permissions and a monitoring grant at each run. ` +
+      (label ? 'If the local time is skipped, that day is skipped. If it happens twice, the monitor uses the first time. ' : '') +
+      (resume ? 'Missed runs are skipped. This does not run the monitor immediately.' : 'You can pause or remove this schedule in Tasks.'),
+    buttons: ['Cancel', button],
+    defaultId: 0,
+    cancelId: 0
+  }
+}
+
 export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: ElectronSessionIdentity): void {
   const contents = window.webContents
   const listChannel = 'rex:listAgentWorkspaces'
@@ -461,8 +624,10 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
   const setRepositoryAgentConsentChannel = 'rex:setRepositoryAgentConsent'
   let visit = 0
   let mcpVisit = 0
-  let mcpDrafts: { scope: string; ids: Set<string>; revisions: Map<string, string> } | undefined
-  let mcpListRead: AbortController | undefined
+  let mcpDrafts: {
+    scope: string; workspaceRevision: string; ids: Set<string>; revisions: Map<string, string>
+  } | undefined
+  let mcpInventoryRequest: { requestId: number; controller: AbortController } | undefined
   let mcpOperation: { requestId: number; cancel: () => void } | undefined
   let cancelDraftConfirmation: (() => void) | undefined
   let cancelDraftRequest: (() => void) | undefined
@@ -478,7 +643,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
   const endMcpVisit = (): void => {
     mcpVisit += 1
     mcpDrafts = undefined
-    mcpListRead?.abort()
+    mcpInventoryRequest?.controller.abort()
+    mcpInventoryRequest = undefined
     mcpOperation?.cancel()
   }
   const endFocusedReads = (): void => {
@@ -814,29 +980,13 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       if (preview.status === 'cancelled' || origin !== visit || !currentSender(event) || !window.isFocused()) {
         return { status: 'cancelled' }
       }
-      const state = projectCalendarConsent(preview)
-      if (state.status !== 'ready') return unavailable
-      const { binding, source, sourceKind } = preview
-      let sourceReview = ''
-      if (allowed) {
-        if (state.paused || !state.configured || typeof binding !== 'string' ||
-          !isRevision(binding) || !isDraftText(source, 1000) ||
-          (sourceKind !== 'local' && sourceKind !== 'https')) return unavailable
-        sourceReview = sourceKind === 'https'
-          ? `Configured feed server: ${source}\nFeed reference: ${binding.slice(0, 12)}`
-          : `Local calendar: ${source}`
-      }
-      const operation = kind === 'monitor' ? 'background calendar reads' : 'private mobile calendar notices'
-      return confirmDraftEdit<CalendarConsentResult>(event, requestId, {
-        title: 'AskRex calendar permissions',
-        message: `${allowed ? 'Allow' : 'Revoke'} ${operation}?`,
-        detail: allowed ? `${sourceReview}\n\nThis permission expires after 24 hours. ` +
-          'Background reads and saving notices to your personal AskRex Inbox require separate permissions.'
-          : 'This removes this calendar permission from your profile across all calendar sources.',
-        confirmLabel: allowed ? 'Allow for 24 hours' : 'Revoke permission'
-      }, async (current) => projectCalendarConsent(await writeConfirmedDraft('--set-calendar-consent', {
-        action: 'set_calendar_consent', kind, allowed, confirmed_binding: allowed ? binding : null
-      }, current)))
+      const review = calendarConsentReview(preview, allowed)
+      if (!review) return unavailable
+      const prompt = calendarConsentPrompt(kind, allowed, review.sourceReview)
+      return confirmDraftEdit<CalendarConsentResult>(event, requestId, prompt, async (current) =>
+        projectCalendarConsent(await writeConfirmedDraft('--set-calendar-consent', {
+          action: 'set_calendar_consent', kind, allowed, confirmed_binding: review.binding
+        }, current)))
     } catch {
       return unavailable
     }
@@ -1161,7 +1311,10 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     if (review.status !== 'ready') return review
     const { draft: previous } = review
     if (edit.kind === 'rename' && previous.name === edit.name) return { status: 'ready', draft: previous }
-    const target = { agent_id: agentId, workspace: scope, expected_revision: revision }
+    const target = {
+      agent_id: agentId, workspace: scope, expected_revision: revision,
+      workspace_grant_revision: review.workspaceGrantRevision
+    }
     const archiving = edit.kind === 'archive'
     const operation = archiving ? 'Archive' : 'Rename'
     return confirmDraftEdit<AgentDraftEditResult>(event, requestId, {
@@ -1189,9 +1342,11 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     if (!currentSender(event) || !window.isFocused() || confirming || !isScope(scope) ||
       !isScope(requestId) || !isDraftName(name) || !isDraftText(purpose, 160) ||
       !isDraftText(instructions, 600)) return { status: 'unavailable' }
-    const preview = await readCreationWorkspaces(event, requestId)
+    const preview = await readCreationWorkspaces(event, requestId, scope)
     if (preview.status !== 'ready') return { status: preview.status }
-    if (!preview.workspaces.some(workspace => workspace.scope === scope && workspace.allowed)) {
+    const { workspaceGrantRevision } = preview
+    if (!isWorkspaceGrantRevision(workspaceGrantRevision) ||
+      !preview.workspaces.some(workspace => workspace.scope === scope && workspace.allowed)) {
       return { status: 'unavailable' }
     }
     const agentId = `agent_${randomUUID().replaceAll('-', '')}`
@@ -1202,7 +1357,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       confirmLabel: 'Save draft'
     }, async (current) => {
       const result = await writeConfirmedDraft('--create-agent-draft', {
-        action: 'create_agent_draft', workspace: scope, agent_id: agentId, name, purpose, instructions
+        action: 'create_agent_draft', workspace: scope, workspace_grant_revision: workspaceGrantRevision,
+        agent_id: agentId, name, purpose, instructions
       }, current)
       if (result.status === 'draft_conflict') return { status: 'conflict' }
       const draft = result.draft as Record<string, unknown> | undefined
@@ -1231,7 +1387,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     }, async (current) => {
       const result = await writeConfirmedDraft('--clone-agent-draft', {
         action: 'clone_agent_draft', workspace: scope, agent_id: agentId, expected_revision: revision,
-        new_agent_id: cloneId, name
+        new_agent_id: cloneId, name, workspace_grant_revision: review.workspaceGrantRevision
       }, current)
       if (result.status === 'draft_conflict') return { status: 'conflict' }
       const draft = result.draft as Record<string, unknown> | undefined
@@ -1271,21 +1427,27 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       confirming = false
     }
   }
-  async function readCreationWorkspaces(event: IpcMainInvokeEvent, requestId: string): Promise<
-    { status: 'ready'; workspaces: WorkspacePreview['workspaces'] } | { status: 'cancelled' | 'unavailable' }
+  async function readCreationWorkspaces(event: IpcMainInvokeEvent, requestId: string, scope?: string): Promise<
+    { status: 'ready'; workspaces: WorkspacePreview['workspaces']; workspaceGrantRevision?: string } |
+    { status: 'cancelled' | 'unavailable' }
   > {
     const result = await runDraftVisit(event, requestId, '--list-settings-workspaces', {
-      action: 'list_settings_workspaces'
+      action: 'list_settings_workspaces', ...(scope === undefined ? {} : { workspace: scope })
     }, WORKSPACE_INVENTORY_MAX_BYTES)
     if (result.status === 'cancelled') return { status: 'cancelled' }
     const preview = parseWorkspaces(result)
     return preview?.definitionsAvailable
-      ? { status: 'ready', workspaces: preview.workspaces }
+      ? { status: 'ready', workspaces: preview.workspaces,
+        workspaceGrantRevision: isWorkspaceGrantRevision(result.workspaceGrantRevision)
+          ? result.workspaceGrantRevision : undefined }
       : { status: 'unavailable' }
   }
   async function readEditableDraft(event: IpcMainInvokeEvent, agentId: string, scope: string,
-    revision: string, requestId: string): Promise<AgentDraftEditResult> {
-    const { status, draft, lifecycle } = await runDraftVisit(event, requestId, '--get-agent-revision', {
+    revision: string, requestId: string): Promise<
+    (Extract<AgentDraftEditResult, { status: 'ready' }> & { workspaceGrantRevision: string }) |
+    Exclude<AgentDraftEditResult, { status: 'ready' }>
+  > {
+    const { status, draft, lifecycle, workspaceGrantRevision } = await runDraftVisit(event, requestId, '--get-agent-revision', {
       action: 'get_agent_revision', agent_id: agentId, workspace: scope, expected_revision: revision
     })
     if (status === 'cancelled') return { status: 'cancelled' }
@@ -1295,11 +1457,14 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       target.revision !== revision || !isDraftName(target.name) ||
       !AGENT_STATES.some(state => state === lifecycle)) return { status: 'unavailable' }
     if (lifecycle !== 'draft') return { status: 'conflict' }
-    return { status: 'ready', draft: { agentId, scope, revision, name: target.name } }
+    if (!isWorkspaceGrantRevision(workspaceGrantRevision)) {
+      return { status: 'unavailable' }
+    }
+    return { status: 'ready', draft: { agentId, scope, revision, name: target.name }, workspaceGrantRevision }
   }
   async function readDraftText(event: IpcMainInvokeEvent, agentId: unknown, scope: unknown,
     revision: unknown, requestId: unknown): Promise<
-    (Extract<AgentDraftTextResult, { status: 'ready' }> & { draft: AgentDraftSummary }) |
+    (Extract<AgentDraftTextResult, { status: 'ready' }> & { draft: AgentDraftSummary; workspaceGrantRevision: string }) |
     Exclude<AgentDraftTextResult, { status: 'ready' }> | { status: 'cancelled' }
   > {
     if (!isScope(agentId) || !isScope(scope) || typeof revision !== 'string' || !isRevision(revision) ||
@@ -1309,11 +1474,12 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     })
     const draft = result.draft as Record<string, unknown> | undefined
     const { purpose, instructions, wallSeconds, toolCalls = null, inputTokens = null, outputTokens = null,
-      readRetries = null, privateMemory, clockAllowed, motionAllowed, manualTrigger, inboxNotice } = result
+      readRetries = null, privateMemory, clockAllowed, motionAllowed, manualTrigger, inboxNotice,
+      workspaceGrantRevision } = result
     if (result.status === 'cancelled') return { status: 'cancelled' }
     if (result.status === 'draft_conflict') return { status: 'conflict' }
     if (result.status === 'draft_text_ready' && draft?.agentId === agentId && draft.scope === scope &&
-      draft.revision === revision && isDraftName(draft.name) &&
+      draft.revision === revision && isDraftName(draft.name) && isWorkspaceGrantRevision(workspaceGrantRevision) &&
       (purpose === null || isDraftText(purpose, 160)) && (instructions === null || isDraftText(instructions, 600)) &&
       (wallSeconds === null || isLimit(wallSeconds, 0, 300)) &&
       (toolCalls === null || isLimit(toolCalls, 0, 64)) &&
@@ -1331,7 +1497,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
         ...(motionAllowed === undefined ? {} : { motionAllowed }),
         ...(manualTrigger === undefined ? {} : { manualTrigger }),
         ...(inboxNotice === undefined ? {} : { inboxNotice }),
-        draft: { agentId, scope, revision, name: draft.name } }
+        draft: { agentId, scope, revision, name: draft.name }, workspaceGrantRevision }
     }
     return { status: 'unavailable' }
   }
@@ -1365,7 +1531,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     }, async (current) => {
       const result = await writeConfirmedDraft('--set-agent-draft-text', {
         action: 'set_agent_draft_text', agent_id: draft.agentId, workspace: draft.scope,
-        expected_revision: draft.revision, field, text
+        expected_revision: draft.revision, workspace_grant_revision: previous.workspaceGrantRevision, field, text
       }, current)
       if (result.status === 'draft_conflict') return { status: 'conflict' }
       const saved = result.draft as Record<string, unknown> | undefined
@@ -1393,7 +1559,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     }, async (current) => {
       const result = await writeConfirmedDraft('--set-agent-draft-private-memory', {
         action: 'set_agent_draft_private_memory', agent_id: draft.agentId, workspace: draft.scope,
-        expected_revision: draft.revision, allowed
+        expected_revision: draft.revision, workspace_grant_revision: previous.workspaceGrantRevision, allowed
       }, current)
       if (!current()) return { status: 'cancelled' }
       if (result.status === 'draft_conflict') return { status: 'conflict' }
@@ -1424,7 +1590,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       }, async (current) => {
         const result = await writeConfirmedDraft(`--set-agent-draft-${kind}`, {
           action: `set_agent_draft_${kind}`, agent_id: draft.agentId, workspace: draft.scope,
-          expected_revision: draft.revision, allowed
+          expected_revision: draft.revision, workspace_grant_revision: previous.workspaceGrantRevision, allowed
         }, current)
         if (!current()) return { status: 'cancelled' }
         if (result.status === 'draft_conflict') return { status: 'conflict' }
@@ -1463,7 +1629,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
         const tokenField = limit.argument === 'tokens' ? { field: limit.field } : {}
         const result = await writeConfirmedDraft(limit.flag, {
           action: limit.action, agent_id: draft.agentId, workspace: draft.scope,
-          expected_revision: draft.revision, ...tokenField, [limit.argument]: value
+          expected_revision: draft.revision, workspace_grant_revision: previous.workspaceGrantRevision,
+          ...tokenField, [limit.argument]: value
         }, current)
         if (result.status === 'draft_conflict') return { status: 'conflict' }
         const saved = result.draft as Record<string, unknown> | undefined
@@ -1513,14 +1680,16 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     const result = await runDraftVisit(event, requestId, '--get-agent-draft-model', {
       action: 'get_agent_draft_model', agent_id: agentId, workspace: scope, expected_revision: revision
     })
-    const { status, provider, model, digest } = result
+    const { status, provider, model, digest, workspaceGrantRevision } = result
     if (status === 'cancelled') return { status: 'cancelled' }
     if (status === 'draft_model_unavailable') return { status: 'model_unavailable' }
     if (status === 'draft_conflict') return { status: 'conflict' }
     const draft = result.draft as Record<string, unknown> | undefined
     if (status !== 'draft_model_ready' || draft?.agentId !== agentId || draft.scope !== scope ||
       draft.revision !== revision || !isDraftName(draft.name) || !isDraftText(provider, 48) || !isDraftText(model, 300) ||
-      typeof digest !== 'string' || !isRevision(digest)) return { status: 'unavailable' }
+      typeof digest !== 'string' || !isRevision(digest) || !isWorkspaceGrantRevision(workspaceGrantRevision)) {
+      return { status: 'unavailable' }
+    }
     const name = draft.name
     return confirmDraftEdit<AgentDraftEditResult>(event, requestId, {
       message: 'Use this local model for the agent draft?',
@@ -1530,7 +1699,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     }, async (current) => {
       const saved = await writeConfirmedDraft('--set-agent-draft-model', {
         action: 'set_agent_draft_model', agent_id: agentId, workspace: scope,
-        expected_revision: revision, confirmed_model: digest
+        expected_revision: revision, workspace_grant_revision: workspaceGrantRevision, confirmed_model: digest
       }, current)
       if (saved.status === 'draft_conflict') return { status: 'conflict' }
       const updated = saved.draft as Record<string, unknown> | undefined
@@ -1561,89 +1730,43 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
   const confirmAgentChange = async (event: IpcMainInvokeEvent, agentId: unknown, scope: unknown,
     revision: unknown, requestId: unknown, operation: AgentConfirmation): Promise<AgentDraftConfirmationResult> => {
     const unavailable = { status: 'unavailable' } as const
-    if (!currentSender(event) || !window.isFocused() || !isScope(agentId) || !isScope(scope) ||
-      typeof revision !== 'string' || !isRevision(revision) || !isScope(requestId) || confirming) return unavailable
+    if (!currentSender(event) || !window.isFocused()) return unavailable
+    const target = agentChangeTarget(agentId, scope, revision)
+    if (!target || !isScope(requestId) || confirming) return unavailable
     const origin = visit
     let retired = false
     const current = (): boolean => !retired && origin === visit && currentSender(event) && window.isFocused()
-    const target = { agent_id: agentId, workspace: scope, expected_revision: revision }
-    const restriction = operation === 'pause' || operation === 'revoke' || operation === 'private_memory'
-      ? operation
-      : null
     const confirmation = AGENT_CONFIRMATION[operation]
     confirming = true
     draftVisit = { requestId, retire: () => { retired = true; cancelDraftConfirmation?.() } }
     try {
-      const activating = operation === 'activate'
-      const lifecyclePreview = restriction !== null || operation === 'resume' || operation === 'reapprove'
-      const previewAction = lifecyclePreview ? 'get_agent_revision'
-        : activating ? 'get_approved_agent_draft' : 'get_validated_agent_draft'
+      const previewAction = confirmation.preview
       const preview = await requestVisitBridge('--' + previewAction.replaceAll('_', '-'),
         { action: previewAction, ...target }, current, cancel => {
           cancelDraftConfirmation = () => { retired = true; cancel() }
         })
       cancelDraftConfirmation = undefined
       if (!current()) return { status: 'cancelled' }
-      if (preview.status === 'draft_conflict') return { status: 'conflict' }
-      const draft = preview.draft as Record<string, unknown> | undefined
-      const ready = lifecyclePreview ? 'agent_revision_ready'
-        : activating ? 'draft_activation_ready' : 'draft_approval_ready'
-      if (preview.status !== ready || draft?.agentId !== agentId ||
-        draft.scope !== scope || draft.revision !== revision || !isDraftName(draft.name)) return unavailable
-      const name = draft.name
-      let automationNotice = ''
       const lifecycle = preview.lifecycle
-      if (lifecyclePreview) {
-        if (!AGENT_STATES.some(state => state === lifecycle) || typeof preview.privateMemory !== 'boolean') {
-          return unavailable
-        }
-        const eligible = operation === 'resume' && lifecycle === 'paused' ||
-          operation === 'reapprove' && lifecycle === 'revoked' ||
-          restriction === 'pause' && lifecycle === 'active' ||
-          restriction === 'revoke' && (lifecycle === 'active' || lifecycle === 'approved' || lifecycle === 'paused') ||
-          restriction === 'private_memory' && preview.privateMemory &&
-            lifecycle !== 'draft' && lifecycle !== 'validated'
-        if (!eligible) return { status: 'conflict' }
-      } else if (activating && isStoredAutomation(preview.storedAutomation)) {
-        automationNotice = `\n\n${storedAutomationLabels[preview.storedAutomation]} stay inactive.`
-      }
+      const review = reviewAgentChange(operation, target, preview)
+      if (review.status !== 'ready') return review
+      const automationNotice = operation === 'activate' && isStoredAutomation(preview.storedAutomation)
+        ? `\n\n${storedAutomationLabels[preview.storedAutomation]} stay inactive.`
+        : ''
       const { response } = await dialog.showMessageBox(window, {
         title: 'AskRex agent lifecycle',
         type: 'question',
         message: confirmation.message,
-        detail: `Agent: ${name} (${agentId})\nWorkspace: ${scope}\n\n${confirmation.detail}${automationNotice}`,
+        detail: `Agent: ${review.name} (${target.agent_id})\nWorkspace: ${target.workspace}\n\n${confirmation.detail}${automationNotice}`,
         buttons: ['Cancel', confirmation.label],
         cancelId: 0,
         defaultId: 0
       })
       await new Promise<void>(resolve => setImmediate(resolve))
       if (response !== 1 || !current()) return { status: 'cancelled' }
-      const payload = { action: confirmation.action, ...target, ...(restriction ? { restriction } : {}) }
-      const { status, draft: saved, lifecycle: savedLifecycle } =
-        await writeConfirmedDraft(confirmation.flag, payload, current)
-      if (status === 'draft_conflict') return { status: 'conflict' }
-      if (restriction === 'private_memory') {
-        // Withdrawal narrows authority only, so the lifecycle must be unchanged.
-        return status === 'private_memory_withdrawn' && savedLifecycle === lifecycle
-          ? { status: 'private_memory_withdrawn' }
-          : unavailable
-      }
-      if (restriction) {
-        const expected = restriction === 'pause' ? 'paused' : 'revoked'
-        return status === expected ? { status: expected } : unavailable
-      }
-      if (operation === 'activate' || operation === 'resume') {
-        if (status === 'activated') return { status: operation === 'resume' ? 'resumed' : 'activated' }
-        return status === 'activation_blocked' ? { status: 'blocked' } : unavailable
-      }
-      if (status === 'draft_validation_blocked') return { status: 'blocked' }
-      const approved = saved as Record<string, unknown> | undefined
-      if (status === 'draft_approved' && approved?.agentId === agentId && approved.scope === scope &&
-        approved.name === name && typeof approved.revision === 'string' &&
-        isRevision(approved.revision) && approved.revision !== revision) {
-        return { status: 'approved', draft: { agentId, scope, name, revision: approved.revision } }
-      }
-      return unavailable
+      const payload = { action: confirmation.action, ...target, ...review.fields }
+      const reply = await writeConfirmedDraft(confirmation.flag, payload, current)
+      return projectAgentChange(operation, target, review.name, lifecycle, reply)
     } catch {
       return unavailable
     } finally {
@@ -1683,6 +1806,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     revision: unknown, requestId: unknown): Promise<
     (Extract<AgentDraftReferenceReview, { status: 'ready' }> & {
       draft?: AgentDraftSummary; unknownAllowanceDigest?: string; obsoleteProcedureDigest?: string
+      workspaceGrantRevision?: string
     }) |
     Exclude<AgentDraftReferenceReview, { status: 'ready' }> | { status: 'cancelled' }
   > {
@@ -1691,7 +1815,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       return { status: 'unavailable' }
     }
     const { status, capabilities, skills, model, configuredModel, residentModel, runtimePolicy,
-      approvalPolicyBlocked, delegationPolicyBlocked, storedAutomation,
+      approvalPolicyBlocked, delegationPolicyBlocked, storedAutomation, workspaceGrantRevision,
       draft: target, removableCapabilities, unknownAllowances, obsoleteProcedures, unsupportedPolicies } =
       await runDraftVisit(event, requestId, '--inspect-agent-draft-references', {
         action: 'inspect_agent_draft_references', agent_id: agentId, workspace: scope, expected_revision: revision
@@ -1756,6 +1880,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       }
       return {
         ...review,
+        ...(isWorkspaceGrantRevision(workspaceGrantRevision) && { workspaceGrantRevision }),
         ...(unsupportedPolicies !== undefined && { unsupportedPolicies }),
         ...(unknown && { unknownAllowanceCount: unknown.count, unknownAllowanceDigest: unknown.digest }),
         ...(obsolete && { obsoleteProcedureCount: obsolete.count, obsoleteProcedureDigest: obsolete.digest })
@@ -1786,8 +1911,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     const origin = visit
     const previous = await readDraftReferences(event, agentId, scope, revision, requestId)
     if (previous.status !== 'ready') return { status: previous.status }
-    const { draft, unsupportedPolicies } = previous
-    if (!draft || !unsupportedPolicies?.includes(policy)) return { status: 'unavailable' }
+    const { draft, unsupportedPolicies, workspaceGrantRevision } = previous
+    if (!draft || !workspaceGrantRevision || !unsupportedPolicies?.includes(policy)) return { status: 'unavailable' }
     if (origin !== visit || !currentSender(event) || !window.isFocused()) return { status: 'cancelled' }
     const policyEffect: Partial<Record<AgentDraftUnsupportedPolicy, string>> = {
       privateMemory: 'Private memory access will be off. Saved notes will be kept. ',
@@ -1802,7 +1927,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     }, async (current) => {
       const result = await writeConfirmedDraft('--clear-agent-draft-policy', {
         action: 'clear_agent_draft_policy', agent_id: draft.agentId, workspace: draft.scope,
-        expected_revision: draft.revision, policy
+        expected_revision: draft.revision, workspace_grant_revision: workspaceGrantRevision, policy
       }, current)
       if (!current()) return { status: 'cancelled' }
       if (result.status === 'draft_conflict') return { status: 'conflict' }
@@ -1822,7 +1947,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       !isScope(requestId)) return { status: 'unavailable' }
     const origin = visit
     const target = { agent_id: agentId, workspace: scope, expected_revision: revision }
-    const { status, draft: previous, storedAutomation } = await runDraftVisit(
+    const { status, draft: previous, storedAutomation, workspaceGrantRevision } = await runDraftVisit(
       event, requestId, '--review-agent-draft-automation', { action: 'review_agent_draft_automation', ...target }
     )
     if (status === 'cancelled' || origin !== visit || !currentSender(event) || !window.isFocused()) {
@@ -1831,7 +1956,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     if (status === 'draft_conflict') return { status: 'conflict' }
     const draft = previous as Record<string, unknown> | undefined
     if (status !== 'draft_automation_ready' || draft?.agentId !== agentId || draft.scope !== scope ||
-      draft.revision !== revision || !isDraftName(draft.name) || !isStoredAutomation(storedAutomation)) {
+      draft.revision !== revision || !isDraftName(draft.name) || !isStoredAutomation(storedAutomation) ||
+      !isWorkspaceGrantRevision(workspaceGrantRevision)) {
       return { status: 'unavailable' }
     }
     const name = draft.name
@@ -1843,7 +1969,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       confirmLabel: 'Remove from draft'
     }, async (current) => {
       const result = await writeConfirmedDraft('--clear-agent-draft-automation', {
-        action: 'clear_agent_draft_automation', ...target
+        action: 'clear_agent_draft_automation', ...target, workspace_grant_revision: workspaceGrantRevision
       }, current)
       if (!current()) return { status: 'cancelled' }
       if (result.status === 'draft_conflict') return { status: 'conflict' }
@@ -1879,7 +2005,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     }, async (current) => {
       const result = await writeConfirmedDraft('--set-agent-draft-automation', {
         action: 'set_agent_draft_automation', agent_id: draft.agentId, workspace: draft.scope,
-        expected_revision: draft.revision, field, selected
+        expected_revision: draft.revision, workspace_grant_revision: previous.workspaceGrantRevision, field, selected
       }, current)
       if (!current()) return { status: 'cancelled' }
       if (result.status === 'draft_conflict') return { status: 'conflict' }
@@ -1898,8 +2024,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     const origin = visit
     const previous = await readDraftReferences(event, agentId, scope, revision, requestId)
     if (previous.status !== 'ready') return { status: previous.status }
-    const { draft, obsoleteProcedureCount, obsoleteProcedureDigest } = previous
-    if (!draft || !obsoleteProcedureDigest) return { status: 'unavailable' }
+    const { draft, obsoleteProcedureCount, obsoleteProcedureDigest, workspaceGrantRevision } = previous
+    if (!draft || !workspaceGrantRevision || !obsoleteProcedureDigest) return { status: 'unavailable' }
     if (origin !== visit || !currentSender(event) || !window.isFocused()) return { status: 'cancelled' }
     return confirmDraftEdit(event, requestId, {
       message: 'Remove obsolete procedure references from the agent draft?',
@@ -1909,7 +2035,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     }, async (current) => {
       const result = await writeConfirmedDraft('--remove-obsolete-agent-draft-procedures', {
         action: 'remove_obsolete_agent_draft_procedures', agent_id: draft.agentId, workspace: draft.scope,
-        expected_revision: draft.revision, reviewed_procedures: obsoleteProcedureDigest
+        expected_revision: draft.revision, workspace_grant_revision: workspaceGrantRevision,
+        reviewed_procedures: obsoleteProcedureDigest
       }, current)
       if (!current()) return { status: 'cancelled' }
       if (result.status === 'draft_conflict' || result.status === 'draft_validation_blocked') return { status: 'conflict' }
@@ -1937,12 +2064,13 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     }
     if (result.status === 'draft_conflict') return { status: 'conflict' }
     if (result.status === 'draft_procedure_unavailable') return { status: 'procedure_unavailable' }
-    const { reviewDigest, procedureVersion } = result
+    const { reviewDigest, procedureVersion, workspaceGrantRevision } = result
     const draft = result.draft as Record<string, unknown> | null | undefined
     const expectedPreview = removing ? 'draft_procedure_removal_ready' : 'draft_procedure_ready'
     if (confirming || result.status !== expectedPreview || typeof reviewDigest !== 'string' ||
       !isRevision(reviewDigest) || !isDraftText(procedureVersion, 80) || draft?.agentId !== agentId ||
-      draft.scope !== scope || draft.revision !== revision || !isDraftName(draft.name)) return { status: 'unavailable' }
+      draft.scope !== scope || draft.revision !== revision || !isDraftName(draft.name) ||
+      !isWorkspaceGrantRevision(workspaceGrantRevision)) return { status: 'unavailable' }
     const draftName = draft.name
     return confirmDraftEdit(event, requestId, {
       message: removing ? 'Remove this procedure link from the agent draft?' : 'Link this private procedure to the agent draft?',
@@ -1952,7 +2080,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     }, async (current) => {
       const writeAction = removing ? 'remove_agent_draft_procedure' : 'add_agent_draft_procedure'
       const written = await writeConfirmedDraft('--' + writeAction.replaceAll('_', '-'), {
-        ...target, action: writeAction, reviewed_procedure: reviewDigest
+        ...target, action: writeAction, workspace_grant_revision: workspaceGrantRevision, reviewed_procedure: reviewDigest
       }, current)
       if (!current()) return { status: 'cancelled' }
       if (written.status === 'draft_conflict' || written.status === 'draft_validation_blocked') {
@@ -1976,8 +2104,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     const origin = visit
     const previous = await readDraftReferences(event, agentId, scope, revision, requestId)
     if (previous.status !== 'ready') return { status: previous.status }
-    const { draft, removableCapabilities, unknownAllowanceCount, unknownAllowanceDigest } = previous
-    if (!draft) return { status: 'unavailable' }
+    const { draft, removableCapabilities, unknownAllowanceCount, unknownAllowanceDigest, workspaceGrantRevision } = previous
+    if (!draft || !workspaceGrantRevision) return { status: 'unavailable' }
     const removeUnknown = capabilityId === null
     if (removeUnknown ? !unknownAllowanceDigest : !removableCapabilities?.includes(capabilityId)) {
       return { status: 'unavailable' }
@@ -1991,7 +2119,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
           : `Remove every allow rule for ${capabilityId}.`),
       confirmLabel: 'Remove from draft'
     }, async (current) => {
-      const target = { agent_id: draft.agentId, workspace: draft.scope, expected_revision: draft.revision }
+      const target = { agent_id: draft.agentId, workspace: draft.scope, expected_revision: draft.revision,
+        workspace_grant_revision: workspaceGrantRevision }
       const result = removeUnknown
         ? await writeConfirmedDraft('--remove-unknown-agent-draft-allowances', {
           ...target, action: 'remove_unknown_agent_draft_allowances', reviewed_allowances: unknownAllowanceDigest
@@ -2014,14 +2143,17 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       return { status: 'unavailable' }
     })
   })
-  ipcMain.handle(listMcpDraftsChannel, async (event, scope: unknown): Promise<McpDraftsResult> => {
-    if (!currentSender(event) || !window.isFocused() || !isScope(scope)) return { status: 'unavailable' }
+  ipcMain.handle(listMcpDraftsChannel, async (event, scope: unknown, requestId: unknown): Promise<McpDraftsResult> => {
+    if (!currentSender(event) || !window.isFocused() || !isScope(scope) ||
+      typeof requestId !== 'number' || !Number.isSafeInteger(requestId) || requestId < 1 ||
+      mcpInventoryRequest?.requestId === requestId) return { status: 'unavailable' }
     endMcpVisit()
     const origin = mcpVisit
     const controller = new AbortController()
-    mcpListRead = controller
+    const request = { requestId, controller }
+    mcpInventoryRequest = request
     try {
-      const { status, drafts } = await new Promise<Record<string, unknown>>((resolve) => {
+      const { status, drafts, workspaceRevision } = await new Promise<Record<string, unknown>>((resolve) => {
         const child = execFile(
           resolvePythonCommand(),
           [resolveBridgePath('rex_agent_workspaces_bridge.py'), '--list-mcp-drafts'],
@@ -2039,7 +2171,9 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
         })) + '\n')
       })
       if (controller.signal.aborted || origin !== mcpVisit || !currentSender(event) || !window.isFocused() ||
-        status !== 'mcp_drafts_ready' || !Array.isArray(drafts) || drafts.length > 64) {
+        status !== 'mcp_drafts_ready' || typeof workspaceRevision !== 'string' ||
+        !isRevision(workspaceRevision) || workspaceRevision.length !== 64 ||
+        !Array.isArray(drafts) || drafts.length > 64) {
         return { status: 'unavailable' }
       }
       const seen = new Set<string>()
@@ -2058,12 +2192,12 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
         seen.add(serverId)
         return { serverId, transport }
       })
-      mcpDrafts = { scope, ids: seen, revisions }
+      mcpDrafts = { scope, workspaceRevision, ids: seen, revisions }
       return { status: 'ready', visit: origin, drafts: projected }
     } catch {
       return { status: 'unavailable' }
     } finally {
-      if (mcpListRead === controller) mcpListRead = undefined
+      if (mcpInventoryRequest === request && !mcpDrafts) mcpInventoryRequest = undefined
     }
   })
   ipcMain.handle(reviewMcpCatalogChannel, async (event, scope: unknown, serverId: unknown,
@@ -2073,7 +2207,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       typeof requestId !== 'number' || !Number.isSafeInteger(requestId) || requestId < 1 ||
       !isScope(scope) || scope !== mcpDrafts?.scope || typeof serverId !== 'string' ||
       listedVisit !== mcpVisit) return unavailable
-    const revision = mcpDrafts.revisions.get(serverId)
+    const inventory = mcpDrafts
+    const revision = inventory.revisions.get(serverId)
     if (!revision) return unavailable
     const origin = mcpVisit
     let cancelled = false
@@ -2082,19 +2217,28 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
         const child = execFile(
           resolvePythonCommand(),
           [resolveBridgePath('rex_agent_workspaces_bridge.py'), '--review-mcp'],
-          { ...bridgeSpawnOptions(), timeout: 12_000, maxBuffer: 64 * 1024, windowsHide: true },
+          { ...bridgeSpawnOptions(), timeout: 12_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
           (error, stdout) => {
-            if (error || cancelled || origin !== mcpVisit ||
+            if (error || cancelled || origin !== mcpVisit || inventory !== mcpDrafts ||
               !currentSender(event) || !window.isFocused()) return resolve(unavailable)
             try {
-              const { status, tools, rejected } = JSON.parse(stdout)
-              if (status !== 'mcp_catalog_ready' || !Array.isArray(tools) ||
-                !Number.isInteger(rejected) || rejected < 0 || tools.length + rejected > 512 ||
-                new Set(tools).size !== tools.length || !tools.every(name =>
-                  typeof name === 'string' && name === name.trim() && MCP_TOOL.test(name))) {
+              const result = JSON.parse(stdout)
+              const { status, tools, resources, prompts, rejected } = result
+              if (status !== 'mcp_catalog_ready' || result.workspace !== scope ||
+                result.serverId !== serverId || result.draftRevision !== revision || !Array.isArray(tools) ||
+                (resources !== null && !Array.isArray(resources)) ||
+                (prompts !== null && !Array.isArray(prompts)) ||
+                !Number.isInteger(rejected) || rejected < 0 ||
+                tools.length + (resources?.length ?? 0) + (prompts?.length ?? 0) + rejected > 512 ||
+                ![tools, prompts ?? []].every(names =>
+                  new Set(names).size === names.length && names.every((name: unknown) =>
+                    typeof name === 'string' && name === name.trim() && MCP_TOOL.test(name))) ||
+                (resources !== null && !resources.every((name: unknown) =>
+                  typeof name === 'string' && name.trim().length > 0 &&
+                  Array.from(name).length <= 256 && !MCP_RESOURCE_NON_PRINTABLE.test(name)))) {
                 return resolve(unavailable)
               }
-              resolve({ status: 'ready', tools, rejected })
+              resolve({ status: 'ready', tools, resources, prompts, rejected })
             } catch {
               resolve(unavailable)
             }
@@ -2124,7 +2268,8 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       typeof requestId !== 'number' || !Number.isSafeInteger(requestId) || requestId < 1 ||
       !isScope(scope) || scope !== mcpDrafts?.scope || typeof serverId !== 'string' ||
       listedVisit !== mcpVisit) return unavailable
-    const revision = mcpDrafts.revisions.get(serverId)
+    const { workspaceRevision, revisions } = mcpDrafts
+    const revision = revisions.get(serverId)
     if (serverId !== serverId.trim() || !MCP_SERVER.test(serverId) || !isMcpEndpoint(endpoint)) {
       return { status: 'invalid' }
     }
@@ -2153,7 +2298,7 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
       const result = await writeConfirmedDraft(creating ? '--create-mcp-draft' : '--replace-mcp-endpoint', {
         action: creating ? 'create_mcp_draft' : 'replace_mcp_endpoint',
         workspace: scope, server_id: serverId, endpoint,
-        ...(creating ? {} : { draft_revision: revision })
+        ...(creating ? { workspace_revision: workspaceRevision } : { draft_revision: revision })
       }, current)
       if (result.status === 'mcp_draft_saved') return { status: 'saved' }
       if (result.status === 'mcp_draft_conflict') return { status: 'conflict' }
@@ -2172,7 +2317,12 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
   ipcMain.handle(createMcpDraftChannel, (event, scope, serverId, listedVisit, requestId, endpoint) =>
     saveMcpDraft(event, scope, serverId, listedVisit, requestId, endpoint, true))
   ipcMain.handle(cancelMcpDraftOperationChannel, (event, requestId: unknown) => {
-    if (currentSender(event) && mcpOperation?.requestId === requestId) mcpOperation?.cancel()
+    if (!currentSender(event)) return
+    if (mcpInventoryRequest && mcpInventoryRequest.requestId === requestId) {
+      endMcpVisit()
+    } else if (mcpOperation?.requestId === requestId) {
+      mcpOperation?.cancel()
+    }
   })
   async function noteRequest(
     event: IpcMainInvokeEvent,
@@ -2328,25 +2478,10 @@ export function registerAgentWorkspaceHandlers(window: BrowserWindow, session: E
     const daily = selectedDaily === undefined ? undefined : selectedDailyMonitor(selectedDaily)
     if (daily === null || (resume && daily)) return 'unavailable'
     return withMonitorConfirmation(event, requestId, async (listing, current, request) => {
-      const preview = listing?.monitorCandidates.find(row => row.agentId === agentId)
-      if (!preview || preview.paused !== resume || (daily && preview.fixedSchedule)) return 'unavailable'
-      const schedule = preview.fixedSchedule ?? daily ?? HOURLY_MONITOR
-      const label = dailyMonitorLabel(schedule)
-      const button = label ? (resume ? 'Resume daily run' : 'Schedule daily run')
-        : (resume ? 'Resume hourly run' : 'Schedule hourly run')
-      const { response } = await dialog.showMessageBox(window, {
-        title: 'AskRex background monitoring',
-        type: 'question',
-        message: label
-          ? `${resume ? 'Resume monitoring' : 'Schedule monitoring'} for ${preview.name} ${label}?`
-          : resume ? `Resume hourly monitoring for ${preview.name}?` : `Schedule ${preview.name} to run hourly?`,
-        detail: `Agent ${preview.agentId} in workspace ${preview.scope} needs current read-only permissions and a monitoring grant at each run. ` +
-          (label ? 'If the local time is skipped, that day is skipped. If it happens twice, the monitor uses the first time. ' : '') +
-          (resume ? 'Missed runs are skipped. This does not run the monitor immediately.' : 'You can pause or remove this schedule in Tasks.'),
-        buttons: ['Cancel', button],
-        defaultId: 0,
-        cancelId: 0
-      })
+      const selection = monitorSelection(listing, agentId, resume, daily)
+      if (!selection) return 'unavailable'
+      const { preview, schedule, label } = selection
+      const { response } = await dialog.showMessageBox(window, monitorPrompt(preview, resume, label))
       await new Promise<void>((resolve) => setImmediate(resolve))
       if (response !== 1 || !current()) return 'cancelled'
       const reply = await request(resume ? '--resume-monitor' : '--register-monitor', {

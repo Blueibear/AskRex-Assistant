@@ -2,8 +2,21 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import StrEnum
+
+
+def parse_health_timestamp(value: object) -> float | None:
+    """Read a finite timestamp from a local lifecycle record."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        timestamp = float(value)
+    except OverflowError:
+        return None
+    return timestamp if math.isfinite(timestamp) else None
 
 
 class HealthState(StrEnum):

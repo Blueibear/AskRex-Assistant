@@ -10,6 +10,15 @@
 
 The copied-workspace ledger tracks exact source and release evidence under the existing IDs. See [the unified security requirements](REX_Unified_Build_Spec_UPDATED.md#december-4-security-and-cryptographic-readiness).
 
+## December 12 release readiness priorities
+
+Use the existing acceptance entries for SEC-REPO and IR-07, Doctor and voice setup
+(US-045, US-074 and US-125), and the physical and signed release gates (US-130,
+PHYSICAL-ACCEPTANCE and PACKAGING). Prioritize bridge trust, user-facing recovery
+and physical voice evidence before optional voice enhancements. The
+[unified build spec](REX_Unified_Build_Spec_UPDATED.md#december-12-release-readiness-reference)
+maps the rest of the reference to existing stories.
+
 ## November 27 intelligence and performance milestones
 
 See [section 23 of the unified build spec](REX_Unified_Build_Spec_UPDATED.md#november-27-intelligence-and-performance-milestones) for the ten milestones, acceptance measurements and rollout order. Track progress under the mapped existing requirement IDs. Keep C1-C10 and the personal pilot's release gates.
@@ -291,6 +300,13 @@ See [section 23 of the unified build spec](REX_Unified_Build_Spec_UPDATED.md#nov
 - [ ] Ship one supported Windows AskRex installer that requires no preinstalled Python, Node.js, Git, repo checkout, virtual environment, terminal startup command, or manual JSON editing for normal consumer setup.
 - [ ] Package/provision the managed runtime needed by Rex Core and the supported local Voice Agent.
 - [ ] Keep developer/operator `pip install .` and source commands separate from the consumer path.
+
+### Local operation and recovery
+
+- [ ] Under PACKAGING and IR-07, inventory and hash the required local application, repository, dependency, model, audio, firmware and toolchain inputs. Keep an independently reproducible offline build and update procedure with rollback.
+- [ ] Under model routing and startup, verify network denial, explicit missing or corrupt asset diagnostics, optional provider failure and local-only refusal of cloud fallback.
+- [ ] Under PACKAGING and the voice evidence workflow, recover and exercise the exact recorded revision from a verified local archive. Verify offline startup, reasoning, memory, local tools and the speech pipeline. Track physical and signed-device tests separately.
+- [ ] Record the operator's verified archive manifest and retention evidence. Only the operator may change the archive or its access settings. Use approved copied fixtures for development.
 
 ### Background Rex Core and Local Voice Agent
 - [ ] Run Rex Core independently of the Electron window lifecycle.

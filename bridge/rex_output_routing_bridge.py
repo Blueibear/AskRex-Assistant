@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -113,12 +113,16 @@ def _validate_default_account(
         raise PermissionError("Default media account must belong to the active user")
 
 
-async def _test_ha_target(target_id: str) -> bool:
+async def _test_ha_target(target_id: str, authorize_effect: Callable[[], None] | None) -> bool:
     from rex.ha_tts.client import build_ha_tts_client
 
+    if authorize_effect is not None:
+        authorize_effect()
     client = build_ha_tts_client()
     if client is None:
         return False
+    if authorize_effect is not None:
+        authorize_effect()
     result = client.speak(
         "Rex audio routing test.",
         entity_id=target_id.split(":", 1)[1],
@@ -135,6 +139,7 @@ def _handle_update_policy(
     routing: OutputRoutingService,
     media_accounts: MediaAccountStore,
     user_id: str,
+    authorize_effect: Callable[[], None] | None,
 ) -> tuple[dict[str, Any], int]:
     raw_policy = payload.get("policy")
     if not isinstance(raw_policy, dict):
@@ -143,8 +148,10 @@ def _handle_update_policy(
     normalized_policy.setdefault("rules", [])
     policy = _policy_from_dict(normalized_policy)
     _validate_policy_targets(policy, registry=registry, user_id=user_id)
+    if authorize_effect is not None:
+        authorize_effect()
     _validate_default_account(policy, media_accounts=media_accounts, user_id=user_id)
-    saved = routing.save_policy(user_id, policy)
+    saved = routing.save_policy(user_id, policy, authorize_effect=authorize_effect)
     return {"ok": True, "policy": _policy_to_dict(saved)}, 0
 
 
@@ -186,6 +193,7 @@ def _handle_test_playback(
     *,
     registry: AudioTargetRegistry,
     user_id: str,
+    authorize_effect: Callable[[], None] | None,
 ) -> tuple[dict[str, Any], int]:
     target_id = payload.get("target_id")
     if not isinstance(target_id, str) or not target_id:
@@ -201,7 +209,7 @@ def _handle_test_playback(
             "ok": False,
             "error": "Test playback is not available for this target provider yet.",
         }, 1
-    delivered = asyncio.run(_test_ha_target(target_id))
+    delivered = asyncio.run(_test_ha_target(target_id, authorize_effect))
     if delivered:
         return {"ok": True, "target_id": target_id}, 0
     return {"ok": False, "error": "Test playback could not be verified."}, 1
@@ -215,6 +223,7 @@ def _dispatch_output_routing_command(
     routing: OutputRoutingService,
     media_accounts: MediaAccountStore,
     user_id: str,
+    authorize_effect: Callable[[], None] | None,
 ) -> tuple[dict[str, Any], int]:
     if command == "get_policy":
         return {"ok": True, "policy": _policy_to_dict(routing.get_policy(user_id))}, 0
@@ -225,6 +234,7 @@ def _dispatch_output_routing_command(
             routing=routing,
             media_accounts=media_accounts,
             user_id=user_id,
+            authorize_effect=authorize_effect,
         )
     if command == "list_targets":
         targets = _visible_targets(registry, user_id)
@@ -243,7 +253,9 @@ def _dispatch_output_routing_command(
             user_id=user_id,
         )
     if command == "test_playback":
-        return _handle_test_playback(payload, registry=registry, user_id=user_id)
+        return _handle_test_playback(
+            payload, registry=registry, user_id=user_id, authorize_effect=authorize_effect
+        )
     raise ValueError(f"unknown command: {command}")
 
 
@@ -254,6 +266,7 @@ def handle_output_routing_request(
     routing: OutputRoutingService,
     media_accounts: MediaAccountStore,
     bound_user_id: str | None = None,
+    authorize_effect: Callable[[], None] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Handle one user-bound routing settings request."""
     try:
@@ -266,6 +279,7 @@ def handle_output_routing_request(
             routing=routing,
             media_accounts=media_accounts,
             user_id=user_id,
+            authorize_effect=authorize_effect,
         )
     except (KeyError, PermissionError, TypeError, ValueError) as exc:
         return {"ok": False, "error": str(exc)}, 1

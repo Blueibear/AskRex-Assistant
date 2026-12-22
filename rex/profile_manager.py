@@ -9,6 +9,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from rex.config_manager import runtime_transcripts_enabled
 from rex.logging_utils import get_logger
 from rex.runtime_paths import profiles_dir as resolve_profiles_dir
 
@@ -116,6 +117,11 @@ def apply_profile(base_config: dict[str, Any], profile: dict[str, Any]) -> dict[
     overrides = profile.get("overrides", {})
     if overrides:
         merged = _deep_merge(merged, overrides)
+    # A profile may narrow recording permission, never restore a base opt-out.
+    if not runtime_transcripts_enabled(base_config) or not runtime_transcripts_enabled(merged):
+        runtime = merged.get("runtime")
+        merged["runtime"] = dict(runtime) if isinstance(runtime, dict) else {}
+        merged["runtime"]["transcripts_enabled"] = False
     capabilities = profile.get("capabilities", [])
     if isinstance(capabilities, list):
         merged["capabilities"] = [item for item in capabilities if item]

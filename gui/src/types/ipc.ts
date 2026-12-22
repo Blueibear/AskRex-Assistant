@@ -3,6 +3,7 @@ import type { AgentDraftAutomationField, StoredAgentAutomation } from './agentDr
 export interface StatusResponse {
   ok: boolean
   status?: string
+  wakeDetector?: WakeDetectorStatus
 }
 
 export interface HomeAssistantConnectionResponse {
@@ -57,6 +58,19 @@ export interface ContextLocationSetting {
   shared_with: string[]
 }
 
+export interface DreamingReviewObservation {
+  text: string
+  source: 'cli' | 'desktop'
+  created_at: string
+}
+
+export interface DreamingReview {
+  status: 'pending' | 'ready'
+  conflicts: [DreamingReviewObservation, DreamingReviewObservation][]
+  complete: boolean
+  has_more: boolean
+}
+
 export interface ContextPrivacyResponse {
   ok: boolean
   sources?: ContextSourceSetting[]
@@ -65,6 +79,7 @@ export interface ContextPrivacyResponse {
   proactive_assistance?: boolean
   contextual_daily_limit?: 1 | 2
   dreaming_consent?: boolean
+  dreaming_review?: DreamingReview
   commute_destination_consents?: {
     source_id: string
     kind: 'traffic' | 'weather'
@@ -109,13 +124,24 @@ export interface WakeWordStatus {
   fallbackEnabled: boolean
   fallbackKeyword: string
   assetKind: 'builtin' | 'onnx' | 'embedding'
-  assetPath: string
   assetExists: boolean
-  fallbackActive: boolean
   status: 'built_in' | 'asset_ready' | 'missing_asset'
   statusLabel: string
   detail: string
 }
+
+export interface WakeDetectorStatus {
+  backend: 'openwakeword' | 'custom_onnx' | 'custom_embedding'
+  fallbackReason: 'asset_missing_or_empty' | 'asset_load_failed' | 'asset_unreadable'
+    | 'custom_model_unreliable' | 'builtin_keyword_unavailable' | null
+}
+
+export interface VoiceStateUpdate {
+  state: string
+  wakeDetector?: WakeDetectorStatus
+}
+
+export type VoiceStateListener = (state: string, wakeDetector?: WakeDetectorStatus) => void
 
 export interface VoiceTranscriptEntry {
   text: string
@@ -1064,7 +1090,7 @@ export type McpDraftsResult =
   | { status: 'unavailable' }
 export type McpDraftEditResult = { status: 'saved' | 'cancelled' | 'conflict' | 'invalid' | 'limit' | 'unavailable' }
 export type McpCatalogReviewResult =
-  | { status: 'ready'; tools: string[]; rejected: number }
+  | { status: 'ready'; tools: string[]; resources: string[] | null; prompts: string[] | null; rejected: number }
   | { status: 'unavailable' }
 export type AgentNoteResult =
   | { status: 'ready'; note: string; revision: string | null }
@@ -1111,6 +1137,7 @@ export interface RexAPI {
   getStatus: () => Promise<StatusResponse>
   onStatusChange: (cb: (status: string) => void) => (() => void)
   onTurnStatus: (cb: (update: TurnStatusUpdate) => void) => (() => void)
+  onOpenVoiceSettings: (cb: () => void) => (() => void)
   getSettings: (section: string) => Promise<Settings>
   listAgentWorkspaces: (requestId: string) => Promise<AgentWorkspacesResult>
   cancelAgentWorkspaceList: (requestId: string) => Promise<void>
@@ -1177,7 +1204,7 @@ export interface RexAPI {
   exportTurnDiagnostics: (id: string) => Promise<TurnDiagnosticExport>
   cancelTurnDiagnostics: (id: string) => Promise<void>
   cancelDesktopAgent: (id: string) => Promise<void>
-  listMcpDrafts: (scope: string) => Promise<McpDraftsResult>
+  listMcpDrafts: (scope: string, requestId: number) => Promise<McpDraftsResult>
   reviewMcpCatalog: (scope: string, serverId: string, visit: number, requestId: number) => Promise<McpCatalogReviewResult>
   replaceMcpEndpoint: (scope: string, serverId: string, visit: number, requestId: number,
     endpoint: string) => Promise<McpDraftEditResult>
@@ -1212,6 +1239,7 @@ export interface RexAPI {
   chatGptPlan: (action: ChatGptPlanAction, requestId: string, accountId?: string, modelSlug?: string, text?: string) => Promise<ChatGptPlanResult>
   cancelChatGptPlan: (requestId: string) => Promise<void>
   getContextPrivacy: () => Promise<ContextPrivacyResponse>
+  reviewDreamingConflicts: () => Promise<ContextPrivacyResponse>
   updateContextPrivacy: (
     command: string,
     payload: Record<string, unknown>
@@ -1220,14 +1248,14 @@ export interface RexAPI {
   setSettings: (section: string, values: Settings) => Promise<SetSettingsResponse>
   removeEmailAccount: (id: string, confirmed: boolean) => Promise<SetSettingsResponse>
   startVoice: (
-    onStateChange: (state: string) => void,
+    onStateChange: VoiceStateListener,
     onTranscript: (entry: VoiceTranscriptEntry) => void,
     onError: (error: string) => void,
     onStatus?: (status: string, label: string) => void,
     options?: VoiceStartOptions
   ) => Promise<void>
   attachVoiceSession: (
-    onStateChange: (state: string) => void,
+    onStateChange: VoiceStateListener,
     onTranscript: (entry: VoiceTranscriptEntry) => void,
     onError: (error: string) => void,
     onStatus?: (status: string, label: string) => void

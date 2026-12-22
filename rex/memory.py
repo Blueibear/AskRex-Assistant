@@ -483,6 +483,22 @@ class MemoryEntry(BaseModel):
             )
         )
 
+    def context_recency(self, *, now: datetime) -> datetime:
+        """Use a bounded saved edit time for ranking, with creation as the fallback."""
+        value = self.content.get("updated_at")
+        if isinstance(value, str) and len(value) <= 48:
+            try:
+                updated = datetime.fromisoformat(value)
+            except ValueError:
+                return self.created_at
+            if (
+                updated.utcoffset() is not None
+                and self.created_at.utcoffset() is not None
+                and self.created_at <= updated <= now
+            ):
+                return updated
+        return self.created_at
+
     def to_safe_dict(self) -> dict[str, Any]:
         """Return a dictionary with sensitive content redacted."""
         data = self.model_dump()
@@ -679,6 +695,8 @@ class LongTermMemory:
                 raise PermissionError("private agent memory is unavailable")
             if cls._agent_context_path(*scope)[0] != path:
                 raise ValueError("invalid agent memory path")
+            if not authorize():
+                raise PermissionError("private agent memory is unavailable")
         raw = None
         try:
             with path.open("rb") as handle:
@@ -687,6 +705,8 @@ class LongTermMemory:
             pass
         if cls._agent_context_path(*scope)[0] != path:
             raise ValueError("invalid agent memory path")
+        if authorize is not None and not authorize():
+            raise PermissionError("private agent memory is unavailable")
         if raw is None:
             return [], None
         if len(raw) > _MAX_AGENT_MEMORY_BYTES:
@@ -817,8 +837,12 @@ class LongTermMemory:
     def _eligible_context_entries(rows: list[Any]) -> tuple[MemoryEntry, ...]:
         now = _utc_now()
         candidates = []
+        seen: set[str] = set()
         for row in rows:
             entry = MemoryEntry.model_validate(row)
+            if entry.entry_id in seen:
+                raise ValueError("duplicate long-term memory entry")
+            seen.add(entry.entry_id)
             if entry.is_context_eligible(now=now):
                 candidates.append(entry)
         return tuple(candidates)
@@ -834,12 +858,15 @@ class LongTermMemory:
         if require_current_access is not None:
             require_current_access()
             _check_snapshot_path(path, expected)
+            require_current_access()
         try:
             with path.open("rb") as handle:
                 raw = handle.read(_MAX_CONTEXT_MEMORY_BYTES + 1)
         except FileNotFoundError:
             raw = None
         _check_snapshot_path(path, expected)
+        if require_current_access is not None:
+            require_current_access()
         if raw is not None and len(raw) > _MAX_CONTEXT_MEMORY_BYTES:
             raise ValueError("structured memory snapshot is too large")
         return raw
@@ -853,22 +880,48 @@ class LongTermMemory:
         return rows
 
     @classmethod
-    def read_context_entries(cls, *, user_id: str) -> tuple[MemoryEntry, ...]:
+    def read_context_entries(
+        cls, *, user_id: str, require_current_access: Callable[[], None] | None = None
+    ) -> tuple[MemoryEntry, ...]:
         """Read current eligible facts and preferences without writing or migrating.
 
         The context caller must authorize the owner and source before reading.
         The snapshot excludes expired, sensitive and non-context categories.
         """
+        entries, _ = cls.read_context_snapshot(
+            user_id=user_id, require_current_access=require_current_access
+        )
+        return entries
+
+    @classmethod
+    def read_context_snapshot(
+        cls,
+        *,
+        user_id: str,
+        require_current_access: Callable[[], None] | None = None,
+        previous_entries: tuple[MemoryEntry, ...] = (),
+        previous_revision: bytes | None = None,
+    ) -> tuple[tuple[MemoryEntry, ...], bytes | None]:
+        """Recheck the owner snapshot and reuse parsed entries only for identical bytes."""
         try:
-            raw = cls._read_context_snapshot(user_id=user_id)
-            return (
-                ()
-                if raw is None
-                else cls._eligible_context_entries(cls._context_snapshot_rows(raw))
+            raw = cls._read_context_snapshot(
+                user_id=user_id, require_current_access=require_current_access
             )
+            if raw is None:
+                return (), None
+            revision = sha256(raw).digest()
+            if revision == previous_revision:
+                now = _utc_now()
+                return (
+                    tuple(
+                        entry for entry in previous_entries if entry.is_context_eligible(now=now)
+                    ),
+                    revision,
+                )
+            return cls._eligible_context_entries(cls._context_snapshot_rows(raw)), revision
         except (OSError, ValueError, RuntimeError):
             logger.warning("Structured memory context snapshot unavailable")
-            return ()
+            return (), None
 
     def _read(self) -> dict[str, MemoryEntry]:
         try:

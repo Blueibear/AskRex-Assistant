@@ -17,7 +17,7 @@ from rex.user_facts import facts_path
 if TYPE_CHECKING:
     from rex.capabilities.registry import CapabilityRegistry
 
-CONTEXT_PROMPT_TEMPLATE_REVISION = "context-builder-v1"
+CONTEXT_PROMPT_TEMPLATE_REVISION = "context-builder-v2"
 _FILE_CHUNK_BYTES = 64 * 1024
 
 

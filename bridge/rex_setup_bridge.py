@@ -96,18 +96,42 @@ def _read_user_count() -> int:
 
 
 def _handle_status() -> None:
-    from rex.config_manager import load_config
+    from rex.config_manager import read_config_snapshot
 
     try:
         count = _read_user_count()
     except Exception:
-        count = 0
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": (
+                        "AskRex could not read its local user records. "
+                        "Close and reopen AskRex to try again."
+                    ),
+                }
+            )
+        )
+        return
 
     try:
-        config = load_config()
-    except Exception:
-        config = {}
-    runtime = config.get("runtime") if isinstance(config, dict) else None
+        config = read_config_snapshot()
+        if config is None and count > 0:
+            raise FileNotFoundError
+    except (OSError, ValueError, RecursionError):
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": (
+                        "AskRex could not load its runtime settings. "
+                        "Close and reopen AskRex to try again."
+                    ),
+                }
+            )
+        )
+        return
+    runtime = config.get("runtime") if config is not None else None
     background_voice_enabled = (
         isinstance(runtime, dict) and runtime.get("background_voice_enabled") is True
     )

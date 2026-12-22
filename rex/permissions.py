@@ -196,6 +196,55 @@ def read_agent_workspace_grants(owner_user_id: str) -> frozenset[str]:
         return frozenset(validate_workspace_scope(row[0]) for row in rows)
 
 
+def read_agent_workspace_grant_revision(owner_user_id: str, workspace_scope: str) -> str | None:
+    """Read the revision of one current grant for a validated principal."""
+    from rex.agents.definition import validate_workspace_scope
+
+    owner = validate_user_id(owner_user_id)
+    workspace = validate_workspace_scope(workspace_scope)
+    path = _get_db_path().absolute()
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return None
+
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn, conn:
+        conn.execute("BEGIN")
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name IN ('agent_workspace_grants', 'agent_workspace_grant_revisions')"
+            )
+        }
+        if "agent_workspace_grants" not in tables:
+            return None
+        if "agent_workspace_grant_revisions" in tables:
+            rows = conn.execute(
+                """
+                SELECT grants.workspace_scope, revisions.revision
+                FROM agent_workspace_grants AS grants
+                LEFT JOIN agent_workspace_grant_revisions AS revisions
+                    USING (owner_user_id, workspace_scope)
+                WHERE grants.owner_user_id = ?
+                """,
+                (owner,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT workspace_scope, NULL FROM agent_workspace_grants WHERE owner_user_id = ?",
+                (owner,),
+            ).fetchall()
+        grants = {validate_workspace_scope(scope): revision for scope, revision in rows}
+        if workspace not in grants:
+            return None
+        revision = grants[workspace]
+        if revision is None:
+            # Pre-migration grants remain valid until explicitly revoked.
+            return "legacy"
+        return revision if isinstance(revision, str) and len(revision) == 32 else None
+
+
 def _init_agent_workspace_grants(conn: sqlite3.Connection) -> None:
     conn.execute("""
         CREATE TABLE IF NOT EXISTS agent_workspace_grants (
@@ -203,6 +252,33 @@ def _init_agent_workspace_grants(conn: sqlite3.Connection) -> None:
             workspace_scope TEXT NOT NULL,
             PRIMARY KEY (owner_user_id, workspace_scope)
         )
+    """)
+    # Keep the original grant row shape for older writers. Triggers maintain
+    # revision metadata in the same transaction as the grant.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS agent_workspace_grant_revisions (
+            owner_user_id TEXT NOT NULL,
+            workspace_scope TEXT NOT NULL,
+            revision TEXT NOT NULL,
+            PRIMARY KEY (owner_user_id, workspace_scope)
+        )
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS set_agent_workspace_grant_revision
+        AFTER INSERT ON agent_workspace_grants
+        BEGIN
+            INSERT INTO agent_workspace_grant_revisions (owner_user_id, workspace_scope, revision)
+            VALUES (NEW.owner_user_id, NEW.workspace_scope, lower(hex(randomblob(16))))
+            ON CONFLICT(owner_user_id, workspace_scope) DO UPDATE SET revision = excluded.revision;
+        END
+    """)
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS remove_agent_workspace_grant_revision
+        AFTER DELETE ON agent_workspace_grants
+        BEGIN
+            DELETE FROM agent_workspace_grant_revisions
+            WHERE owner_user_id = OLD.owner_user_id AND workspace_scope = OLD.workspace_scope;
+        END
     """)
 
 
@@ -258,14 +334,14 @@ def set_agent_workspace_grant(
         raise ValueError("workspace grant decision must be a boolean")
 
     with closing(_open_db()) as conn, conn:
-        if visit_open is not None:
-            conn.execute("BEGIN IMMEDIATE")
+        conn.execute("BEGIN IMMEDIATE")
         _init_agent_workspace_grants(conn)
         if visit_open is not None and not visit_open():
             raise PermissionError("Workspace confirmation is no longer current")
         if allowed:
             conn.execute(
-                "INSERT OR IGNORE INTO agent_workspace_grants VALUES (?, ?)",
+                "INSERT OR IGNORE INTO agent_workspace_grants "
+                "(owner_user_id, workspace_scope) VALUES (?, ?)",
                 (owner, workspace),
             )
         else:
@@ -306,6 +382,7 @@ __all__ = [
     "check_permission",
     "get_permissions",
     "grant_permission",
+    "read_agent_workspace_grant_revision",
     "read_agent_workspace_grants",
     "revoke_permission",
     "set_agent_workspace_grant",

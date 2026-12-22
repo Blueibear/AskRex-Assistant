@@ -8,7 +8,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 CALENDAR_AGENT_SOURCE = "calendar_agent"
 INBOX_AGENT_SOURCE = "email_inbox_agent"
 HOME_LIGHT_AGENT_SOURCE = "home_assistant_light_agent"
+HOME_LIGHT_OCCURRENCE_MAX_AGE = timedelta(seconds=150)
 REPOSITORY_AGENT_SOURCE = "github_repository_agent"
 TIMER_AGENT_SOURCE = "timer_agent"
 FILE_AGENT_SOURCE = "private_file_agent"
@@ -316,12 +317,18 @@ class AgentRunStore:
 
     @contextmanager
     def _connect(
-        self, owner: str, *, before_commit: Callable[[], None] | None = None
+        self,
+        owner: str,
+        *,
+        before_open: Callable[[], None] | None = None,
+        before_commit: Callable[[], None] | None = None,
     ) -> Iterator[sqlite3.Connection]:
         path = self._journal_path(owner)
         self._check_storage(path, sqlite_sidecars=True)
         path.parent.mkdir(parents=True, exist_ok=True)
         self._check_storage(path, sqlite_sidecars=True)
+        if before_open is not None:
+            before_open()
         with closing(sqlite3.connect(path)) as connection, connection:
             self._check_storage(path, sqlite_sidecars=True)
             connection.row_factory = sqlite3.Row
@@ -395,7 +402,9 @@ class AgentRunStore:
         if not _OPAQUE_KEY_RE.fullmatch(account_key):
             raise ValueError("Inbox position requires an opaque account key")
         require_current()
-        with self._connect(owner, before_commit=require_current) as connection:
+        with self._connect(
+            owner, before_open=require_current, before_commit=require_current
+        ) as connection:
             require_current()
             return self._inbox_position(connection, owner, grant_id, account_key)
 
@@ -429,7 +438,9 @@ class AgentRunStore:
         ):
             raise ValueError("Inbox positions cannot move backwards within a mailbox generation")
         require_current()
-        with self._connect(owner, before_commit=require_current) as connection:
+        with self._connect(
+            owner, before_open=require_current, before_commit=require_current
+        ) as connection:
             connection.execute("BEGIN IMMEDIATE")
             require_current()
             if self._inbox_position(connection, owner, grant_id, position.account_key) != expected:
@@ -720,12 +731,23 @@ class AgentRunStore:
             return tuple(history)
 
     def has_monitor_occurrence(
-        self, occurrence: MonitorOccurrence, *, actor_user_id: str, workspace_scope: str
+        self,
+        occurrence: MonitorOccurrence,
+        *,
+        actor_user_id: str,
+        workspace_scope: str,
+        require_current: Callable[[], None] | None = None,
     ) -> bool:
         """Read the durable execution claim within the trusted owner workspace."""
         owner = validate_user_id(actor_user_id)
         workspace = _require_identifier(workspace_scope, "workspace_scope")
-        with self._connect(owner) as connection:
+        if require_current is not None:
+            require_current()
+        with self._connect(
+            owner, before_open=require_current, before_commit=require_current
+        ) as connection:
+            if require_current is not None:
+                require_current()
             return (
                 connection.execute(
                     """SELECT 1 FROM agent_monitor_occurrences
@@ -742,16 +764,28 @@ class AgentRunStore:
                 is not None
             )
 
-    def has_timer_occurrence(self, occurrence: MonitorOccurrence, *, actor_user_id: str) -> bool:
+    def has_timer_occurrence(
+        self,
+        occurrence: MonitorOccurrence,
+        *,
+        actor_user_id: str,
+        require_current: Callable[[], None] | None = None,
+    ) -> bool:
         """Check a one-shot timer claim anywhere in the same owner's journal."""
         owner = validate_user_id(actor_user_id)
         if occurrence.source != TIMER_AGENT_SOURCE:
             raise ValueError("a timer occurrence is required")
+        if require_current is not None:
+            require_current()
         path = self._journal_path(owner)
         self._check_storage(path, sqlite_sidecars=True)
         if not path.is_file():
             return False
-        with self._connect(owner) as connection:
+        with self._connect(
+            owner, before_open=require_current, before_commit=require_current
+        ) as connection:
+            if require_current is not None:
+                require_current()
             return (
                 connection.execute(
                     """SELECT 1 FROM agent_monitor_occurrences
@@ -861,48 +895,88 @@ class AgentRunStore:
                 ),
             )
 
-    def reconcile_interrupted(self, *, actor_user_id: str) -> tuple[AgentRun, ...]:
-        """Mark this owner's orphaned running rows interrupted and return them.
+    def reconcile_interrupted(
+        self,
+        *,
+        actor_user_id: str,
+        workspace_scope: str | None = None,
+        require_current: Callable[[], None] | None = None,
+    ) -> tuple[AgentRun, ...]:
+        """Mark orphaned running rows interrupted within the requested owner scope.
 
         A row is orphaned only when its holder store provably no longer exists.
         The claimed monitor occurrence stays claimed, so a replayed scheduler
         occurrence is still suppressed instead of re-attempting uncertain work.
         """
         owner = validate_user_id(actor_user_id)
-        with self._connect(owner) as connection:
+        workspace = (
+            _require_identifier(workspace_scope, "workspace_scope")
+            if workspace_scope is not None
+            else None
+        )
+        if require_current is not None:
+            require_current()
+        with self._connect(
+            owner, before_open=require_current, before_commit=require_current
+        ) as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if require_current is not None:
+                require_current()
             rows = connection.execute(
-                "SELECT * FROM agent_runs WHERE owner_user_id = ? AND status = ? ORDER BY rowid",
-                (owner, AgentRunStatus.RUNNING),
+                """SELECT run_id, holder_id FROM agent_runs
+                   WHERE owner_user_id = ? AND status = ?
+                     AND (? IS NULL OR workspace_scope = ?) ORDER BY rowid""",
+                (owner, AgentRunStatus.RUNNING, workspace, workspace),
             ).fetchall()
             verdicts: dict[str | None, bool] = {}
             interrupted: list[str] = []
             for row in rows:
                 holder = row["holder_id"]
                 if holder not in verdicts:
+                    if require_current is not None:
+                        require_current()
                     verdicts[holder] = self._holder_is_gone(owner, holder)
                 if verdicts[holder]:
                     interrupted.append(row["run_id"])
+            if interrupted and require_current is not None:
+                require_current()
             for run_id in interrupted:
                 connection.execute(
                     "UPDATE agent_runs SET status = ? WHERE run_id = ? AND status = ?",
                     (AgentRunStatus.INTERRUPTED, run_id, AgentRunStatus.RUNNING),
                 )
+            if interrupted and require_current is not None:
+                require_current()
             records = []
             for run_id in interrupted:
                 row = connection.execute(
                     "SELECT * FROM agent_runs WHERE run_id = ?", (run_id,)
                 ).fetchone()
                 records.append(self._record(row))
+            # Another workspace can still need the same holder's lock as evidence.
+            retired_holders = [
+                holder
+                for holder, is_gone in verdicts.items()
+                if is_gone
+                and holder is not None
+                and (
+                    workspace is None
+                    or connection.execute(
+                        """SELECT 1 FROM agent_runs
+                           WHERE owner_user_id = ? AND status = ? AND holder_id = ? LIMIT 1""",
+                        (owner, AgentRunStatus.RUNNING, holder),
+                    ).fetchone()
+                    is None
+                )
+            ]
         # A failed database commit must leave the proof available to retry.
-        for holder, is_gone in verdicts.items():
-            if is_gone and holder is not None:
-                try:
-                    path = self._holder_lock_path(owner, holder)
-                    self._check_storage(path)
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        for holder in retired_holders:
+            try:
+                path = self._holder_lock_path(owner, holder)
+                self._check_storage(path)
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
         return tuple(records)
 
     def finish(self, run_id: str, event: TurnEvent, *, workspace_scope: str) -> AgentRun:

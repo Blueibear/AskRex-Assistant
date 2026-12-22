@@ -34,6 +34,53 @@ def _service(tmp_path):
     return service, policy, location, knowledge, preferences
 
 
+def test_dreaming_review_requires_the_current_desktop_owner_and_hides_parse_errors(
+    tmp_path, monkeypatch
+):
+    from bridge import rex_context_policy_bridge as bridge
+    from rex.memory import LongTermMemory
+    from rex.memory_dreaming import run_dreaming_batch
+
+    service, policy, _, _, _ = _service(tmp_path)
+    monkeypatch.setattr("rex.memory._DATA_DIR", tmp_path / "memory")
+    monkeypatch.setattr("rex.memory_dreaming.monotonic", lambda: 0.0)
+    policy.set_dreaming_consent("alice", True)
+    owner = LongTermMemory(user_id="alice")
+    for value in ("blue", "green"):
+        owner.add_entry("user_preferences", {"theme": value}, creation_source="desktop")
+    assert (
+        run_dreaming_batch(
+            user_id="alice",
+            is_current_owner=lambda: True,
+            is_runtime_idle=lambda: True,
+            source_policy_store=policy,
+        )
+        == "complete"
+    )
+    monkeypatch.setattr(bridge, "get_desktop_owner_snapshot", lambda: ("alice", "live"))
+    request = {
+        "command": "review_dreaming_conflicts",
+        "user": "alice",
+        "data_scope": "private",
+        "selection_epoch": "live",
+    }
+    assert (
+        bridge.handle_context_policy_request(request, service=service, bound_user_id="alice")[1]
+        == 1
+    )
+    for change in ({"user": "bob"}, {"selection_epoch": "old"}):
+        assert bridge.handle_context_policy_request({**request, **change}, service=service)[1] == 1
+    body, code = bridge.handle_context_policy_request(request, service=service)
+    assert code == 0 and len(body["dreaming_review"]["conflicts"]) == 1
+
+    owner.storage_path.with_name("dreaming_checkpoint.json").write_text(
+        '{"snapshot_digest":"private-canary"}', encoding="utf-8"
+    )
+    body, code = bridge.handle_context_policy_request(request, service=service)
+    assert code == 1
+    assert body == {"ok": False, "error": "Private memory review is unavailable."}
+
+
 def test_admin_shaped_caller_cannot_enable_another_users_location(tmp_path):
     from bridge.rex_context_policy_bridge import handle_context_policy_request
 

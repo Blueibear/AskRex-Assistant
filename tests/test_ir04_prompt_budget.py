@@ -51,7 +51,7 @@ def _builder(window: int = 2048) -> ContextBuilder:
 
 @pytest.fixture(autouse=True)
 def _no_facts(monkeypatch):
-    monkeypatch.setattr("rex.user_facts.recall_all", lambda uid: {})
+    monkeypatch.setattr("rex.user_facts.recall_records", lambda uid: {})
 
 
 # -- the reproduced bypass ----------------------------------------------------
@@ -277,7 +277,11 @@ def test_prompt_budget_respects_the_selected_resident_model_window(
 
     def peek(key):
         lookups.append(key)
-        return runtime
+        if len(lookups) == 1:
+            return runtime
+        replacement = _StandInTokenizer()
+        replacement.model_max_length = 257
+        return _TransformersRuntime(torch=None, pipeline=None, tokenizer=replacement)
 
     strategy = TransformersStrategy.__new__(TransformersStrategy)
     strategy._warm_component_name = "resident-tiny"
@@ -305,10 +309,9 @@ def test_prompt_budget_respects_the_selected_resident_model_window(
     assert budget.count_tokens("abc") == 3
     with pytest.raises(ContextBudgetExceeded):
         _builder().build("x" * 600, active_user_id="alice", model_budget=budget)
-    prior_lookups = list(lookups)
-    assert prior_lookups and set(prior_lookups) == {"resident-tiny"}
+    assert lookups == ["resident-tiny"]
     assert assistant._model_context_budget().context_window == 2048
-    assert lookups == prior_lookups
+    assert lookups == ["resident-tiny"]
 
 
 def test_request_tool_schemas_follow_the_strategy() -> None:

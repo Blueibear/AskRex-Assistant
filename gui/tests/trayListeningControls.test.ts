@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { BrowserWindow } from 'electron'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   app: { isPackaged: true, on: vi.fn() },
@@ -33,12 +34,13 @@ vi.mock('../src/main/configStore', () => ({ readRexConfig: mocks.readRexConfig }
 vi.mock('../src/main/handlers/logs', () => ({ appendElectronLog: mocks.appendLog }))
 
 import { createTray, destroyTray } from '../src/main/tray'
-const mainWindow = {
+const windowMocks = {
   show: vi.fn(),
   focus: vi.fn(),
   webContents: { send: vi.fn() },
   on: vi.fn(),
-} as never
+}
+const mainWindow = windowMocks as unknown as BrowserWindow
 
 function latestTemplate(): Array<Record<string, unknown>> {
   const calls = mocks.buildFromTemplate.mock.calls
@@ -53,7 +55,6 @@ function item(label: string): Record<string, unknown> {
 
 describe('tray listening controls', () => {
   beforeEach(() => {
-    destroyTray()
     vi.clearAllMocks()
     Object.defineProperty(process, 'resourcesPath', {
       value: 'C:\\AskRex\\resources',
@@ -63,6 +64,8 @@ describe('tray listening controls', () => {
     mocks.requestPaused.mockReturnValue(true)
     mocks.readRexConfig.mockReturnValue({ runtime: { background_voice_enabled: true } })
   })
+
+  afterEach(destroyTray)
 
   it('shows live listening state and exposes Pause Listening', () => {
     createTray(mainWindow)
@@ -114,5 +117,54 @@ describe('tray listening controls', () => {
 
     expect(item('Listening status: Degraded')['enabled']).toBe(false)
     expect(item('Pause Listening')).toBeTruthy()
+  })
+
+  it.each([
+    ['microphone_unavailable', 'Microphone unavailable'],
+    ['speaker_unavailable', 'Speaker unavailable'],
+    ['wakeword_unavailable', 'Wake-word detection unavailable'],
+    ['voice_start_timeout', 'Voice startup timed out'],
+    ['voice_heartbeat_timeout', 'Background voice stopped responding'],
+  ])('offers Voice settings for %s without changing listening state', (detailCode, explanation) => {
+    mocks.readStatus.mockReturnValue({ state: 'degraded', detailCode })
+    createTray(mainWindow)
+
+    expect(item(`Listening status: Degraded (${explanation})`)['enabled']).toBe(false)
+    const click = item('Open Voice Settings')['click'] as () => void
+    click()
+
+    expect(windowMocks.show).toHaveBeenCalledOnce()
+    expect(windowMocks.focus).toHaveBeenCalledOnce()
+    expect(windowMocks.webContents.send).toHaveBeenCalledExactlyOnceWith('rex:openVoiceSettings')
+    expect(mocks.requestPaused).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['paused', 'listening_paused', true],
+    ['starting', 'microphone_unavailable', true],
+    ['degraded', 'core_unavailable', true],
+    ['offline', 'health_unavailable', true],
+    ['degraded', 'microphone_unavailable', false],
+  ])('omits recovery for state %s, detail %s, enabled %s', (state, detailCode, enabled) => {
+    mocks.readStatus.mockReturnValue({ state, detailCode })
+    mocks.readRexConfig.mockReturnValue({ runtime: { background_voice_enabled: enabled } })
+    createTray(mainWindow)
+    expect(latestTemplate().some((entry) => entry['label'] === 'Open Voice Settings')).toBe(false)
+  })
+
+  it.each(['health cleared', 'consent withdrawn'])('discards a retained tray action after %s', (change) => {
+    mocks.readStatus.mockReturnValue({ state: 'degraded', detailCode: 'speaker_unavailable' })
+    createTray(mainWindow)
+    const click = item('Open Voice Settings')['click'] as () => void
+    if (change === 'health cleared') {
+      mocks.readStatus.mockReturnValue({ state: 'listening', detailCode: null })
+    } else {
+      mocks.readRexConfig.mockReturnValue({ runtime: { background_voice_enabled: false } })
+    }
+
+    click()
+
+    expect(windowMocks.webContents.send).not.toHaveBeenCalled()
+    expect(latestTemplate().some((entry) => entry['label'] === 'Open Voice Settings')).toBe(false)
   })
 })

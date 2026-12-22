@@ -7,15 +7,24 @@ import json
 import threading
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from rex.assistant_errors import AudioDeviceError, TextToSpeechError, WakeWordError
+from rex.assistant_errors import (
+    AudioDeviceError,
+    TextToSpeechError,
+    WakeWordError,
+    WakeWordInferenceError,
+)
 from rex.background.core_server import CoreEndpoint
 from rex.background.paths import BackgroundPaths
 from rex.background.types import HealthState
 from rex.background.voice_agent import build_voice_agent, run_voice_agent
 from rex.runtime.foreground import ForegroundActivity
 from rex.voice.loop import VoiceLoop
+from rex.wakeword.listener import WakeWordListener
+
+pytestmark = pytest.mark.usefixtures("background_voice_opt_in")
 
 
 class _FakeLoop:
@@ -298,6 +307,27 @@ def test_audio_startup_failures_are_content_free_and_do_not_mutate_core_state(
     asyncio.run(_run())
 
 
+def test_runtime_wake_inference_failure_publishes_unavailable_health(monkeypatch, tmp_path):
+    paths = BackgroundPaths.from_runtime_root(tmp_path)
+    _patch_core(monkeypatch, paths.core_endpoint_file)
+
+    class BrokenDetectorLoop:
+        async def run(self) -> None:
+            raise WakeWordInferenceError("synthetic private model path")
+
+    monkeypatch.setattr(
+        "rex.background.voice_agent.build_voice_loop",
+        lambda *_args, **_kwargs: BrokenDetectorLoop(),
+    )
+    health = asyncio.run(run_voice_agent("james", paths))
+
+    assert health.state is HealthState.UNAVAILABLE
+    assert health.detail_code == "wakeword_unavailable"
+    stored = paths.voice_agent_health_file.read_text(encoding="utf-8")
+    assert json.loads(stored)["detail_code"] == "wakeword_unavailable"
+    assert "private" not in stored
+
+
 @pytest.mark.parametrize(
     ("detail_code", "expected_state"),
     [
@@ -370,6 +400,38 @@ def test_voice_agent_runs_canonical_loop_once(
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("withdraw_during_build", [False, True])
+def test_voice_agent_checks_consent_before_build_and_listening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    withdraw_during_build: bool,
+    background_voice_opt_in: Path,
+) -> None:
+    paths = BackgroundPaths.from_runtime_root(tmp_path)
+    config = background_voice_opt_in
+    config.write_text(
+        json.dumps({"runtime": {"background_voice_enabled": withdraw_during_build}}),
+        encoding="utf-8",
+    )
+    _patch_core(monkeypatch, paths.core_endpoint_file)
+    loop = _FakeLoop()
+    builds = []
+
+    def build(*_args, **_kwargs):
+        builds.append(True)
+        config.write_text('{"runtime":{"background_voice_enabled":false}}', encoding="utf-8")
+        return loop
+
+    monkeypatch.setattr("rex.background.voice_agent.build_voice_loop", build)
+
+    health = asyncio.run(run_voice_agent("james", paths))
+
+    assert len(builds) == int(withdraw_during_build)
+    assert loop.run_calls == 0
+    assert health.state is HealthState.PAUSED
+    assert health.detail_code == "listening_paused"
+
+
 class _BlockingLoop:
     def __init__(self) -> None:
         self.started = asyncio.Event()
@@ -380,9 +442,15 @@ class _BlockingLoop:
         await self.release.wait()
 
 
-def test_voice_agent_publishes_ready_health_before_listening_loop(
+@pytest.mark.parametrize(
+    ("activation_mode", "initial_state"),
+    [("wake-word", "starting"), ("hold-to-talk", "ready")],
+)
+def test_voice_agent_health_at_loop_start(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    activation_mode: str,
+    initial_state: str,
 ) -> None:
     async def _run() -> None:
         paths = BackgroundPaths.from_runtime_root(tmp_path)
@@ -392,12 +460,12 @@ def test_voice_agent_publishes_ready_health_before_listening_loop(
             "rex.background.voice_agent.build_voice_loop",
             lambda *_args, **_kwargs: loop,
         )
-        task = asyncio.create_task(run_voice_agent("james", paths))
+        task = asyncio.create_task(run_voice_agent("james", paths, activation_mode=activation_mode))
         await asyncio.wait_for(loop.started.wait(), timeout=1.0)
 
         payload = json.loads(paths.voice_agent_health_file.read_text(encoding="utf-8"))
         assert payload["component"] == "voice_agent"
-        assert payload["state"] == "ready"
+        assert payload["state"] == initial_state
         assert payload["detail_code"] is None
         assert isinstance(payload["pid"], int)
 
@@ -433,7 +501,7 @@ def test_voice_agent_publishes_content_free_startup_failure(
     asyncio.run(_run())
 
 
-def test_voice_agent_refreshes_ready_health_while_loop_is_running(
+def test_voice_agent_heartbeat_waits_for_successful_detection(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -441,7 +509,13 @@ def test_voice_agent_refreshes_ready_health_while_loop_is_running(
         paths = BackgroundPaths.from_runtime_root(tmp_path)
         _patch_core(monkeypatch, paths.core_endpoint_file)
         loop = _BlockingLoop()
-        monkeypatch.setattr("rex.background.voice_agent.build_voice_loop", lambda *_a, **_k: loop)
+        captured = {}
+
+        def _build(_assistant, **kwargs):
+            captured.update(kwargs)
+            return loop
+
+        monkeypatch.setattr("rex.background.voice_agent.build_voice_loop", _build)
         monkeypatch.setattr(
             "rex.background.voice_agent._VOICE_HEALTH_HEARTBEAT_SECONDS",
             0.01,
@@ -449,16 +523,111 @@ def test_voice_agent_refreshes_ready_health_while_loop_is_running(
         )
         task = asyncio.create_task(run_voice_agent("james", paths))
         await asyncio.wait_for(loop.started.wait(), timeout=1.0)
-        first = json.loads(paths.voice_agent_health_file.read_text(encoding="utf-8"))["observed_at"]
+        first = json.loads(paths.voice_agent_health_file.read_text(encoding="utf-8"))
+        assert first["state"] == "starting"
+        on_wake_event = captured["wake_event_callback"]
+        on_wake_event(
+            {"extra": {"event": "wakeword_listener_loop_entered", "detector_ready": True}}
+        )
+        on_wake_event({"extra": {"event": "wakeword_attempt", "detector_ready": False}})
         await asyncio.sleep(0.04)
-        second = json.loads(paths.voice_agent_health_file.read_text(encoding="utf-8"))[
-            "observed_at"
-        ]
-        assert second > first
+        second = json.loads(paths.voice_agent_health_file.read_text(encoding="utf-8"))
+        assert second["state"] == "starting"
+        assert second["observed_at"] > first["observed_at"]
+
+        on_wake_event(
+            {"extra": {"event": "wakeword_attempt", "detector_ready": True, "accepted": False}}
+        )
+        ready = json.loads(paths.voice_agent_health_file.read_text(encoding="utf-8"))
+        assert ready["state"] == "ready"
+        await asyncio.sleep(0.04)
+        refreshed = json.loads(paths.voice_agent_health_file.read_text(encoding="utf-8"))
+        assert refreshed["state"] == "ready"
+        assert refreshed["observed_at"] > ready["observed_at"]
+
+        captured["diagnostic_callback"]({"code": "microphone_unavailable"})
+        on_wake_event({"extra": {"event": "wakeword_attempt", "detector_ready": True}})
+        await asyncio.sleep(0.04)
+        unavailable = json.loads(paths.voice_agent_health_file.read_text(encoding="utf-8"))
+        assert unavailable["state"] == "unavailable"
+        assert unavailable["detail_code"] == "microphone_unavailable"
         loop.release.set()
-        await asyncio.wait_for(task, timeout=1.0)
+        assert (await asyncio.wait_for(task, timeout=1.0)).state is HealthState.UNAVAILABLE
 
     asyncio.run(_run())
+
+
+def test_wake_stall_fails_only_after_listening_resumes(monkeypatch, tmp_path):
+    async def run():
+        paths = BackgroundPaths.from_runtime_root(tmp_path)
+        _patch_core(monkeypatch, paths.core_endpoint_file)
+        clock = [0.0]
+        heartbeat = asyncio.Event()
+        speaking = asyncio.Event()
+        resume = asyncio.Event()
+        detector_blocked = asyncio.Event()
+        release_detector = threading.Event()
+        event_loop = asyncio.get_running_loop()
+        detector_calls = 0
+
+        def detect(_frame):
+            nonlocal detector_calls
+            detector_calls += 1
+            if detector_calls == 1:
+                return True
+            event_loop.call_soon_threadsafe(detector_blocked.set)
+            release_detector.wait(timeout=5.0)
+            return False
+
+        async def read_frame():
+            return np.zeros(1280, dtype=np.int16)
+
+        async def tick(publish_health):
+            while True:
+                await heartbeat.wait()
+                heartbeat.clear()
+                publish_health()
+
+        class Loop:
+            def __init__(self, on_wake):
+                self.listener = WakeWordListener(detect, poll_interval=0, event_callback=on_wake)
+
+            async def run(self):
+                async for _frame in self.listener.listen(read_frame):
+                    speaking.set()
+                    await resume.wait()
+                    self.listener.mark_listening_started(reason="post_interaction_reset")
+
+        monkeypatch.setattr("rex.background.voice_agent.monotonic", lambda: clock[0])
+        monkeypatch.setattr("rex.background.voice_agent._health_heartbeat", tick)
+        monkeypatch.setattr(
+            "rex.background.voice_agent.build_voice_loop",
+            lambda _assistant, **kwargs: Loop(kwargs["wake_event_callback"]),
+        )
+        task = asyncio.create_task(run_voice_agent("james", paths))
+        try:
+            await asyncio.wait_for(speaking.wait(), timeout=2)
+            clock[0] = 60
+            heartbeat.set()
+            await asyncio.sleep(0)
+            assert json.loads(paths.voice_agent_health_file.read_text())["state"] == "ready"
+            resume.set()
+            await asyncio.wait_for(detector_blocked.wait(), timeout=2)
+            clock[0] = 89
+            heartbeat.set()
+            await asyncio.sleep(0)
+            assert json.loads(paths.voice_agent_health_file.read_text())["state"] == "ready"
+            clock[0] = 90
+            heartbeat.set()
+            health = await asyncio.wait_for(task, timeout=2)
+            assert health.state is HealthState.FAILED
+            assert health.detail_code == "wakeword_unavailable"
+            assert json.loads(paths.voice_agent_health_file.read_text())["state"] == "failed"
+            assert detector_calls == 2
+        finally:
+            release_detector.set()
+
+    asyncio.run(run())
 
 
 def test_voice_agent_exits_cleanly_when_supervisor_stop_file_is_requested(

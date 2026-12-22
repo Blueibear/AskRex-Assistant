@@ -162,3 +162,15 @@ REX_SPEAK_STORAGE_URI=redis://localhost:6379/0
 3. Confirm the operating system is routing sound to that device and that it is not disabled.
 4. Close another application temporarily if it may be holding the output device exclusively, then try again.
 5. Run `python -m rex doctor` if output still cannot be opened.
+
+If enabled background listening reports a microphone, speaker, or wake-word
+failure, choose **Open Voice Settings** from the AskRex tray menu. After
+reconnecting a device, choose **Refresh audio devices** to check the current
+list. If the saved device is unavailable, choose a listed replacement or
+**System default**, then test voice again.
+
+Doctor's Audio Input and Audio Output checks inventory the system default
+devices. A device found in that check still needs a microphone capture or
+speaker playback test in Voice settings. If Doctor reports a missing default,
+select a device in system sound settings. If it reports denied access, check
+the operating system's audio settings and microphone permissions.

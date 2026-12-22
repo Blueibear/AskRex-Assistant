@@ -526,22 +526,32 @@ class CoreServer:
             )
             return
         if channel == DESKTOP_AGENT_MODEL_TYPE:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + DESKTOP_PROOF_TIMEOUT
+            retired = Event()
+
+            def can_observe() -> bool:
+                return not retired.is_set() and loop.time() < deadline and is_current()
+
             try:
-                async with asyncio.timeout(DESKTOP_PROOF_TIMEOUT):
+                async with asyncio.timeout_at(deadline):
                     state = await asyncio.to_thread(
                         self._require_assistant().inspect_agent_draft_model,
                         owner=owner,
                         agent_id=agent,
                         workspace_scope=workspace,
                         revision=transcript,
-                        is_current_visit=is_current,
+                        is_current_visit=can_observe,
                     )
+                if state not in DESKTOP_AGENT_MODEL_STATES or not can_observe():
+                    await _send_json(writer, denied)
+                    return
             except PermissionError:
                 await _send_json(writer, denied)
                 return
-            if state not in DESKTOP_AGENT_MODEL_STATES or not is_current():
-                await _send_json(writer, denied)
-                return
+            finally:
+                # The observation thread can outlive its await.
+                retired.set()
             await self._send_current_reply(
                 writer,
                 endpoint,
@@ -576,7 +586,7 @@ class CoreServer:
                     owner=owner,
                     agent_id=agent,
                     workspace_scope=workspace,
-                    confirmed_revision=transcript,
+                    confirmed_activation=transcript,
                     is_current_visit=can_activate,
                 )
             )
@@ -658,7 +668,7 @@ class CoreServer:
             from rex.mobile_api.device_capabilities import reviewed_motion_targets
 
             async with asyncio.timeout(DESKTOP_PROOF_TIMEOUT):
-                revision = await asyncio.to_thread(
+                revision, workspace_revision = await asyncio.to_thread(
                     assistant.review_desktop_agent_motion, owner, agent, workspace, is_current
                 )
                 targets = await asyncio.to_thread(
@@ -705,6 +715,7 @@ class CoreServer:
                 workspace_scope=workspace,
                 binding=binding,
                 reviewed_revision=revision,
+                reviewed_workspace_revision=workspace_revision,
                 is_current_visit=is_current,
             )
         else:
@@ -750,13 +761,14 @@ class CoreServer:
                     return
                 if channel == DESKTOP_AGENT_MOTION_TYPE:
                     async with asyncio.timeout(DESKTOP_PROOF_TIMEOUT):
-                        current_revision = await asyncio.to_thread(
+                        current_revision, _ = await asyncio.to_thread(
                             assistant.review_desktop_agent_motion,
                             owner,
                             agent,
                             workspace,
                             is_current,
                             binding=binding,
+                            expected_workspace_revision=workspace_revision,
                         )
                     if current_revision != revision:
                         await _send_json(writer, denied)

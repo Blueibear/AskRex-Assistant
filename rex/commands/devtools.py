@@ -213,6 +213,7 @@ def cmd_gh(args: argparse.Namespace) -> int:
     """Manage GitHub integration."""
     subcommand = args.gh_command
     service = _cli().get_github_service()
+    from rex.github_service import GitHubWriteUnverified
 
     if subcommand == "repos":
         try:
@@ -281,13 +282,15 @@ def cmd_gh(args: argparse.Namespace) -> int:
                 )
             issue = service.create_issue(args.repo, args.title, args.body, labels)
 
-            print("Issue created successfully!")
+            print("Issue created and confirmed by a separate read.")
             print(f"  Number: #{issue.number}")
             print(f"  Title: {issue.title}")
             print(f"  URL: {issue.url}")
 
             return 0
 
+        except GitHubWriteUnverified as e:
+            return _print_github_unconfirmed(e)
         except Exception as e:
             print(f"Error: {e}")
             return 1
@@ -313,13 +316,15 @@ def cmd_gh(args: argparse.Namespace) -> int:
                 args.body,
             )
 
-            print("Pull request created successfully!")
+            print("Pull request created and confirmed by a separate read.")
             print(f"  Number: #{pr.number}")
             print(f"  Title: {pr.title}")
             print(f"  URL: {pr.url}")
 
             return 0
 
+        except GitHubWriteUnverified as e:
+            return _print_github_unconfirmed(e)
         except Exception as e:
             print(f"Error: {e}")
             return 1
@@ -345,6 +350,16 @@ def _print_github_preview(preview: object) -> int:
     summary = preview.summary()  # type: ignore[attr-defined]
     print(json.dumps(summary, indent=2, sort_keys=True))
     return {"allow": 0, "require_approval": 2}.get(str(summary["decision"]), 1)
+
+
+def _print_github_unconfirmed(error: Exception) -> int:
+    """Report a create that may have reached GitHub without confirmation.
+
+    Exit status 3 means attempted but unverified: neither success (0) nor a
+    definite failure (1). Do not retry until the repository has been checked.
+    """
+    print(f"Unconfirmed: {error}")
+    return 3
 
 
 def _add_github_dry_run_arguments(parser: argparse.ArgumentParser) -> None:

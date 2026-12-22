@@ -5,6 +5,7 @@ import gc
 
 import pytest
 
+from rex.context.builder import ContextPackage
 from rex.runtime.cancellation import (
     TurnCancelledError,
     current_turn_cancellation,
@@ -188,7 +189,6 @@ async def test_async_task_cancellation_consumes_abandoned_worker_error(worker_pe
 @pytest.mark.asyncio
 async def test_cancellation_during_model_generation_ignores_stale_output() -> None:
     from threading import Event
-    from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
 
     from rex.actions.dispatcher import ActionDispatcher
@@ -205,7 +205,7 @@ async def test_cancellation_during_model_generation_ignores_stale_output() -> No
 
     llm.generate.side_effect = generate
     builder = MagicMock()
-    package = SimpleNamespace(messages=[], prompt="prompt")
+    package = ContextPackage(prompt="prompt")
     builder.build.return_value = package
     result_handler = MagicMock()
     result_handler.process = AsyncMock(return_value="stale model output")
@@ -228,13 +228,17 @@ async def test_cancellation_during_model_generation_ignores_stale_output() -> No
         )
 
     task = asyncio.create_task(engine.execute_async(context, operation, on_event=observed.append))
-    assert await asyncio.to_thread(entered.wait, 1.0)
-    assert engine.cancel_turn(context.turn_id, user_id="james", reason="replacement_turn")
     try:
+        assert await asyncio.to_thread(entered.wait, 1.0)
+        assert engine.cancel_turn(
+            context.turn_id, user_id=context.user_id, reason="replacement_turn"
+        )
         with pytest.raises(TurnCancelledError, match="replacement_turn"):
             await asyncio.wait_for(task, timeout=0.5)
     finally:
         release.set()
+        if not task.done():
+            task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
     assert observed[-1].kind is EventKind.CANCELLED
@@ -505,7 +509,6 @@ async def test_cancelled_delivery_does_not_release_stale_second_sentence() -> No
 
 @pytest.mark.asyncio
 async def test_cancellation_during_retrieval_enrichment_ignores_stale_result() -> None:
-    from types import SimpleNamespace
     from unittest.mock import AsyncMock, MagicMock
 
     from rex.actions.dispatcher import ActionDispatcher
@@ -514,7 +517,7 @@ async def test_cancellation_during_retrieval_enrichment_ignores_stale_result() -
     entered = asyncio.Event()
     release = asyncio.Event()
     builder = MagicMock()
-    package = SimpleNamespace(messages=[], prompt="prompt")
+    package = ContextPackage(prompt="prompt")
     builder.build.return_value = package
     llm = MagicMock()
     llm.generate.return_value = "base answer"
@@ -545,14 +548,15 @@ async def test_cancellation_during_retrieval_enrichment_ignores_stale_result() -
         )
 
     task = asyncio.create_task(engine.execute_async(context, operation))
-    await entered.wait()
-    assert engine.cancel_turn(context.turn_id, user_id="james", reason="query_replaced")
-
     try:
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        assert engine.cancel_turn(context.turn_id, user_id=context.user_id, reason="query_replaced")
         with pytest.raises(TurnCancelledError, match="query_replaced"):
             await asyncio.wait_for(task, timeout=0.5)
     finally:
         release.set()
+        if not task.done():
+            task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
     assert result_handler.process.await_count == 0

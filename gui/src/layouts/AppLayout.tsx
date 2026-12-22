@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { NavLink, useNavigate } from 'react-router-dom'
+import { NavLink, useLocation, useNavigate } from 'react-router-dom'
 import { useNotificationsStore } from '../store/notificationsStore'
 import { useGlobalShortcuts } from '../hooks/useGlobalShortcuts'
 import { HelpOverlay } from '../components/HelpOverlay'
@@ -379,6 +379,7 @@ const sectionNames: Record<string, string> = {
 export function AppLayout({ children }: AppLayoutProps): React.ReactElement {
   const narrow = useIsNarrow()
   const navigate = useNavigate()
+  const { pathname } = useLocation()
   const unreadCount = useNotificationsStore((state) => state.unreadCount)
   const fetchUnreadCount = useNotificationsStore((state) => state.fetchUnreadCount)
   const { isHelpOpen, closeHelp } = useGlobalShortcuts()
@@ -390,13 +391,15 @@ export function AppLayout({ children }: AppLayoutProps): React.ReactElement {
     return () => clearInterval(id)
   }, [fetchUnreadCount])
 
-  const [sectionName, setSectionName] = useState('Chat')
+  const sectionName = sectionNames[pathname] ?? 'Rex'
   const [sidebarProfile, setSidebarProfile] = useState<UserProfile | null>(null)
 
-  useEffect(() => {
-    const path = window.location.hash.replace('#', '') || '/chat'
-    setSectionName(sectionNames[path] ?? 'Rex')
-  }, [])
+  useEffect(
+    () => window.rex.onOpenVoiceSettings(() => {
+      navigate('/settings?section=voice', { replace: pathname === '/settings' })
+    }),
+    [navigate, pathname],
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -405,10 +408,6 @@ export function AppLayout({ children }: AppLayoutProps): React.ReactElement {
     }).catch(() => undefined)
     return () => { cancelled = true }
   }, [])
-
-  const handleNavClick = (label: string): void => {
-    setSectionName(label)
-  }
 
   return (
     <div className="flex h-screen bg-bg text-text-primary overflow-hidden">
@@ -443,7 +442,6 @@ export function AppLayout({ children }: AppLayoutProps): React.ReactElement {
             <NavLink
               key={item.path}
               to={item.path}
-              onClick={() => handleNavClick(item.label)}
               className={({ isActive }) =>
                 [
                   'flex items-center gap-3 px-4 py-2.5 mx-2 rounded-lg text-sm transition-colors',
@@ -483,10 +481,7 @@ export function AppLayout({ children }: AppLayoutProps): React.ReactElement {
         <div className="flex items-center gap-3 px-4 py-4 border-t border-border">
           <button
             type="button"
-            onClick={() => {
-              setSectionName('Profile')
-              navigate('/profile')
-            }}
+            onClick={() => navigate('/profile')}
             className="flex-shrink-0 w-8 h-8 rounded-full bg-surface-raised hover:bg-surface-raised/80 flex items-center justify-center text-text-secondary hover:text-text-primary text-sm font-medium overflow-hidden transition-colors"
             aria-label="Open user profile"
             title={narrow ? 'Profile' : undefined}
@@ -504,10 +499,7 @@ export function AppLayout({ children }: AppLayoutProps): React.ReactElement {
           {!narrow && (
             <button
               type="button"
-              onClick={() => {
-                setSectionName('Settings')
-                navigate('/settings')
-              }}
+              onClick={() => navigate('/settings')}
               className="flex items-center gap-2 text-text-secondary hover:text-text-primary text-sm transition-colors"
               aria-label="Settings"
             >

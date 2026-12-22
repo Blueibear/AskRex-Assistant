@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { mockReadRexConfig } = vi.hoisted(() => ({
@@ -9,7 +10,7 @@ vi.mock('../src/main/configStore', () => ({
   getConfigDir: () => 'C:\\AskRex\\config',
 }))
 
-import { buildVoiceSettings } from '../src/main/voiceSettings'
+import { buildVoiceSettings, buildWakeWordStatus } from '../src/main/voiceSettings'
 
 describe('background voice preference authority', () => {
   beforeEach(() => {
@@ -37,5 +38,40 @@ describe('background voice preference authority', () => {
     const voice = buildVoiceSettings({})
     expect(voice.microphoneDeviceIndex).toBe(4)
     expect(voice.speakerDeviceIndex).toBe(7)
+  })
+
+  it('reports built-in wake as configuration instead of active listening', () => {
+    mockReadRexConfig.mockReturnValue({})
+
+    expect(buildWakeWordStatus({})).toMatchObject({
+      status: 'built_in',
+      statusLabel: 'Built-in wake word configured',
+      detail: expect.stringContaining('checked when listening starts'),
+    })
+  })
+
+  it('does not imply a missing explicit ONNX path can fall back at startup', () => {
+    const missingFile = fileURLToPath(new URL('./missing-private-model.onnx', import.meta.url))
+    mockReadRexConfig.mockReturnValue({
+      wakeword: { backend: 'custom_onnx', model_path: missingFile },
+    })
+
+    const status = buildWakeWordStatus({})
+    expect(status.status).toBe('missing_asset')
+    expect(status.detail).toContain('Choose an existing ONNX model file')
+    expect(status).not.toHaveProperty('fallbackActive')
+    expect(status).not.toHaveProperty('assetPath')
+  })
+
+  it('distinguishes a custom file from a directory and leaves validation to startup', () => {
+    mockReadRexConfig.mockReturnValue({})
+    const settings = { wakeWordBackend: 'custom_onnx' }
+    const directory = fileURLToPath(new URL('.', import.meta.url))
+    const file = fileURLToPath(import.meta.url)
+
+    expect(buildWakeWordStatus({ ...settings, wakeWordModelPath: directory }).assetExists).toBe(false)
+    const status = buildWakeWordStatus({ ...settings, wakeWordModelPath: file })
+    expect(status.assetExists).toBe(true)
+    expect(status.detail).toContain('Runtime validation happens when the voice loop starts')
   })
 })

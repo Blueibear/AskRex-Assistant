@@ -1,6 +1,65 @@
+import { execFile } from 'child_process'
 import type { ModelDiscoveryProvider, ModelDiscoveryResponse } from '../types/ipc'
+import { bridgeSpawnOptions, resolveBridgePath, resolvePythonCommand } from './bridgeResolver'
+import { readRexConfigStrict } from './configStore'
 
 type FetchLike = typeof fetch
+
+function objectSection(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+}
+
+export async function discoverAiModelsWithPolicy(
+  provider: ModelDiscoveryProvider,
+  setupEndpoint?: string
+): Promise<ModelDiscoveryResponse> {
+  let config: Record<string, unknown>
+  try {
+    config = readRexConfigStrict()
+  } catch {
+    return { ok: false, models: [], error: 'Model discovery configuration could not be read' }
+  }
+  const section = objectSection(provider === 'ollama' ? config.ollama : config.openai)
+  const endpoint = setupEndpoint ?? (typeof section.base_url === 'string' ? section.base_url : '')
+  if (objectSection(config.model_routing).llm_routing_mode !== 'local_only') {
+    return discoverAiModelsAtEndpoint(provider, endpoint)
+  }
+
+  const unavailable = { ok: false, models: [], error: 'Local model inventory is unavailable.' }
+  try {
+    return await new Promise<ModelDiscoveryResponse>((resolve) => {
+      const child = execFile(
+        resolvePythonCommand(),
+        [resolveBridgePath('rex_local_model_discovery_bridge.py')],
+        { ...bridgeSpawnOptions(), timeout: 12000, maxBuffer: 2 * 1024 * 1024 },
+        (error, stdout) => {
+          if (error) return resolve(unavailable)
+          try {
+            const result = JSON.parse(stdout) as ModelDiscoveryResponse | null
+            if (result?.ok === false && typeof result.error === 'string') {
+              return resolve({ ok: false, models: [], error: result.error })
+            }
+            if (result?.ok === true && Array.isArray(result.models) &&
+                result.models.every((model) => typeof model === 'string')) {
+              return resolve({ ok: true, models: result.models })
+            }
+          } catch {
+            // An unusable response is indistinguishable from an unavailable inventory.
+          }
+          resolve(unavailable)
+        }
+      )
+      child.stdin?.on('error', () => resolve(unavailable))
+      child.stdin?.end(JSON.stringify({
+        provider,
+        endpoint,
+        useOllamaCloud: section.use_cloud != null && section.use_cloud !== false
+      }))
+    })
+  } catch {
+    return unavailable
+  }
+}
 
 function providerLabel(provider: ModelDiscoveryProvider): string {
   return provider === 'ollama' ? 'Ollama' : 'LM Studio'

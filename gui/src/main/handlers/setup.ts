@@ -15,50 +15,87 @@ export interface ElectronSetupStatus extends SetupStatusResponse {
 
 type SetupCompletedCallback = () => void | Promise<void>
 
+// Allow for the local SQLite busy wait and config transaction lock in one check.
+const STATUS_TIMEOUT_MS = 20_000
+const STATUS_OUTPUT_LIMIT = 4096
+const UNAVAILABLE = 'Setup service is unavailable.'
+const INVALID_RESPONSE = 'Setup service returned an invalid response.'
+
 function callSetupBridge(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const statusRead = payload.command === 'status'
   return new Promise((resolve) => {
     const scriptPath = resolveBridgePath('rex_setup_bridge.py')
 
     const py = spawn(resolvePythonCommand(), [scriptPath], {
       ...bridgeSpawnOptions(),
-      stdio: ['pipe', 'pipe', 'pipe']
+      stdio: ['pipe', 'pipe', 'ignore']
     })
 
     let stdout = ''
-    let _stderr = ''
+    let settled = false
+    const finish = (result: Record<string, unknown>): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(result)
+    }
+    const stop = (message: string): void => {
+      if (settled) return
+      finish({ ok: false, error: message })
+      py.kill('SIGKILL')
+      py.stdin.destroy()
+      py.stdout.destroy()
+    }
+    const timer = statusRead
+      ? setTimeout(() => {
+          stop('AskRex could not check setup in time. Close and reopen AskRex to try again.')
+        }, STATUS_TIMEOUT_MS)
+      : undefined
 
-    py.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString()
-    })
-
-    py.stderr.on('data', (chunk: Buffer) => {
-      _stderr += chunk.toString()
+    py.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      if (settled) return
+      if (statusRead && stdout.length + chunk.length > STATUS_OUTPUT_LIMIT) {
+        stop(INVALID_RESPONSE)
+        return
+      }
+      stdout += chunk
     })
 
     py.on('close', (code) => {
+      if (settled) return
       if (code !== 0) {
-        resolve({ ok: false, error: 'Setup service is unavailable.' })
+        finish({ ok: false, error: UNAVAILABLE })
         return
       }
       try {
-        resolve(JSON.parse(stdout.trim()) as Record<string, unknown>)
+        const parsed: unknown = JSON.parse(stdout)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          finish(parsed as Record<string, unknown>)
+          return
+        }
       } catch {
-        resolve({ ok: false, error: 'Setup service returned an invalid response.' })
+        // A malformed response is handled like any other invalid response.
       }
+      finish({ ok: false, error: INVALID_RESPONSE })
     })
 
     py.on('error', () => {
-      resolve({ ok: false, error: 'Setup service could not be started.' })
+      finish({ ok: false, error: 'Setup service could not be started.' })
     })
-
-    py.stdin.write(JSON.stringify(payload))
-    py.stdin.end()
+    py.stdin.on('error', () => {
+      if (statusRead) {
+        stop(UNAVAILABLE)
+      } else {
+        finish({ ok: false, error: UNAVAILABLE })
+      }
+    })
+    py.stdin.end(JSON.stringify(payload))
   })
 }
 
 export async function readSetupStatus(): Promise<ElectronSetupStatus> {
   const result = await callSetupBridge({ command: 'status' })
-  if (typeof result.needs_setup !== 'boolean') {
+  if (result.ok === false || typeof result.needs_setup !== 'boolean') {
     throw new Error(
       typeof result.error === 'string' ? result.error : 'Setup status is unavailable.'
     )
@@ -92,8 +129,8 @@ export function registerSetupHandlers(onSetupCompleted?: SetupCompletedCallback)
     'rex:completeSetup',
     async (_event, payload: SetupCompletePayload): Promise<SetupCompleteResponse> => {
       const result = (await callSetupBridge({
-        command: 'complete',
-        ...payload
+        ...payload,
+        command: 'complete'
       })) as unknown as SetupCompleteResponse
       if (!result.ok) {
         return result

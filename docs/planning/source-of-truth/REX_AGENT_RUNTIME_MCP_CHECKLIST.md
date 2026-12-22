@@ -29,11 +29,18 @@ The architect/planner defines contracts and stories. Copied-workspace implementa
 - [x] Basic `rex.skills` registry/loader/router exists, but currently conflates procedural skills and executable handlers.
 - [ ] Forge build/promotion/rollback stories are fully implemented and verified. Do not assume planned Forge behavior is live until its existing PRD stories are green.
 
-An operator can check an independently supplied publisher review against an exact quarantined candidate using `python -m rex.forge.offline_review` with `--users-dir`, `--owner`, `--workspace`, `--candidate`, `--publisher-review`, `--publisher-pin`, and `--wheel-dir`. Obtain the review SHA-256 independently of the candidate and wheel bundle. The report includes the sealed digest and individual results for Python source parsing, input schema support, output schema support and the reviewed wheel handoff. Exit `0` means those static checks passed. Exit `1` includes the individual verdicts when a check failed or is incomplete. Exit `2` indicates unavailable or unusable review inputs. Candidates stay quarantined. Publisher authentication, installed isolation, evaluation and promotion each require their own evidence.
+An operator can check an independently supplied publisher review against an exact quarantined candidate using `python -m rex.forge.offline_review` with `--users-dir`, `--owner`, `--workspace`, `--candidate`, `--publisher-review`, `--publisher-pin`, and `--wheel-dir`. Obtain the review SHA-256 independently of the candidate and wheel bundle. The report includes the sealed digest and individual results for Python source parsing, input schema support, output schema support and the reviewed wheel handoff. The pure Python wheel review checks supported UTF-8 source with the review interpreter after verifying the source bytes against RECORD. A failed compiler check contributes to `invalid_wheel_source_count` and withholds the handoff digest. Exit `0` means those static checks passed. Exit `1` includes the individual verdicts when a check failed or is incomplete. Exit `2` indicates unavailable or unusable review inputs. Candidates stay quarantined. Publisher authentication, installed isolation, evaluation and promotion each require their own evidence.
 
 On Windows, add `--windows-handoff-scratch` with a trusted existing scratch directory to run the inert transfer probe after a passing static review. The probe receives the exact reviewed bytes through private pipes with a stripped environment. It runs within a Windows Job Object and reports the matching digest. A requested probe must verify for exit `0`. The worker only checks bytes, and the job limits address process resources. Candidate execution requires separate filesystem, network and credential confinement evidence.
 
+`dependency_manifest_status` distinguishes an explicit empty dependency list from a missing or unsupported declaration. `wheel_metadata_status_counts` lists the number of wheels in each review category, such as an incompatible Python version or an unsealed requirement. These fields contain only fixed status names and counts.
+
 Use a wheel directory containing exactly the reviewed wheel files. An extra wheel invalidates the review, including when it arrives during review.
+Each wheel must match the independent publisher pin before any archive in the batch is inspected. A different hash in the candidate's dependency manifest cannot substitute for that pin.
+The offline reviewer caps enumeration of the supplied wheel directory at the existing wheel-set path limit, including entries that are not wheels. A directory over the limit produces no handoff digest.
+Literal absolute Python module paths must match the reviewed wheel layout for external imports and the sealed source layout for bundled imports. This applies to `import package.module` and the module path in `from package.module import name`. When a `from` import targets a namespace package, each ordinary name must match a child in the corresponding sealed source or wheel layout, including case. The bundled check also resolves relative module paths using the sealed tree as the import root. A relative import without a package anchor or above that root fails the static check. An unmatched path leaves the candidate quarantined without a handoff digest. The report gives counts for unmatched external and bundled paths. Dynamic imports, attributes and runtime behavior require separate isolated evaluation.
+
+Offline Forge review also accepts `--input-example` and `--output-example` together for local JSON files up to 32 KiB each. It reports a separate verdict for each file against the exact quarantined schema and withholds the transfer digest unless both examples match. A change to either example observed during final readback makes the review unavailable. The report omits example paths and content. These are static schema checks. Executing and evaluating the capability still requires verified isolation.
 
 ## A. Canonical AgentDefinition and lifecycle
 
@@ -60,7 +67,10 @@ revision. Live scheduling, calendar runs and Inbox notices each require their
 own approval through Context & Privacy.
 The native approval and activation previews read the exact validated or
 approved revision through the live Settings visit. If that visit ends before
-the dialog opens, AskRex discards the preview.
+the dialog opens, AskRex discards the preview. Approval of a validated draft
+and reapproval of a revoked revision both check the current configured route,
+capability references and private procedure permissions before showing the
+confirmation. The write checks them again before saving the decision.
 
 - [x] Define one versioned `AgentDefinition` contract; do not scatter agent config across scheduler, UI, model router, and tool settings.
 - [x] Include stable agent ID, name, purpose, owner user, workspace/project scope, instructions, model policy, skills, capability bindings, memory policy, triggers, budgets, approvals, escalation, verification, delegation, retries, notifications, audit policy, lifecycle, version, provenance, timestamps.
@@ -82,9 +92,11 @@ The internal context builder excludes normal user history, profiles, facts,
 follow-ups, and location. Local model generation requires an allowlisted,
 already resident Transformers model and enforces request and run token caps.
 Pending internal work is cancelled when the definition or workspace grant
-changes. Trusted Assistant and trigger adapters still require production
-integration. Private agent memory, mutation approvals and other providers
-remain open. Internal delegation supports one explicitly allowed child with
+changes. Restoring workspace membership permits a fresh run. Earlier work
+stays cancelled and withheld results stay private. Trusted Assistant and
+trigger adapters still require production integration. Private agent memory,
+mutation approvals and other providers remain open. Internal delegation
+supports one explicitly allowed child with
 no context transfer. It preserves the original owner and workspace, and the
 child shares the parent's deadline, tool-attempt, retry and token budgets.
 
@@ -185,12 +197,26 @@ scheduler preserves the original due time and records a one-minute delay
 before rechecking. The delay survives a restart and does not count as a run.
 The same retry applies if the run journal fails before returning admission.
 The next attempt checks the durable claim and current authority again.
+Cancellation after the durable claim advances the schedule as interrupted.
+The private run journal retains its cancelled outcome and the occurrence stays claimed.
 Orphaned runs are reconciled: each run journal store holds
 an OS lock for its holder identity, and a running row becomes `interrupted`
 (outcome unknown, no rerun, occurrence stays claimed) only when that lock is
-free. The scheduled callback reconciles once per process before admitting
-occurrences and fails closed if it cannot. Tested with a real killed child
-process. Context & Privacy offers hourly or daily registration for an active agent
+free. Before scheduled recovery and replay lookup, the callback checks the
+current registration, monitoring consent, workspace access and exact active
+definition. The scheduler rechecks registration and consent after the live
+workspace lookup and compares the current definition with the saved digest.
+Denial defers the occurrence until authority is restored. Recovery
+only changes runs in that workspace and keeps holder evidence needed by other
+workspaces. A previously claimed occurrence stays claimed and is settled
+without dispatch after access returns. Resident calendar, Inbox, Home light,
+repository, timer and file recovery also use the workspace in the reviewed
+binding. These event monitors recheck the exact active definition at the
+private journal boundary, including after live source and workspace checks.
+A changed definition blocks recovery and leaves the previous claim intact.
+The definition readback avoids nesting its writer lock with source consent
+locks. Holder recovery is tested with a real killed child process.
+Context & Privacy offers hourly or daily registration for an active agent
 with current workspace membership and a separate unattended monitoring
 grant. The native dialog binds the schedule to the current owner visit and
 the exact agent definition. A daily schedule binds its local time and IANA
@@ -274,10 +300,11 @@ resumes under a new registration. Before issuing the grant, the save rechecks
 the exact active definition under its writer lock. Core publishes a fixed completion notice
 for a recorded, observable completed run. It rechecks the occurrence, live
 owner and workspace authority, exact definition, and quiet hours under the
-Inbox store's write gate and deduplicates by schedule occurrence. Withheld
-or failed notice publication preserves the run outcome without re-execution.
+Inbox store's write gate and deduplicates by schedule occurrence. Replacing
+the workspace grant retires the pending notice. Withheld or failed notice
+publication preserves the run outcome without re-execution.
 The write gate rechecks monitoring and Inbox consent after the live workspace
-read, including if that read overlaps a revocation. It verifies the exact
+read and rechecks workspace access after the registration lookup. It verifies the exact
 active definition under the definition writer lock before accepting the notice.
 Installed Windows and signed iPhone acceptance remain open.
 
@@ -295,6 +322,15 @@ and delivery target stay outside the agent invocation and run history.
 Clear timer agent permission in Context & Privacy before rolling back to a Core
 version that cannot read the timer grant. Installed timing, idle resource use,
 and native Windows review and recovery remain acceptance tasks.
+
+The Home Assistant pilot polls one exactly approved light for an on/off
+transition. Resident Core may retry an interrupted admission when a subsequent
+poll confirms the same state and change time under the same consent and poll
+registration. The transition must still be within 150 seconds of its original
+change time, with no gap of more than 120 seconds between samples. On restart or
+loss of a usable observation, the next sample establishes a fresh baseline.
+The private run journal deduplicates claims. Installed Windows and authorized
+Home Assistant acceptance remain open.
 
 The Windows file pilot uses one owner-confirmed NTFS file under a separately
 reviewed private workspace folder. Its one-hour consent and exact source are
@@ -345,7 +381,31 @@ Catalog cards stay disabled and the export set is empty. The stdio
 module consumes pipes and has no subprocess launcher. Canonical tool
 dispatch reports MCP unavailable until there is a tested OS isolation
 boundary and adapter that applies live user, workspace, agent and approval
-policy. Streamable HTTP, OAuth, resource and prompt management remain open.
+policy. Numeric-loopback HTTP review supports disabled draft catalogs.
+The explicitly selected 2025-11-25 profile can resume an interrupted tools
+list stream from a complete event with a bounded header-safe cursor. It
+uses the same endpoint, negotiated session, owner review, deadline and
+byte limits. An early EOF after a fully framed HTTP chunk can supply a
+cursor only. Partial chunks, incomplete trailers and terminal results in
+an incomplete reply are refused. Chunked JSON replies and empty acknowledgments
+also require complete HTTP framing. A stateless initialization stream can
+use the same mechanism when it has a complete safe cursor. The resumed
+response must match the initialization request and protocol and carry no
+session ID. The current 2026-07-28 profile has no SSE reconnect operation.
+Installed HTTPS and IPv6, OAuth, resource and prompt management remain open.
+Both HTTP profiles list advertised resource identifiers and prompt names
+through the disabled saved-draft review. Discovery shares deadline, byte and
+entry limits with listing and checks the owner and workspace before each request
+and after the final response. Desktop Settings requires a matching
+`server/discover` response for its 2026-07-28 review and displays only tool,
+resource and prompt names. Resource content, prompt retrieval and execution
+remain gated.
+See the official [2025-11-25 transport](
+https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+and [2026-07-28 transport](
+https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+and [discovery](
+https://modelcontextprotocol.io/specification/2026-07-28/server/discover).
 
 - [ ] Add first-class MCP support independent of OpenClaw.
 - [ ] Support standard stdio transport for local subprocess servers.

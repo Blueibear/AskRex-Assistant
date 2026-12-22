@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -86,7 +87,9 @@ def test_build_default_detector_empty_keyword_raises():
 
 def _mock_config(wakeword="hey_rex", wakeword_model_path=None):
     cfg = MagicMock()
-    cfg.wakeword = wakeword
+    cfg.wakeword_keyword = None
+    cfg.voice.wakeword_model = wakeword
+    cfg.voice.wakeword_backend = "openwakeword"
     cfg.wakeword_model_path = wakeword_model_path
     return cfg
 
@@ -106,7 +109,20 @@ def test_check_wakeword_config_ok_no_model_path():
         result = check_wakeword_config()
 
     assert result.status == Status.OK
-    assert "hey_rex" in result.message
+    assert "configured" in result.message.lower()
+    assert "not tested" in (result.details or "").lower()
+
+
+def test_check_wakeword_config_warns_when_voice_settings_are_absent():
+    from rex.doctor import Status, check_wakeword_config
+
+    config = _mock_config()
+    config.voice = None
+    with _patch_load_config(config):
+        result = check_wakeword_config()
+
+    assert result.status == Status.WARNING
+    assert "voice settings" in (result.details or "").lower()
 
 
 def test_check_wakeword_config_error_empty_keyword():
@@ -130,6 +146,7 @@ def test_check_wakeword_config_error_missing_model_file(tmp_path):
 
     assert result.status == Status.ERROR
     assert "not found" in result.message
+    assert missing not in f"{result.message} {result.details}"
 
 
 def test_check_wakeword_config_ok_existing_model_file(tmp_path):
@@ -142,4 +159,78 @@ def test_check_wakeword_config_ok_existing_model_file(tmp_path):
         result = check_wakeword_config()
 
     assert result.status == Status.OK
-    assert "rex.onnx" in result.message
+    assert "present" in result.message.lower()
+    assert "rex.onnx" not in f"{result.message} {result.details}"
+
+
+def test_doctor_hides_custom_asset_validation_details(tmp_path, monkeypatch):
+    from rex.doctor import Status, check_wakeword_config
+    from rex.wakeword import utils
+
+    model_file = tmp_path / "private-model.onnx"
+    model_file.write_bytes(b"invalid")
+    config = _mock_config(wakeword="private phrase", wakeword_model_path=str(model_file))
+    config.voice.wakeword_backend = "custom_onnx"
+
+    def fail_load(**_kwargs):
+        raise RuntimeError("private validation message")
+
+    monkeypatch.setattr(utils, "load_wakeword_model_with_metadata", fail_load)
+    with _patch_load_config(config):
+        result = check_wakeword_config()
+
+    assert result.status == Status.ERROR
+    assert "validation" in result.message.lower()
+    assert "private" not in f"{result.message} {result.details}"
+
+
+def _deny_wake_asset_access(monkeypatch, asset):
+    original_is_file = Path.is_file
+
+    def is_file(path):
+        if path == asset:
+            raise PermissionError(13, "synthetic permission denial", str(asset))
+        return original_is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+
+
+@pytest.mark.parametrize("backend", ["openwakeword", "custom_onnx", "custom_embedding"])
+def test_doctor_reports_wake_asset_access_failure(tmp_path, monkeypatch, backend):
+    from rex.doctor import Status, check_wakeword_config
+    from rex.wakeword import utils
+
+    asset = tmp_path / "private-wake-asset"
+    config = _mock_config(wakeword_model_path=str(asset) if backend == "openwakeword" else None)
+    config.voice.wakeword_backend = backend
+    monkeypatch.setattr(utils, "resolve_custom_wakeword_model_path", lambda *_: asset)
+    monkeypatch.setattr(utils, "resolve_custom_wakeword_embedding_path", lambda *_: asset)
+    load_model = MagicMock()
+    monkeypatch.setattr(utils, "load_wakeword_model_with_metadata", load_model)
+    _deny_wake_asset_access(monkeypatch, asset)
+
+    with _patch_load_config(config):
+        result = check_wakeword_config()
+
+    assert result.status == Status.ERROR
+    assert "could not be accessed" in result.message
+    assert "permissions" in (result.details or "")
+    assert asset.name not in f"{result.message} {result.details}"
+    load_model.assert_not_called()
+
+
+def test_listener_maps_explicit_wake_asset_access_failure(tmp_path, monkeypatch):
+    from rex.assistant_errors import WakeWordError
+    from rex.wakeword import listener
+
+    asset = tmp_path / "private-wake-asset.onnx"
+    load_model = MagicMock()
+    monkeypatch.setattr(listener, "load_wakeword_model_with_metadata", load_model)
+    _deny_wake_asset_access(monkeypatch, asset)
+
+    with pytest.raises(WakeWordError, match="could not be accessed") as exc:
+        listener.build_default_detector(sample_rate=16000, chunk_duration=1, model_path=str(asset))
+
+    assert asset.name not in str(exc.value)
+    assert exc.value.__suppress_context__
+    load_model.assert_not_called()

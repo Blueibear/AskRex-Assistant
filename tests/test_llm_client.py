@@ -5,6 +5,7 @@ from __future__ import annotations
 import types
 from collections.abc import Iterator
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -66,6 +67,31 @@ def test_invalid_model_name_rejected():
     """Reject path traversal attempts in model names."""
     with pytest.raises(ValueError):
         AppConfig(llm_model="../../bad_model")
+
+
+@pytest.mark.parametrize("provider", ["openai", "openrouter", "anthropic"])
+def test_direct_generation_and_streaming_obey_local_only(monkeypatch, provider):
+    openai_client = Mock(side_effect=AssertionError("Cloud client was reached"))
+    anthropic_client = Mock(side_effect=AssertionError("Cloud client was reached"))
+    monkeypatch.setattr(LanguageModel, "_ensure_openai_client", openai_client)
+    monkeypatch.setattr(LanguageModel, "_ensure_anthropic_client", anthropic_client)
+    model = LanguageModel(
+        AppConfig(
+            llm_provider=provider,
+            llm_routing_mode="local_only",
+            openai_model="test-openai",
+            openrouter_model="test/openrouter",
+            anthropic_model="test-anthropic",
+        )
+    )
+
+    with pytest.raises(ConfigurationError, match="Local Only requires a local LLM provider"):
+        model.generate("Synthetic background task")
+    with pytest.raises(ConfigurationError, match="Local Only requires a local LLM provider"):
+        list(model.stream("Synthetic background task"))
+
+    openai_client.assert_not_called()
+    anthropic_client.assert_not_called()
 
 
 def test_openai_provider(monkeypatch):

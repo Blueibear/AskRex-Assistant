@@ -41,6 +41,8 @@ const DETAIL_CODES = new Set<string | null>([
   'microphone_unavailable',
   'speaker_unavailable',
   'wakeword_unavailable',
+  'voice_start_timeout',
+  'voice_heartbeat_timeout',
   'listening_paused',
 ])
 

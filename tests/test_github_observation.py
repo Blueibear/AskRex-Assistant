@@ -13,12 +13,12 @@ from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import ANY, MagicMock, Mock, call
 
 import pytest
 
 from bridge import rex_agent_workspaces_bridge as workspace_bridge
-from rex import github_observation
+from rex import github_observation, permissions
 from rex.agents.lifecycle import AgentLifecycle
 from rex.agents.run import REPOSITORY_AGENT_SOURCE, AgentRunStore, MonitorOccurrence
 from rex.agents.runtime import AgentRuntime
@@ -48,6 +48,7 @@ from rex.proactivity.unattended import (
     UnattendedGrantStore,
     UnattendedKind,
 )
+from rex.proactivity.workspace_grant import ResidentWorkspaceGrant
 from rex.runtime.turn_engine import TurnEngine
 from rex.scheduler import Scheduler
 from rex.tools.dispatcher import ToolDispatcher
@@ -618,8 +619,9 @@ def enrollment_review(desktop_review, monkeypatch):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("retirement", ["registration", "consent"])
 async def test_repository_settlement_retires_before_next_consent_lookup(
-    enrollment_review, monkeypatch
+    enrollment_review, monkeypatch, retirement
 ):
     case = enrollment_review
     approval = case.enrollment_review.enroll_after_native_confirmation(
@@ -636,18 +638,35 @@ async def test_repository_settlement_retires_before_next_consent_lookup(
 
     def retire_after_reference(target, owner):
         reference = read_reference(target, owner)
-        current.return_value = False
+        if retirement == "registration":
+            current.return_value = False
+        else:
+            case.authority.clear_repository_agent_consent(
+                owner_user_id=owner, actor_user_id=owner, require_current_review=lambda: None
+            )
         return reference
 
     monkeypatch.setattr(case.authority, "repository_agent_approval", read_approval)
     monkeypatch.setattr(RepositoryArchiveTarget, "current_vault_reference", retire_after_reference)
     runtime = Mock()
+    read_workspace = Mock(return_value="membership")
     occurrence = MonitorOccurrence(REPOSITORY_AGENT_SOURCE, "1" * 64, datetime.now(UTC))
 
     assert _settle_repository_occurrence(
-        asyncio.get_running_loop(), runtime, case.authority, "alice", approval, occurrence, current
+        asyncio.get_running_loop(),
+        runtime,
+        case.definitions,
+        case.authority,
+        "alice",
+        approval,
+        occurrence,
+        current,
+        workspace=ResidentWorkspaceGrant("membership", read_workspace),
     )
-    read_approval.assert_called_once_with("alice")
+    assert read_approval.call_args_list == [call("alice")] * (
+        1 if retirement == "registration" else 2
+    )
+    read_workspace.assert_not_called()
     assert runtime.mock_calls == []
 
 
@@ -672,7 +691,7 @@ def test_repository_settlement_discards_a_stale_occurrence_before_handoff(
     runtime = Mock()
     runtime.invoke_repository_monitor.side_effect = PermissionError
 
-    def reconcile(_owner):
+    def reconcile(_owner, *, workspace_scope, require_current):
         if change == "retired":
             current.return_value = False
         elif change == "revoked":
@@ -685,17 +704,138 @@ def test_repository_settlement_discards_a_stale_occurrence_before_handoff(
     occurrence = MonitorOccurrence(REPOSITORY_AGENT_SOURCE, "1" * 64, due_at)
 
     assert _settle_repository_occurrence(
-        Mock(), runtime, case.authority, "alice", approval, occurrence, current
+        Mock(),
+        runtime,
+        case.definitions,
+        case.authority,
+        "alice",
+        approval,
+        occurrence,
+        current,
+        workspace=ResidentWorkspaceGrant("membership", lambda: "membership"),
     )
     if change == "future":
         runtime.reconcile_interrupted.assert_not_called()
     else:
-        runtime.reconcile_interrupted.assert_called_once_with("alice")
+        runtime.reconcile_interrupted.assert_called_once_with(
+            "alice", workspace_scope=case.agent_selection.workspace_scope, require_current=ANY
+        )
     runtime.invoke_repository_monitor.assert_not_called()
 
 
+def _archive_journal(case, tmp_path, monkeypatch, failure):
+    def set_workspace(allowed):
+        permissions.set_agent_workspace_grant(
+            "alice", case.agent_selection.workspace_scope, actor_user_id="alice", allowed=allowed
+        )
+
+    workspace_options = {"read_workspaces": case.read_workspaces}
+    if failure == "workspace_handoff":
+        monkeypatch.setattr(permissions, "_get_db_path", lambda: tmp_path / "permissions.db")
+        set_workspace(True)
+        workspace_options = {}
+
+    class Runs(AgentRunStore):
+        renewed = False
+
+        def reconcile_interrupted(self, **kwargs):
+            result = super().reconcile_interrupted(**kwargs)
+            if failure == "workspace_handoff" and not self.renewed:
+                set_workspace(False)
+                set_workspace(True)
+                self.renewed = True
+            return result
+
+        @contextmanager
+        def _connect(self, owner, **kwargs):
+            with super()._connect(owner, **kwargs) as db:
+
+                def retire(statement):
+                    if failure == "recovery_lock" and statement == "BEGIN IMMEDIATE":
+                        case.authority.clear_repository_agent_consent(
+                            owner_user_id="alice",
+                            actor_user_id="alice",
+                            require_current_review=lambda: None,
+                        )
+                    if "status = 'running' ORDER BY rowid" in statement:
+                        self.recovery_reads.append(statement)
+                    if not statement.startswith("INSERT INTO agent_runs"):
+                        return
+                    if failure == "revoke":
+                        case.authority.clear_repository_agent_consent(
+                            owner_user_id="alice",
+                            actor_user_id="alice",
+                            require_current_review=lambda: None,
+                        )
+                    if failure == "rotate":
+                        case.source.registry["github.repo-42"]["ref"] = _REF
+                        case.source.save_registry()
+
+                db.set_trace_callback(retire)
+                yield db
+
+    runs = Runs(root=tmp_path)
+    runs.recovery_reads = []
+    return runs, workspace_options
+
+
+def _fail_first_archive_claim(runs, monkeypatch, failure):
+    original_start = runs.start
+    first_attempt = True
+
+    def start(definition, context, **kwargs):
+        nonlocal first_attempt
+        if first_attempt:
+            first_attempt = False
+            if failure == "journal":
+                raise sqlite3.OperationalError("synthetic temporary journal failure")
+            reason = (
+                "agent_deadline_exceeded" if failure == "admission_deadline" else "explicit_cancel"
+            )
+            context.cancellation.cancel(reason)
+        return original_start(definition, context, **kwargs)
+
+    monkeypatch.setattr(runs, "start", start)
+
+
+async def _poll_archive_transition(case, monitors, scheduler, job, poll, reads, records):
+    monitors.install_callback(asyncio.get_running_loop())
+    assert scheduler.get_job(job).schedule == "interval:60"
+    assert not scheduler.run_job(job, manual=True)
+    assert job in await poll(False)
+    assert not reads and not records()
+    assert job not in await poll(True, seconds=59)
+    assert case.source.connection.request.call_count == 1
+    assert job in await poll(True, seconds=1)
+    return case.source.now
+
+
+def _assert_archive_claimed(case, runs, reads, contexts, records, observed, failure):
+    assert reads == ["alice"]
+    assert len(records()) == 1
+    assert datetime.fromisoformat(records()[0][0]) == observed
+    if failure == "worker_timeout":
+        assert contexts[0].cancellation.reason is None
+        with runs._connect("alice") as db:
+            assert db.execute("SELECT status FROM agent_runs").fetchone()[0] == "failed"
+    assert all(call.kwargs["user_id"] == "alice" for call in case.source.vault_for.call_args_list)
+
+
 @pytest.mark.anyio
-@pytest.mark.parametrize("failure", [None, "journal", "revoke", "rotate"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        "journal",
+        "admission_deadline",
+        "explicit_cancel",
+        "revoke",
+        "rotate",
+        "recovery_lock",
+        "workspace_handoff",
+        "worker_timeout",
+    ],
+)
 async def test_resident_archive_poll_uses_private_journal(
     enrollment_review, tmp_path, monkeypatch, failure
 ):
@@ -726,61 +866,34 @@ async def test_resident_archive_poll_uses_private_journal(
     )
     case.store.mutate("bob", lambda state: state)
     reads = []
+    contexts = []
     registry = ToolRegistry()
     registry.register(Tool("fixture_write", "Fixture write", [], [], Mock(), operation="mutation"))
     dispatcher = ToolDispatcher(registry)
 
     async def pipeline(events, *_args):
+        contexts.append(events.context)
         assert events.context.user_id == "alice"
         assert dispatcher.dispatch("fixture_write", {}, {"user_id": "alice"}).status == "denied"
         reads.append(events.context.user_id)
+        if failure == "worker_timeout":
+            raise TimeoutError("synthetic worker timeout")
         return "done"
 
-    class Runs(AgentRunStore):
-        @contextmanager
-        def _connect(self, owner, **kwargs):
-            with super()._connect(owner, **kwargs) as db:
-
-                def retire(statement):
-                    if not statement.startswith("INSERT INTO agent_runs"):
-                        return
-                    if failure == "revoke":
-                        case.authority.clear_repository_agent_consent(
-                            owner_user_id="alice",
-                            actor_user_id="alice",
-                            require_current_review=lambda: None,
-                        )
-                    if failure == "rotate":
-                        case.source.registry["github.repo-42"]["ref"] = _REF
-                        case.source.save_registry()
-
-                db.set_trace_callback(retire)
-                yield db
-
-    runs = Runs(root=tmp_path)
+    runs, workspace_options = _archive_journal(case, tmp_path, monkeypatch, failure)
     runtime = AgentRuntime(
         definitions=case.definitions,
         runs=runs,
         engine=TurnEngine(),
         registry=registry.capability_registry,
-        read_workspaces=case.read_workspaces,
+        **workspace_options,
         read_permissions=lambda _: frozenset(),
         pipeline=pipeline,
         tools=registry,
         unattended_authority=case.authority,
     )
-    if failure == "journal":
-        original_start = runs.start
-        first_attempt = True
-
-        def start(*args, **kwargs):
-            nonlocal first_attempt
-            if first_attempt:
-                first_attempt = False
-                raise sqlite3.OperationalError("synthetic temporary journal failure")
-            return original_start(*args, **kwargs)
-
-        monkeypatch.setattr(runs, "start", start)
+    if failure in {"journal", "admission_deadline", "explicit_cancel"}:
+        _fail_first_archive_claim(runs, monkeypatch, failure)
 
     scheduler = Scheduler(jobs_file=tmp_path / "jobs.json", now_func=lambda: case.source.now)
     monitors = OwnerAgentMonitors(
@@ -788,7 +901,7 @@ async def test_resident_archive_poll_uses_private_journal(
         runtime,
         case.definitions,
         case.authority,
-        read_workspaces=case.read_workspaces,
+        **workspace_options,
         inbox_runs=runs,
     )
     job = "resident_repository_agent"
@@ -805,27 +918,23 @@ async def test_resident_archive_poll_uses_private_journal(
             return db.execute("SELECT due_at FROM agent_monitor_occurrences").fetchall()
 
     try:
-        monitors.install_callback(asyncio.get_running_loop())
-        assert scheduler.get_job(job).schedule == "interval:60"
-        assert not scheduler.run_job(job, manual=True)
-        assert job in await poll(False)
-        assert not reads and not records()
-        assert job not in await poll(True, seconds=59)
-        assert case.source.connection.request.call_count == 1
-        assert job in await poll(True, seconds=1)
-        observed = case.source.now
-        assert reads == ([] if failure else ["alice"])
+        observed = await _poll_archive_transition(
+            case, monitors, scheduler, job, poll, reads, records
+        )
+        if failure == "workspace_handoff":
+            assert runs.renewed and not records()
+        assert reads == (["alice"] if failure in {None, "worker_timeout"} else [])
         assert job in await poll(True)
-        if failure in {"revoke", "rotate"}:
+        if failure in {"revoke", "rotate", "recovery_lock"}:
             assert not reads and not records()
             assert case.source.connection.request.call_count == 2
+            if failure == "recovery_lock":
+                assert not runs.recovery_reads
             return
-        assert reads == ["alice"]
-        assert len(records()) == 1
-        assert datetime.fromisoformat(records()[0][0]) == observed
-        assert all(
-            call.kwargs["user_id"] == "alice" for call in case.source.vault_for.call_args_list
-        )
+        if failure == "explicit_cancel":
+            assert not reads and not records()
+            return
+        _assert_archive_claimed(case, runs, reads, contexts, records, observed, failure)
 
         await poll(False, seconds=116)  # A missed sample requires a silent baseline.
         monitors.install_callback(asyncio.get_running_loop())  # Core restart clears memory.
@@ -912,6 +1021,40 @@ def test_archive_enrollment_through_private_desktop_visit(enrollment_review, mon
     case.source.tls.assert_not_called()
 
 
+@pytest.mark.parametrize("action", ["prepare", "confirm", "enrollment", "exchange"])
+def test_repository_review_refuses_unsupported_policy_before_credentials(
+    enrollment_review, monkeypatch, action
+):
+    case = enrollment_review
+    definition = replace(case.definition, escalation_policy={"custom": True})
+    case.definitions.save(definition, actor_user_id="alice")
+    agent = replace(case.agent_selection, definition_digest=definition_revision(definition))
+    target = replace(case.request["target"], agent=agent)
+    credential = Mock(wraps=target.repository.current_vault_reference)
+    monkeypatch.setattr(type(target.repository), "current_vault_reference", credential)
+    enrollment_credential = Mock(return_value=_REF)
+    monkeypatch.setattr(
+        "rex.proactivity.repository_monitor.read_user_secret_reference", enrollment_credential
+    )
+
+    with pytest.raises(PermissionError, match="execution policy is unsupported"):
+        if action == "prepare":
+            case.review.prepare("alice", target)
+        elif action == "confirm":
+            case.review.confirm("alice", target, confirmed_digest="0" * 64)
+        elif action == "enrollment":
+            case.enrollment_review.prepare("alice", agent, **case.app_selection)
+        else:
+            case.enrollment_review.enroll_after_native_confirmation(
+                "alice", agent, confirmed_digest="0" * 64, **case.app_selection
+            )
+
+    credential.assert_not_called()
+    enrollment_credential.assert_not_called()
+    case.exchange.assert_not_called()
+    assert case.authority.repository_agent_approval("alice") is None
+
+
 def test_native_enrollment_previews_the_exact_agent_and_app_before_exchange(enrollment_review):
     case = enrollment_review
     review = case.enrollment_review
@@ -967,7 +1110,9 @@ def test_native_enrollment_previews_the_exact_agent_and_app_before_exchange(enro
             approval,
             authority=case.authority,
             definitions=case.definitions,
-            read_workspaces=case.read_workspaces,
+            workspace_is_current=lambda: (
+                case.definition.workspace_scope in case.read_workspaces("alice")
+            ),
             registration_is_current=lambda: True,
             cancelled=lambda: False,
         ).archived
@@ -1165,7 +1310,7 @@ def test_observation_requires_live_workspace_and_exact_saved_review(
             approval,
             authority=authority,
             definitions=case.definitions,
-            read_workspaces=workspace,
+            workspace_is_current=lambda: case.definition.workspace_scope in workspace(owner),
             registration_is_current=current,
             read_github_authority=source.read_authority,
             cancelled=source.cancelled,
@@ -1193,8 +1338,19 @@ def test_observation_requires_live_workspace_and_exact_saved_review(
     assert source.connection.request.call_count == (1 if phase == "body" else 0)
 
 
-def test_current_canonical_consent_reaches_the_metadata_adapter(repository_consent):
+@pytest.mark.parametrize("unsupported_policy", [False, True])
+def test_current_canonical_consent_reaches_the_metadata_adapter(
+    repository_consent, unsupported_policy
+):
     case = repository_consent
+    if unsupported_policy:
+        definition = replace(case.definition, escalation_policy={"custom": True})
+        case.definitions.save(definition, actor_user_id="alice")
+        target = case.request["target"]
+        case.request["target"] = replace(
+            target, agent=replace(target.agent, definition_digest=definition_revision(definition))
+        )
+        case.digest = case.authority.review_repository_agent_consent(**case.request)
     approval = case.authority.set_repository_agent_consent(
         **case.request,
         confirmed_digest=case.digest,
@@ -1205,12 +1361,17 @@ def test_current_canonical_consent_reaches_the_metadata_adapter(repository_conse
         approval,
         authority=case.authority,
         definitions=case.definitions,
-        read_workspaces=lambda _: frozenset({case.definition.workspace_scope}),
+        workspace_is_current=lambda: True,
         read_github_authority=case.source.read_authority,
         registration_is_current=lambda: True,
         cancelled=lambda: False,
     )
-    assert result is not None and result.archived is False
+    if unsupported_policy:
+        assert result is None
+        case.source.vault_for.assert_not_called()
+        case.source.connection.request.assert_not_called()
+    else:
+        assert result is not None and result.archived is False
 
 
 @pytest.mark.parametrize("phase", ["first_approval", "workspace", "final_approval"])
@@ -1256,7 +1417,7 @@ def test_retired_repository_poll_stops_before_the_next_private_read(
             approval,
             authority=case.authority,
             definitions=case.definitions,
-            read_workspaces=workspace,
+            workspace_is_current=lambda: case.definition.workspace_scope in workspace("alice"),
             read_github_authority=case.source.read_authority,
             registration_is_current=registered,
             cancelled=case.source.cancelled,

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 from .actions.dispatcher import _UNDO_PATTERN, ActionResult
 from .assistant_errors import ConfigurationError, IdentityRequiredError
 from .calendar_service import get_calendar_service
-from .config import Settings, settings
+from .config import Settings, settings, transcripts_permitted
 from .context.budget import (
     ContextBudgetExceeded,
     ModelContextBudget,
@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from rex.mobile_api.device_capabilities import DeviceBinding
     from rex.proactivity.scheduled_monitor import OwnerAgentMonitors
     from rex.proactivity.unattended import UnattendedAuthority
+    from rex.procedural_memory import ProcedureRecord
     from rex.runtime.flight_recorder import FlightRecorder
     from rex.scheduler import Scheduler
     from rex.tools.registry import ToolRegistry
@@ -211,12 +212,13 @@ class Assistant:
         # Model router for task-category-based model selection.
         # Pass routing config so the router can probe Ollama availability at init.
         _routing_cfg = getattr(self._settings, "model_routing", None)
-        _ollama_url: str = getattr(
-            self._settings, "ollama_base_url", ModelRouter._DEFAULT_OLLAMA_URL
-        )
+        _llm_cfg = getattr(self._settings, "llm", None)
         self._router = ModelRouter(
-            ollama_base_url=_ollama_url,
+            ollama_base_url=getattr(_llm_cfg, "ollama_url", ModelRouter._DEFAULT_OLLAMA_URL),
             routing_config=_routing_cfg,
+            routing_mode=getattr(_llm_cfg, "llm_routing_mode", "local_preferred"),
+            provider=getattr(_llm_cfg, "llm_provider", ""),
+            ollama_use_cloud=getattr(self._settings, "ollama_use_cloud", False),
         )
 
         # Canonical turn runtime. Surfaces remain adapters; generate_reply owns
@@ -1250,17 +1252,28 @@ class Assistant:
         is_current: Callable[[], bool],
         *,
         binding: DeviceBinding | None = None,
-    ) -> str:
+        expected_workspace_revision: str | None = None,
+    ) -> tuple[str, str]:
+        """Bind the motion review to the current agent definition and workspace grant."""
         from rex.agents.lifecycle import AgentLifecycle
         from rex.agents.store import AgentDefinitionStore, definition_revision
         from rex.mobile_api.db import default_users_db_path
         from rex.mobile_api.device_capabilities import SCOPE, has_current_motion_grant
-        from rex.permissions import read_agent_workspace_grants
+        from rex.permissions import read_agent_workspace_grant_revision
+
+        if not is_current():
+            raise PermissionError("Agent workspace access is unavailable")
+        workspace_revision = read_agent_workspace_grant_revision(owner, workspace_scope)
+        if workspace_revision is None or (
+            expected_workspace_revision is not None
+            and workspace_revision != expected_workspace_revision
+        ):
+            raise PermissionError("Agent workspace access is unavailable")
 
         def require_access() -> None:
             if (
                 not is_current()
-                or workspace_scope not in read_agent_workspace_grants(owner)
+                or read_agent_workspace_grant_revision(owner, workspace_scope) != workspace_revision
                 or not is_current()
             ):
                 raise PermissionError("Agent workspace access is unavailable")
@@ -1288,7 +1301,7 @@ class Assistant:
         ):
             raise PermissionError("The reviewed iPhone is unavailable")
         require_access()
-        return definition_revision(definition)
+        return definition_revision(definition), workspace_revision
 
     async def invoke_reviewed_desktop_motion(
         self,
@@ -1298,6 +1311,7 @@ class Assistant:
         workspace_scope: str,
         binding: DeviceBinding,
         reviewed_revision: str,
+        reviewed_workspace_revision: str,
         is_current_visit: Callable[[], bool],
     ) -> tuple[AgentRun, str]:
         from rex.agents.invocation import current_agent_invocation
@@ -1311,10 +1325,23 @@ class Assistant:
             has_current_motion_grant,
             take_agent_result,
         )
-        from rex.permissions import get_permissions
+        from rex.permissions import get_permissions, read_agent_workspace_grant_revision
         from rex.tools.registry import get_default_registry
 
         db = default_users_db_path()
+
+        def require_reviewed_access() -> None:
+            if (
+                context.user_id != binding.user_id
+                or not is_current_visit()
+                or read_agent_workspace_grant_revision(binding.user_id, workspace_scope)
+                != reviewed_workspace_revision
+                or not is_current_visit()
+                or not has_current_motion_grant(db, binding)
+            ):
+                raise PermissionError("The phone motion review is no longer current")
+
+        await foreground_to_thread(require_reviewed_access)
 
         def permissions(owner: str) -> frozenset[str]:
             granted = set(get_permissions(owner)) - {SCOPE}
@@ -1368,6 +1395,7 @@ class Assistant:
                 context,
                 workspace_scope=workspace_scope,
                 is_current_desktop_visit=is_current_visit,
+                expected_workspace_revision=reviewed_workspace_revision,
             )
         finally:
             runs.close()
@@ -1381,20 +1409,32 @@ class Assistant:
         revision: str,
         is_current_visit: Callable[[], bool],
     ) -> str:
-        """Observe the resident local route for an exact private draft."""
+        """Observe an exact draft's model or an approved or paused agent's readiness."""
         from rex.agents.lifecycle import AgentLifecycle
-        from rex.agents.policy import inspect_model_policy
+        from rex.agents.policy import (
+            allows_agent_route,
+            configured_agent_route,
+            inspect_model_policy,
+        )
         from rex.agents.store import (
             AgentDefinitionStore,
             AgentDraftConflictError,
             definition_revision,
         )
-        from rex.permissions import read_agent_workspace_grants
+        from rex.permissions import read_agent_workspace_grant_revision
+
+        workspace_revision = (
+            read_agent_workspace_grant_revision(owner, workspace_scope)
+            if is_current_visit()
+            else None
+        )
 
         def authorized() -> bool:
             return (
-                is_current_visit()
-                and workspace_scope in read_agent_workspace_grants(owner)
+                workspace_revision is not None
+                and is_current_visit()
+                and read_agent_workspace_grant_revision(owner, workspace_scope)
+                == workspace_revision
                 and is_current_visit()
             )
 
@@ -1411,28 +1451,89 @@ class Assistant:
         if (
             draft is None
             or draft.workspace_scope != workspace_scope
-            or draft.lifecycle_status is not AgentLifecycle.DRAFT
+            or draft.lifecycle_status
+            not in {AgentLifecycle.DRAFT, AgentLifecycle.APPROVED, AgentLifecycle.PAUSED}
             or definition_revision(draft) != revision
         ):
             return "draft_conflict"
+
+        def require_current_observation() -> bool:
+            definitions.require_current_definition(draft, actor_user_id=owner, authorize=authorized)
+            return True
+
         state = "route_unavailable"
-        if inspect_model_policy(draft) == "local_policy":
-            model = self._llm
-            route = ModelRouter.select_agent_local(
-                model.provider,
-                model.active_model_name(),
-                routing_mode=self._settings.llm_routing_mode,
-            )
-            if (
-                route.provider in draft.model_policy["allowed_providers"]
-                and route.model in draft.model_policy["allowed_models"]
-            ):
-                state = model.agent_model_resident_state()
         try:
-            definitions.require_current_draft(draft, actor_user_id=owner, authorize=authorized)
+            if draft.lifecycle_status in {AgentLifecycle.APPROVED, AgentLifecycle.PAUSED}:
+                if self._ready_agent_procedures(draft, require_current_observation) is not None:
+                    state = "ready"
+            elif inspect_model_policy(draft) == "local_policy":
+                model = self._llm
+                route = ModelRouter.select_agent_local(
+                    model.provider,
+                    model.active_model_name(),
+                    routing_mode=self._settings.llm_routing_mode,
+                )
+                if (
+                    allows_agent_route(draft, route)
+                    and require_current_observation()
+                    and configured_agent_route(fresh=True) == route
+                    and require_current_observation()
+                ):
+                    observed = model.agent_model_resident_state()
+                    if (
+                        require_current_observation()
+                        and configured_agent_route(fresh=True) == route
+                    ):
+                        state = observed
+            require_current_observation()
         except AgentDraftConflictError:
             return "draft_conflict"
         return state
+
+    def _ready_agent_procedures(
+        self, definition: AgentDefinition, authorized: Callable[[], bool]
+    ) -> tuple[ProcedureRecord, ...] | None:
+        from rex.agents.policy import (
+            allows_agent_route,
+            configured_agent_route,
+            resolve_agent_references,
+        )
+        from rex.tools.registry import get_default_registry
+
+        if not authorized():
+            return None
+        registry = get_default_registry().capability_registry
+        procedures = resolve_agent_references(definition, registry, can_read=authorized)
+        if procedures is None or not authorized():
+            return None
+        configured = configured_agent_route(fresh=True)
+        if not authorized() or not allows_agent_route(definition, configured):
+            return None
+        model = self._llm
+        resident = ModelRouter.select_agent_local(
+            model.provider,
+            model.active_model_name(),
+            routing_mode=self._settings.llm_routing_mode,
+        )
+        if (
+            (configured.provider, configured.model) != (resident.provider, resident.model)
+            or not authorized()
+            or model.agent_model_resident_state() != "ready"
+        ):
+            return None
+        if not authorized():
+            return None
+        # The readiness probe can finish after Settings selects a different model.
+        current_route = configured_agent_route(fresh=True)
+        if (current_route.provider, current_route.model) != (resident.provider, resident.model):
+            return None
+        current = resolve_agent_references(definition, registry, can_read=authorized)
+        if current != procedures or not authorized():
+            return None
+        # A model selection can also change while the private references are refreshed.
+        if configured_agent_route(fresh=True) != current_route or not authorized():
+            return None
+        return procedures
 
     def activate_confirmed_agent_draft(
         self,
@@ -1440,33 +1541,37 @@ class Assistant:
         owner: str,
         agent_id: str,
         workspace_scope: str,
-        confirmed_revision: str,
+        confirmed_activation: str,
         is_current_visit: Callable[[], bool],
     ) -> str:
         """Persist a confirmed activation or resumption at resident Core's commit boundary."""
         from uuid import uuid4
 
         from rex.agents.lifecycle import AgentLifecycle
-        from rex.agents.policy import (
-            agent_references_resolve,
-            allows_agent_route,
-            configured_agent_route,
-        )
+        from rex.agents.policy import resolve_skill_references
         from rex.agents.store import (
             AgentDefinitionStore,
             AgentDraftConflictError,
             AgentDraftValidationError,
+            activation_review_digest,
             definition_revision,
         )
         from rex.audit import AuditLogger, LogEntry
-        from rex.permissions import read_agent_workspace_grants
+        from rex.permissions import read_agent_workspace_grant_revision
         from rex.runtime_paths import user_data_dir
-        from rex.tools.registry import get_default_registry
+
+        workspace_revision = (
+            read_agent_workspace_grant_revision(owner, workspace_scope)
+            if is_current_visit() is True
+            else None
+        )
 
         def authorized() -> bool:
             return (
-                is_current_visit() is True
-                and workspace_scope in read_agent_workspace_grants(owner)
+                workspace_revision is not None
+                and is_current_visit() is True
+                and read_agent_workspace_grant_revision(owner, workspace_scope)
+                == workspace_revision
                 and is_current_visit() is True
             )
 
@@ -1484,46 +1589,49 @@ class Assistant:
             draft is None
             or draft.workspace_scope != workspace_scope
             or draft.lifecycle_status not in {AgentLifecycle.APPROVED, AgentLifecycle.PAUSED}
-            or definition_revision(draft) != confirmed_revision
         ):
             return "draft_conflict"
+        assert workspace_revision is not None
+        revision = definition_revision(draft)
 
-        def ready(checked: AgentDefinition) -> bool:
-            if (
-                not agent_references_resolve(
-                    checked, get_default_registry().capability_registry, can_read=authorized
-                )
-                or not authorized()
+        def ready_to_activate(checked: AgentDefinition) -> bool:
+            procedures = self._ready_agent_procedures(checked, authorized)
+            if procedures is None:
+                return False
+            if confirmed_activation != activation_review_digest(
+                revision, workspace_revision, procedures
             ):
-                return False
-            configured = configured_agent_route(fresh=True)
-            if not allows_agent_route(checked, configured):
-                return False
-            model = self._llm
-            resident = ModelRouter.select_agent_local(
-                model.provider,
-                model.active_model_name(),
-                routing_mode=self._settings.llm_routing_mode,
-            )
-            if (configured.provider, configured.model) != (
-                resident.provider,
-                resident.model,
-            ) or model.agent_model_resident_state() != "ready":
-                return False
-            return not checked.skill_refs or (
-                authorized()
-                and agent_references_resolve(
-                    checked, get_default_registry().capability_registry, can_read=authorized
-                )
-            )
+                raise AgentDraftConflictError("agent activation references changed")
+            return True
 
         try:
-            definitions.activate_confirmed_definition(
+            reviewed_procedures: tuple[ProcedureRecord, ...] = ()
+            if draft.skill_refs:
+
+                def require_current_review() -> bool:
+                    definitions.require_current_definition(
+                        draft, actor_user_id=owner, authorize=authorized
+                    )
+                    return True
+
+                status, reviewed_procedures = resolve_skill_references(
+                    draft, None, can_read=require_current_review
+                )
+                require_current_review()
+                if status != "resolved":
+                    return "activation_blocked"
+            if (
+                activation_review_digest(revision, workspace_revision, reviewed_procedures)
+                != confirmed_activation
+            ):
+                return "draft_conflict"
+            saved = definitions.activate_confirmed_definition(
                 draft,
                 actor_user_id=owner,
-                confirmed_revision=confirmed_revision,
+                confirmed_revision=revision,
                 authorize=authorized,
-                ready_to_activate=ready,
+                ready_to_activate=ready_to_activate,
+                reviewed_procedures=reviewed_procedures,
             )
         except AgentDraftConflictError:
             return "draft_conflict"
@@ -1548,6 +1656,10 @@ class Assistant:
             logger.warning("Could not record agent draft activation")
         if not authorized():
             raise PermissionError("agent draft workspace access is unavailable")
+        try:
+            definitions.require_current_definition(saved, actor_user_id=owner, authorize=authorized)
+        except AgentDraftConflictError:
+            return "draft_conflict"
         return "activated"
 
     def _create_text_agent_runtime(
@@ -2208,15 +2320,15 @@ class Assistant:
             model = getattr(llm, "model_name", None)
         # IR-04: use the selected model's real tokenizer when it is already
         # loaded, and reserve room for native tool schemas sent with the call.
-        count_tokens = None
-        tokenizer_name = None
-        loaded_tokenizer = getattr(llm, "loaded_tokenizer_for_request", None)
-        if callable(loaded_tokenizer):
-            count_tokens = tokenizer_counter(loaded_tokenizer())
-            if count_tokens is not None:
-                tokenizer_name = f"model:{model}"
-        loaded_window = getattr(llm, "loaded_context_window_for_request", None)
-        resident_window = loaded_window() if callable(loaded_window) else None
+        loaded_metadata = getattr(llm, "loaded_context_metadata_for_request", None)
+        if callable(loaded_metadata):
+            tokenizer, resident_window = loaded_metadata()
+        else:
+            loaded_tokenizer = getattr(llm, "loaded_tokenizer_for_request", None)
+            loaded_window = getattr(llm, "loaded_context_window_for_request", None)
+            tokenizer = loaded_tokenizer() if callable(loaded_tokenizer) else None
+            resident_window = loaded_window() if callable(loaded_window) else None
+        count_tokens = tokenizer_counter(tokenizer)
         tool_schemas: list[Any] = []
         request_tools = getattr(llm, "request_tool_schemas", None)
         if callable(request_tools):
@@ -2230,7 +2342,8 @@ class Assistant:
             model=model if isinstance(model, str) else None,
             voice_mode=voice_mode,
             count_tokens=count_tokens,
-            tokenizer_name=tokenizer_name,
+            tokenizer_name=f"model:{model}" if count_tokens is not None else None,
+            tokenizer_instance=tokenizer,
             tool_schemas=tool_schemas,
             resident_context_window=resident_window,
         )
@@ -2691,7 +2804,8 @@ class Assistant:
         if uid is None:
             raise IdentityRequiredError(_IDENTITY_REQUIRED_MESSAGE)
         uid = validate_user_id(uid)
-        if getattr(getattr(self, "_settings", None), "transcripts_enabled", True) is False:
+        # Transcript files have a separate opt-out from conversation history.
+        if not transcripts_permitted(getattr(self, "_settings", None)):
             return
         try:
             self._transcripts_dir.mkdir(parents=True, exist_ok=True)

@@ -27,6 +27,7 @@ from .definition import McpServerDefinition
 from .wire import MODERN_VERSION
 
 TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
+RESOURCE_URI_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:[!-~]+")
 MAX_DESCRIPTION = 2000
 MAX_DECLARATION_BYTES = 131_072
 MAX_SCHEMA_BYTES = 32_768
@@ -35,7 +36,7 @@ _SCHEMA_TYPES = frozenset({"string", "number", "integer", "boolean", "object", "
 
 
 class McpCatalogError(ValueError):
-    """A tool declaration was rejected (content-free message)."""
+    """A catalog declaration was rejected (content-free message)."""
 
 
 def _depth(value: Any, level: int = 0) -> int:
@@ -179,6 +180,14 @@ def snapshot_digest(tools: Iterable[McpTool]) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class McpResource:
+    """An inert catalog identifier and label. The URI is never dereferenced here."""
+
+    uri: str = field(repr=False)
+    name: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class McpSnapshot:
     server_id: str
     owner_user_id: str
@@ -187,10 +196,49 @@ class McpSnapshot:
     tools: tuple[McpTool, ...]
     rejected: int
     digest: str
+    resources: tuple[McpResource, ...] | None = field(default=None, repr=False)
+    prompts: tuple[str, ...] | None = field(default=None, repr=False)
+
+
+def _resource_entries(raw: Iterable[Mapping[str, Any]]) -> tuple[McpResource, ...]:
+    entries: dict[str, McpResource] = {}
+    for entry in raw:
+        uri, name = entry.get("uri"), entry.get("name")
+        if (
+            not isinstance(uri, str)
+            or len(uri) > 2048
+            or not RESOURCE_URI_RE.fullmatch(uri)
+            or not isinstance(name, str)
+            or not 0 < len(name) <= 256
+            or not name.isprintable()
+            or not name.strip()
+        ):
+            raise McpCatalogError("MCP resource identifier or name is invalid")
+        if uri in entries:
+            raise McpCatalogError("MCP server declared a duplicate resource identifier")
+        entries[uri] = McpResource(uri, name)
+    return tuple(entries[uri] for uri in sorted(entries))
+
+
+def _prompt_names(raw: Iterable[Mapping[str, Any]]) -> tuple[str, ...]:
+    names: set[str] = set()
+    for entry in raw:
+        name = entry.get("name")
+        if not isinstance(name, str) or not TOOL_NAME_RE.fullmatch(name):
+            raise McpCatalogError("MCP prompt name is invalid")
+        if name in names:
+            raise McpCatalogError("MCP server declared a duplicate prompt name")
+        names.add(name)
+    return tuple(sorted(names))
 
 
 def build_snapshot(
-    definition: McpServerDefinition, protocol_version: str, raw_tools: Iterable[Mapping[str, Any]]
+    definition: McpServerDefinition,
+    protocol_version: str,
+    raw_tools: Iterable[Mapping[str, Any]],
+    *,
+    raw_resources: Iterable[Mapping[str, Any]] | None = None,
+    raw_prompts: Iterable[Mapping[str, Any]] | None = None,
 ) -> McpSnapshot:
     accepted: dict[str, McpTool] = {}
     seen_names: set[str] = set()
@@ -209,11 +257,18 @@ def build_snapshot(
             continue
         accepted[tool.name] = tool
     tools = tuple(accepted[name] for name in sorted(accepted))
-    binding = (
+    resources = None if raw_resources is None else _resource_entries(raw_resources)
+    prompts = None if raw_prompts is None else _prompt_names(raw_prompts)
+    binding: tuple[object, ...] = (
         "mcp-catalog-v1",
         _server_binding(definition, protocol_version),
         snapshot_digest(tools),
     )
+    if resources is not None or prompts is not None:
+        binding += (
+            None if resources is None else tuple((r.uri, r.name) for r in resources),
+            prompts,
+        )
     return McpSnapshot(
         definition.server_id,
         definition.owner_user_id,
@@ -222,6 +277,8 @@ def build_snapshot(
         tools,
         rejected,
         hashlib.sha256(_canonical(binding).encode()).hexdigest(),
+        resources,
+        prompts,
     )
 
 
@@ -358,6 +415,7 @@ DEFAULT_EXPORT_ALLOWLIST: frozenset[str] = frozenset()
 __all__ = [
     "DEFAULT_EXPORT_ALLOWLIST",
     "McpCatalogError",
+    "McpResource",
     "McpReviewLedger",
     "McpSnapshot",
     "McpTool",

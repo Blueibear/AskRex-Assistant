@@ -5,6 +5,8 @@ from __future__ import annotations
 import socket
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from rex.doctor import (
     CheckResult,
     DiagnosticsReport,
@@ -127,6 +129,8 @@ class TestCheckAudioInput:
             result = check_audio_input_device()
         assert result.status == Status.OK
         assert "Microphone" in result.message
+        assert "Microphone capture has not been tested" in result.message
+        assert result.audio_state.value == "inventory_only"
 
     def test_audio_input_lists_available_device_names(self):
         mock_sd = MagicMock()
@@ -206,6 +210,8 @@ class TestCheckAudioOutput:
             result = check_audio_output_device()
         assert result.status == Status.OK
         assert "Speakers" in result.message
+        assert "Speaker playback has not been tested" in result.message
+        assert result.audio_state.value == "inventory_only"
 
     def test_fail_when_no_output_devices(self):
         mock_sd = MagicMock()
@@ -236,6 +242,56 @@ class TestCheckAudioOutput:
             result = check_audio_output_device()
         assert result.status == Status.ERROR
         assert "sounddevice" in result.message.lower() or "sounddevice" in result.details.lower()
+
+
+def test_audio_inventory_redacts_driver_errors():
+    private_detail = "synthetic private driver detail"
+    mock_sd = MagicMock()
+    mock_sd.query_devices.side_effect = OSError(private_detail)
+
+    with patch.dict("sys.modules", {"sounddevice": mock_sd}):
+        for check in (check_audio_input_device, check_audio_output_device):
+            result = check()
+            assert result.status == Status.ERROR
+            assert private_detail not in result.message + result.details
+            assert result.details
+
+
+@pytest.mark.parametrize(
+    ("check", "channels", "axis", "recovery"),
+    [
+        (check_audio_input_device, "max_input_channels", 0, "microphone"),
+        (check_audio_output_device, "max_output_channels", 1, "output"),
+    ],
+)
+def test_audio_inventory_reports_missing_default(check, channels, axis, recovery):
+    mock_sd = MagicMock()
+    mock_sd.default.device = [0, 0]
+    mock_sd.default.device[axis] = -1
+    mock_sd.query_devices.return_value = [{"name": "Synthetic device", channels: 1}]
+
+    with patch.dict("sys.modules", {"sounddevice": mock_sd}):
+        result = check()
+
+    assert result.status == Status.ERROR
+    assert result.audio_state.value == "default_unavailable"
+    assert recovery in result.details.lower()
+    mock_sd.query_devices.assert_called_once_with()
+
+
+@pytest.mark.parametrize("check", [check_audio_input_device, check_audio_output_device])
+def test_audio_inventory_reports_explicit_access_denial_without_driver_detail(check):
+    mock_sd = MagicMock()
+    private_detail = "synthetic sensitive driver path"
+    mock_sd.query_devices.side_effect = PermissionError(private_detail)
+
+    with patch.dict("sys.modules", {"sounddevice": mock_sd}):
+        result = check()
+
+    assert result.status == Status.ERROR
+    assert result.audio_state.value == "access_denied"
+    assert "access" in result.message.lower()
+    assert private_detail not in result.message + result.details
 
 
 class TestCheckLmStudioReachability:

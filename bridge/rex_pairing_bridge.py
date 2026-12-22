@@ -6,10 +6,16 @@ import json
 import sys
 from typing import Any
 
+from rex.config import load_config
 from rex.identity import validate_user_id
 from rex.mobile_api.db import default_users_db_path, migrate_users_db
 from rex.mobile_api.pairing import PairingAuthority, PairingError
 from rex.mobile_api.presence import PresenceError, PresenceKeyAuthority
+from rex.mobile_api.tls import (
+    MobileTlsConfigurationError,
+    resolve_gateway_transport,
+    validate_managed_gateway,
+)
 
 _SAFE_ERROR = "Pairing operation failed."
 
@@ -19,8 +25,8 @@ def _require_desktop_context(payload: dict[str, Any]) -> tuple[str, str]:
         raise PermissionError("Private desktop session required.")
     user_id = validate_user_id(str(payload.get("user") or ""))
     approver = str(payload.get("approver") or "").strip()
-    if not approver:
-        raise PermissionError("Desktop approver identity required.")
+    if approver != user_id:
+        raise PermissionError("Desktop approver must match the private session owner.")
     return user_id, approver
 
 
@@ -41,11 +47,18 @@ def _grant_dict(grant: Any) -> dict[str, Any]:
 def dispatch(payload: dict[str, Any]) -> dict[str, Any]:
     user_id, approver = _require_desktop_context(payload)
     db_path = default_users_db_path()
-    migrate_users_db(db_path)
-    authority = PairingAuthority(db_path)
     action = str(payload.get("action") or "")
 
     if action == "create_challenge":
+        config = load_config().mobile_api
+        validate_managed_gateway(config)
+        _, binding = resolve_gateway_transport(config, db_path.parent, provision=False)
+        if binding is None:
+            raise MobileTlsConfigurationError("Secure mobile transport is unavailable.")
+        migrate_users_db(db_path)
+        authority = PairingAuthority(
+            db_path, transport_binding_provider=lambda: binding, owner_user_id=user_id
+        )
         challenge = authority.create_challenge(
             user_id=user_id,
             scopes=payload.get("scopes") or ["chat.send", "chat.history.read", "voice.use"],
@@ -57,6 +70,8 @@ def dispatch(payload: dict[str, Any]) -> dict[str, Any]:
                 "created_at": challenge.created_at,
             },
         }
+    migrate_users_db(db_path)
+    authority = PairingAuthority(db_path, owner_user_id=user_id)
     if action == "list_pending":
         return {"ok": True, "requests": authority.list_pending()}
     if action == "approve":
@@ -118,6 +133,8 @@ def main() -> None:
         if not isinstance(payload, dict):
             raise PairingError("Request must be an object.")
         result = dispatch(payload)
+    except MobileTlsConfigurationError:
+        result = {"ok": False, "error": _SAFE_ERROR, "error_code": "gateway_setup_required"}
     except (PairingError, PresenceError, PermissionError, ValueError):
         result = {"ok": False, "error": _SAFE_ERROR}
     except Exception:

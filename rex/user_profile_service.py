@@ -174,7 +174,7 @@ class UserProfileService:
             raise ValueError("Pillow is required for avatar processing") from exc
 
         try:
-            with Image.open(io.BytesIO(image_data)) as opened:
+            with Image.open(io.BytesIO(image_data), formats=("JPEG", "PNG")) as opened:
                 actual_mime = {"JPEG": "image/jpeg", "PNG": "image/png"}.get(opened.format or "")
                 if actual_mime != mime_type:
                     raise ValueError(

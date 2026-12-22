@@ -18,6 +18,7 @@ from rex.file_transactions import (
     file_transaction,
     is_redirected_path,
     lock_path_for,
+    replace_locked_text_files,
 )
 from rex.identity import validate_user_id
 from rex.runtime_paths import household_data_path, user_data_path
@@ -74,7 +75,12 @@ def _check_partition_path(path: Path) -> None:
 @contextmanager
 def _partition_lock(path: Path, *, timeout: float = DEFAULT_LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
     _check_partition_path(path)
-    with file_transaction(path, timeout=timeout):
+    with file_transaction(
+        path,
+        timeout=timeout,
+        discard_abandoned_stages=True,
+        before_stage_cleanup=lambda: _check_partition_path(path),
+    ):
         _check_partition_path(path)
         yield
 
@@ -241,14 +247,6 @@ class ContextSourcePolicyStore:
         *,
         check_owner: Callable[[], None] | None = None,
     ) -> None:
-        payload = {
-            "version": _SCHEMA_VERSION,
-            # Schema v1 keeps this key for compatibility; the value identifies
-            # the revision partition, not necessarily the source's true owner.
-            "owner_user_id": partition_user_id,
-            "revision": revision,
-            "policies": [_policy_to_dict(policy) for policy in policies],
-        }
         path = self._path(partition_user_id)
 
         def before_replace() -> None:
@@ -258,9 +256,75 @@ class ContextSourcePolicyStore:
 
         atomic_write_text(
             path,
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            self._partition_text(partition_user_id, revision, policies),
             before_replace=before_replace,
         )
+
+    @staticmethod
+    def _partition_text(
+        partition_user_id: str | None, revision: int, policies: tuple[ContextSourcePolicy, ...]
+    ) -> str:
+        payload = {
+            "version": _SCHEMA_VERSION,
+            # Schema v1 keeps this key for compatibility; the value identifies
+            # the revision partition, not necessarily the source's true owner.
+            "owner_user_id": partition_user_id,
+            "revision": revision,
+            "policies": [_policy_to_dict(policy) for policy in policies],
+        }
+        return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+
+    def save_upload_policy(
+        self,
+        policy: ContextSourcePolicy,
+        *,
+        document_path: Path,
+        document_text: Callable[[ContextSourcePolicy], str],
+        check_owner: Callable[[], None] | None,
+    ) -> ContextSourcePolicy:
+        """Commit upload metadata with its document while holding both audience locks."""
+        owner = policy.owner_user_id
+        if policy.source_type is not ContextSourceType.UPLOAD or owner is None:
+            raise ValueError("An owned upload policy is required")
+        partition = self._partition_user_for_policy(policy)
+        opposite = owner if partition is None else None
+        household_path, private_path = self._path(None), self._path(owner)
+        with _partition_lock(household_path), _partition_lock(private_path):
+            revision, existing = self._read_partition(partition)
+            prior_revision, prior_policies = self._read_partition(opposite)
+            for item in (*existing, *prior_policies):
+                if item.source_id == policy.source_id and (
+                    item.owner_user_id != owner or item.source_type is not ContextSourceType.UPLOAD
+                ):
+                    raise PermissionError("owner authorization required")
+            saved = replace(policy, policy_revision=revision + 1)
+            current = tuple(item for item in existing if item.source_id != saved.source_id)
+            current = tuple(sorted((*current, saved), key=lambda item: item.source_id))
+            remaining = tuple(item for item in prior_policies if item.source_id != saved.source_id)
+            updates: list[tuple[Path, str]] = []
+            if len(remaining) != len(prior_policies):
+                # Retire the old grant before publishing to the new audience.
+                updates.append(
+                    (
+                        self._path(opposite),
+                        self._partition_text(opposite, prior_revision + 1, remaining),
+                    )
+                )
+            updates.extend(
+                (
+                    (document_path, document_text(saved)),
+                    (self._path(partition), self._partition_text(partition, revision + 1, current)),
+                )
+            )
+
+            def before_replace() -> None:
+                _check_partition_path(household_path)
+                _check_partition_path(private_path)
+                if check_owner is not None:
+                    check_owner()
+
+            replace_locked_text_files(updates, before_replace=before_replace)
+            return saved
 
     def _remove_stale_copy(
         self,
@@ -268,9 +332,12 @@ class ContextSourcePolicyStore:
         *,
         source_id: str,
         owner_user_id: str | None,
+        check_owner: Callable[[], None] | None,
     ) -> None:
         path = self._path(partition_user_id)
         with _partition_lock(path):
+            if check_owner is not None:
+                check_owner()
             revision, policies = self._read_partition(partition_user_id)
             remaining = tuple(
                 item
@@ -279,9 +346,27 @@ class ContextSourcePolicyStore:
             )
             if len(remaining) == len(policies):
                 return
-            self._write_partition(partition_user_id, revision + 1, remaining)
+            self._write_partition(
+                partition_user_id, revision + 1, remaining, check_owner=check_owner
+            )
 
-    def put(self, policy: ContextSourcePolicy) -> ContextSourcePolicy:
+    def remove_upload_policy(self, source_id: str, owner_user_id: str) -> None:
+        """Withdraw both audience grants for a deleted upload."""
+        owner = validate_user_id(owner_user_id)
+        source_id = _validate_source_id(source_id)
+        if not source_id.startswith("upload:"):
+            raise ValueError("An upload source is required")
+        with _partition_lock(self._path(None)), _partition_lock(self._path(owner)):
+            for partition in (None, owner):
+                current = self._get_from_partition(source_id, partition)
+                if current is not None and current.source_type is ContextSourceType.UPLOAD:
+                    self._remove_stale_copy(
+                        partition, source_id=source_id, owner_user_id=owner, check_owner=None
+                    )
+
+    def put(
+        self, policy: ContextSourcePolicy, *, check_owner: Callable[[], None] | None = None
+    ) -> ContextSourcePolicy:
         """Create or replace a policy in the partition implied by its audience."""
         if not isinstance(policy, ContextSourcePolicy):
             raise TypeError("policy must be a ContextSourcePolicy")
@@ -292,9 +377,12 @@ class ContextSourcePolicyStore:
                 opposite_partition,
                 source_id=policy.source_id,
                 owner_user_id=policy.owner_user_id,
+                check_owner=check_owner,
             )
         path = self._path(partition_user)
         with _partition_lock(path):
+            if check_owner is not None:
+                check_owner()
             revision, existing = self._read_partition(partition_user)
             new_revision = revision + 1
             saved = replace(policy, policy_revision=new_revision)
@@ -302,7 +390,7 @@ class ContextSourcePolicyStore:
                 saved,
             )
             policies = tuple(sorted(policies, key=lambda item: item.source_id))
-            self._write_partition(partition_user, new_revision, policies)
+            self._write_partition(partition_user, new_revision, policies, check_owner=check_owner)
         return saved
 
     def register_source(
@@ -498,12 +586,16 @@ class ContextSourcePolicyStore:
         with _partition_lock(self._path(owner), timeout=0):
             yield self.get_dreaming_consent(owner)
 
-    def list_for_user(self, user_id: str) -> tuple[ContextSourcePolicy, ...]:
-        """Return content-free private and household policy metadata visible to one user."""
+    def list_for_user(
+        self, user_id: str, *, include_household: bool = True
+    ) -> tuple[ContextSourcePolicy, ...]:
+        """Return private policy metadata and optionally the household policies."""
         user = validate_user_id(user_id)
         _private_revision, private = self._read_partition(user)
-        _household_revision, household = self._read_partition(None)
-        policies = tuple(private) + tuple(household)
+        policies = private
+        if include_household:
+            _household_revision, household = self._read_partition(None)
+            policies += household
         return tuple(
             sorted(
                 policies,
@@ -522,9 +614,12 @@ class ContextSourcePolicyStore:
         owner_user_id: str,
         source_id: str,
         enabled: bool,
+        check_owner: Callable[[], None] | None,
     ) -> ContextSourcePolicy | None:
         path = self._path(partition_user_id)
         with _partition_lock(path):
+            if check_owner is not None:
+                check_owner()
             revision, policies = self._read_partition(partition_user_id)
             current = next(
                 (
@@ -541,7 +636,9 @@ class ContextSourcePolicyStore:
             new_policies = tuple(
                 updated if item.source_id == source_id else item for item in policies
             )
-            self._write_partition(partition_user_id, new_revision, new_policies)
+            self._write_partition(
+                partition_user_id, new_revision, new_policies, check_owner=check_owner
+            )
             return updated
 
     def set_context_enabled(
@@ -549,6 +646,8 @@ class ContextSourcePolicyStore:
         owner_user_id: str,
         source_id: str,
         enabled: bool,
+        *,
+        check_owner: Callable[[], None] | None = None,
     ) -> ContextSourcePolicy:
         """Change contextual eligibility for an owner's private or shared source."""
         owner = validate_user_id(owner_user_id)
@@ -561,6 +660,7 @@ class ContextSourcePolicyStore:
                 owner_user_id=owner,
                 source_id=source_id,
                 enabled=enabled,
+                check_owner=check_owner,
             )
             if updated is not None:
                 return updated

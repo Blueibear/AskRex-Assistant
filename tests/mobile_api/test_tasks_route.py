@@ -113,6 +113,7 @@ def test_light_task_requires_current_consent_covering_its_next_run(
     clock = [_DUE - timedelta(hours=1)]
     authority = UnattendedAuthority(clock=lambda: clock[0])
     monkeypatch.setattr("rex.proactivity.unattended.UnattendedAuthority", lambda: authority)
+    monkeypatch.setattr("rex.scheduler._utc_now", lambda: clock[0])
 
     def desktop_turn():
         return TurnContext.create(
@@ -163,6 +164,9 @@ def test_light_task_requires_current_consent_covering_its_next_run(
         return response.get_json()["tasks"][0]
 
     assert listed()["enabled"] is True
+    clock[0] = _DUE + timedelta(minutes=1)
+    assert listed()["scheduled_at"] == (_DUE + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    clock[0] = _DUE - timedelta(hours=1)
     authority.set_quiet_hours(
         owner_user_id=owner,
         actor_user_id=owner,
@@ -180,6 +184,8 @@ def test_light_task_requires_current_consent_covering_its_next_run(
         )
     elif stop == "last_occurrence":
         clock[0] = grant.expires_at - timedelta(minutes=30)
+        assert listed()["enabled"] is False
+        assert scheduler.get_job(job.job_id).next_run == _DUE
         restarted = Scheduler(scheduler.jobs_file, now_func=lambda: clock[0])
         restarted.register_scheduled_light_callback(
             lambda _: pytest.fail("Missed occurrences cannot dispatch"),

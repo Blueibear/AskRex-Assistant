@@ -107,6 +107,21 @@ describe('desktop pairing IPC authority', () => {
     expect(JSON.stringify(unavailable)).not.toContain('private-path-marker')
   })
 
+  it('shows a fixed setup action when the gateway cannot issue a pairing code', async () => {
+    mockSpawnSync.mockReturnValueOnce({
+      status: 0,
+      stdout: JSON.stringify({
+        ok: false,
+        error_code: 'gateway_setup_required',
+        error: 'private-configuration-marker'
+      })
+    })
+    expect(await invoke('rex:createPairingChallenge', ['chat.send'])).toEqual({
+      ok: false,
+      error: 'Set up and start the private mobile gateway on this desktop, then try again.'
+    })
+  })
+
   it('uses explicit revoke and approval identifiers without accepting client authority fields', async () => {
     await invoke('rex:approvePairing', 'request-1')
     let payload = JSON.parse(mockSpawnSync.mock.calls[0][2].input)

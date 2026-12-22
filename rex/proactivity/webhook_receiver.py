@@ -10,14 +10,11 @@ from time import monotonic_ns
 from typing import Generic, TypeVar
 
 from rex.agents.run import AgentOccurrenceClaimed, MonitorOccurrence
-from rex.agents.runtime import (
-    AgentMonitorAdmissionCancelled,
-    AgentMonitorJournalUnavailable,
-    AgentRuntime,
-)
+from rex.agents.runtime import AgentMonitorJournalUnavailable, AgentRuntime
 from rex.credentials import CredentialManager
 from rex.proactivity.unattended import AgentConsentTarget
 from rex.proactivity.webhook_source import WebhookEnvelope, WebhookEnvelopeError, WebhookSender
+from rex.runtime.cancellation import TurnCancelledError
 from rex.runtime.turn import (
     AuthorizationSnapshotRef,
     ResponseMode,
@@ -97,8 +94,14 @@ class PrivateWebhookReceiver(Generic[T]):
                 context.cancellation.cancel("webhook_admission_deadline")
             context.cancellation.raise_if_cancelled()
 
+        def acknowledge() -> None:
+            # A synchronous commit or authority read can delay the asyncio timeout.
+            require_admission_time()
+            reply(202)
+
         def authenticate(before_claim: bool) -> MonitorOccurrence:
-            if before_claim:
+            admitting = not status.done()
+            if admitting:
                 require_admission_time()
             occurrence = envelope.authenticate(
                 sender,
@@ -107,7 +110,7 @@ class PrivateWebhookReceiver(Generic[T]):
                 credentials_for_owner=self._credentials_for_owner,
                 require_fresh=before_claim,
             )
-            if before_claim:
+            if admitting:
                 require_admission_time()
             return occurrence
 
@@ -118,14 +121,14 @@ class PrivateWebhookReceiver(Generic[T]):
                     sender=sender,
                     target=self._target,
                     authenticate=authenticate,
-                    acknowledge=lambda: reply(202),
+                    acknowledge=acknowledge,
                 )
             except AgentOccurrenceClaimed:
                 # Only Agent Runtime can acknowledge the verified replay.
                 pass
             except WebhookEnvelopeError as exc:
                 reply(exc.status)
-            except AgentMonitorAdmissionCancelled as exc:
+            except TurnCancelledError as exc:
                 reply(403 if exc.reason == "agent_authority_changed" else 503)
             except AgentMonitorJournalUnavailable:
                 reply(503)

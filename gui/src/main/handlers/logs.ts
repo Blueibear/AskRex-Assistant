@@ -2,6 +2,7 @@ import { app, ipcMain } from 'electron'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, watch } from 'fs'
 import { basename, dirname, join, resolve } from 'path'
 import type { FSWatcher } from 'fs'
+import { resolveRuntimeRoot } from '../bridgeResolver'
 
 export interface LogEntry {
   timestamp: string
@@ -25,7 +26,9 @@ interface LogReadResult {
 const LOG_TAIL_LINES = 200
 const SESSION_ID = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`
 
-function resolveRepoRoot(): string {
+function resolveLogRoot(): string {
+  if (app.isPackaged) return resolveRuntimeRoot()
+
   const candidates = [
     join(app.getAppPath(), '..'),
     app.getAppPath(),
@@ -44,11 +47,11 @@ function resolveRepoRoot(): string {
 }
 
 export function resolveActiveLogFile(): string {
-  return join(resolveRepoRoot(), 'data', 'logs', 'rex.log')
+  return join(resolveLogRoot(), 'data', 'logs', 'rex.log')
 }
 
 export function resolveLegacyLogFile(): string {
-  return join(resolveRepoRoot(), 'logs', 'rex.log')
+  return join(resolveLogRoot(), 'logs', 'rex.log')
 }
 
 function ensureLogFile(logPath: string): void {
@@ -60,7 +63,6 @@ function ensureLogFile(logPath: string): void {
 
 export function appendElectronLog(level: string, message: string, extra: Record<string, unknown> = {}): void {
   const logPath = resolveActiveLogFile()
-  const legacyPath = resolveLegacyLogFile()
   ensureLogFile(logPath)
   const entry = {
     timestamp: new Date().toISOString(),
@@ -71,9 +73,7 @@ export function appendElectronLog(level: string, message: string, extra: Record<
       ...extra,
       component: 'electron-gui',
       session_id: SESSION_ID,
-      timestamp_basis: 'UTC',
-      active_log_path: logPath,
-      legacy_log_path: legacyPath
+      timestamp_basis: 'UTC'
     }
   }
   appendFileSync(logPath, `${JSON.stringify(entry)}\n`, 'utf-8')

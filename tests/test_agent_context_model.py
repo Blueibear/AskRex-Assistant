@@ -17,9 +17,10 @@ from rex import file_transactions
 from rex.actions.lifecycle import lifecycle_from_legacy_status
 from rex.agents.invocation import current_agent_invocation
 from rex.agents.lifecycle import AgentLifecycle
+from rex.agents.policy import ProviderRouteSelection
 from rex.agents.run import AgentRunStatus, AgentRunStore
 from rex.agents.runtime import AgentAdmissionDenied, AgentResultWithheld, AgentRuntime
-from rex.agents.store import AgentDefinitionStore
+from rex.agents.store import AgentDefinitionStore, activation_review_digest, definition_revision
 from rex.assistant import Assistant
 from rex.capabilities.registry import (
     Capability,
@@ -36,7 +37,12 @@ from rex.llm_client import (
     _TransformersRuntime,
 )
 from rex.memory import AgentNoteReadbackDenied, LongTermMemory, MemoryEntry
-from rex.permissions import grant_permission, revoke_permission, set_agent_workspace_grant
+from rex.permissions import (
+    grant_permission,
+    read_agent_workspace_grant_revision,
+    revoke_permission,
+    set_agent_workspace_grant,
+)
 from rex.procedural_memory import ProceduralMemory, ProcedureDefinition, ProcedureScope
 from rex.runtime.cancellation import TurnCancelledError
 from rex.runtime.events import TurnEventStream
@@ -102,6 +108,46 @@ async def test_agent_context_omits_private_inputs_and_denies_foreign_owner(tmp_p
 
 def _memory_entry(text: str, **fields) -> MemoryEntry:
     return MemoryEntry(category="facts", content={"note": text}, **fields)
+
+
+@pytest.mark.parametrize("reader", ["context", "note"])
+def test_agent_memory_discards_snapshot_when_access_ends_during_read(tmp_path, monkeypatch, reader):
+    monkeypatch.setenv("ASKREX_USERS_DATA_DIR", str(tmp_path / "users"))
+    scope = {"owner": OWNER, "workspace": "sample", "agent_id": "sample-agent"}
+    LongTermMemory.set_agent_note(
+        **scope,
+        actor_user_id=OWNER,
+        note="Synthetic private note",
+        expected_revision=None,
+        authorize=lambda: True,
+    )
+    path, _ = LongTermMemory._agent_context_path(**scope)
+    data = path.read_bytes()
+    current = True
+    original_open = Path.open
+
+    class Snapshot(BytesIO):
+        def read(self, size=-1):
+            nonlocal current
+            current = False
+            return super().read(size)
+
+    def open_path(candidate, *args, **kwargs):
+        if candidate == path:
+            return Snapshot(data)
+        return original_open(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_path)
+
+    def authorize():
+        return current
+
+    if reader == "context":
+        assert LongTermMemory.read_agent_context_entries(**scope, authorize=authorize) == ((), None)
+    else:
+        with pytest.raises(PermissionError, match="private agent memory is unavailable"):
+            LongTermMemory.agent_note(**scope, actor_user_id=OWNER, authorize=authorize)
+    assert not current
 
 
 @pytest.mark.parametrize("missing", [False, True])
@@ -352,8 +398,61 @@ async def test_agent_memory_matches_owner_workspace_and_agent_and_ranks_for_loca
     assert "Private agent memory" not in disabled.prompt
 
 
+async def test_agent_context_withholds_prompt_after_workspace_withdrawal_during_ranking(
+    tmp_path, monkeypatch
+):
+    from rex.context import builder as context_builder
+
+    monkeypatch.setenv("ASKREX_USERS_DATA_DIR", str(tmp_path / "users"))
+    definition = _definition(memory_policy={"read_private_workspace": True})
+    workspace = definition.workspace_scope
+    LongTermMemory.replace_agent_context_entries(
+        owner=OWNER,
+        actor_user_id=OWNER,
+        workspace=workspace,
+        agent_id=definition.agent_id,
+        entries=[_memory_entry("Synthetic inventory note")],
+    )
+    budget = ModelContextBudget("transformers", "synthetic", 1024, 32, 1, 150, "test")
+    builder = ContextBuilder(SimpleNamespace(), [], OWNER)
+    original_select = context_builder.select_memories
+    granted = True
+    prompt_returned = False
+
+    def select_then_withdraw(*args, **kwargs):
+        nonlocal granted
+        selection = original_select(*args, **kwargs)
+        if selection.records:
+            granted = False
+        return selection
+
+    async def pipeline(_events, _definition, _authorize):
+        nonlocal prompt_returned
+        package = builder.build("inventory?", model_budget=budget)
+        prompt_returned = True
+        return package
+
+    monkeypatch.setattr(context_builder, "select_memories", select_then_withdraw)
+    runtime, _, runs = _runtime(tmp_path, definition, pipeline)
+    monkeypatch.setattr(
+        runtime,
+        "_read_workspaces",
+        lambda _owner: frozenset({workspace}) if granted else frozenset(),
+    )
+    try:
+        with pytest.raises(TurnCancelledError, match="agent_authority_changed"):
+            await runtime.invoke(definition.agent_id, _context(), workspace_scope=workspace)
+    finally:
+        runs.close()
+    assert not granted
+    assert not prompt_returned
+
+
 @pytest.mark.parametrize("phase", ["initial", "revision"])
-def test_agent_memory_does_not_open_after_path_check_retires_visit(tmp_path, monkeypatch, phase):
+@pytest.mark.parametrize("retire_on", [2, 3], ids=["first-check", "final-check"])
+def test_agent_memory_does_not_open_after_path_check_retires_visit(
+    tmp_path, monkeypatch, phase, retire_on
+):
     monkeypatch.setenv("ASKREX_USERS_DATA_DIR", str(tmp_path / "users"))
     definition = _definition(memory_policy={"read_private_workspace": True})
     scope = {
@@ -369,13 +468,16 @@ def test_agent_memory_does_not_open_after_path_check_retires_visit(tmp_path, mon
     original_open = Path.open
     armed = False
     current = True
+    resolutions = 0
     retired_opens = []
 
     def resolve_path(*args, **kwargs):
-        nonlocal current
+        nonlocal current, resolutions
         result = original_path(*args, **kwargs)
         if armed:
-            current = False
+            resolutions += 1
+            if resolutions == retire_on:
+                current = False
         return result
 
     def open_path(candidate, *args, **kwargs):
@@ -593,6 +695,47 @@ async def test_agent_model_uses_resident_allowlisted_model_and_run_budget(tmp_pa
     with pytest.raises(PermissionError, match="scope"):
         next(late_stream)
     assert calls == [3]
+
+
+@pytest.mark.parametrize("interrupt", ["revoke", "cancel"])
+def test_agent_checks_current_scope_after_model_setup(tmp_path, interrupt):
+    asyncio.run(_verify_agent_scope_after_model_setup(tmp_path, interrupt))
+
+
+async def _verify_agent_scope_after_model_setup(tmp_path, interrupt):
+    definition = _definition(
+        model_policy={"allowed_providers": ["transformers"], "allowed_models": ["synthetic"]},
+    )
+    context = _context()
+    calls = []
+
+    def generate(prompt, **_kwargs):
+        calls.append(prompt)
+        return [{"generated_text": prompt + " reply"}]
+
+    model, manager = _local_model(generate)
+    assert manager.warm("synthetic")
+
+    def interrupt_during_setup(_seed):
+        if interrupt == "revoke":
+            definitions.save(
+                replace(definition, lifecycle_status=AgentLifecycle.REVOKED), actor_user_id=OWNER
+            )
+        else:
+            context.cancellation.cancel("test_cancelled")
+
+    manager.peek("synthetic").torch.manual_seed = interrupt_during_setup
+
+    async def pipeline(_events, _definition, _authorize):
+        return model.generate("status?")
+
+    runtime, definitions, _ = _runtime(tmp_path, definition, pipeline)
+    reason = "agent_authority_changed" if interrupt == "revoke" else "test_cancelled"
+    with pytest.raises(TurnCancelledError, match=reason):
+        await runtime.invoke(
+            definition.agent_id, context, workspace_scope=definition.workspace_scope
+        )
+    assert calls == []
 
 
 @pytest.mark.parametrize(
@@ -904,16 +1047,21 @@ async def test_desktop_agent_uses_canonical_local_text_with_exact_owner_and_scop
         "dependency_changed",
         "duplicate_version",
         "permission_revoked",
+        "procedure_revoked_during_result_authorization",
+        "permission_revoked_during_readback",
+        "procedure_revalidated_before_dispatch",
+        "activation_record_current",
+        "activation_record_changed",
         "visit_retired_before_open",
+        "memory_current",
+        "memory_changed_during_procedure",
     ],
 )
 def test_resident_desktop_agent_uses_only_authorized_exact_procedure(tmp_path, monkeypatch, state):
     asyncio.run(_verify_resident_desktop_agent_procedure(tmp_path, monkeypatch, state))
 
 
-async def _verify_resident_desktop_agent_procedure(tmp_path, monkeypatch, state):
-    monkeypatch.setenv("ASKREX_USERS_DATA_DIR", str(tmp_path / "users"))
-    monkeypatch.setattr("rex.permissions._get_db_path", lambda: tmp_path / "policy.db")
+def _seed_desktop_procedure(monkeypatch, state):
     card = Capability(name="fixture_read", description="Synthetic reader", procedure_version="1")
     fingerprint = procedure_dependency_fingerprint([card])
     assert fingerprint is not None
@@ -952,9 +1100,11 @@ async def _verify_resident_desktop_agent_procedure(tmp_path, monkeypatch, state)
         payload["procedures"].append(linked.model_dump(mode="json") | {"name": "Inventory forged"})
         path.write_text(json.dumps(payload), encoding="utf-8")
     version = "v2" if state == "wrong_version" else "v1"
+    with_memory = state in {"memory_current", "memory_changed_during_procedure"}
     definition = _definition(
         model_policy={"allowed_providers": ["transformers"], "allowed_models": ["synthetic"]},
         skill_refs=(f"{linked.procedure_id}@{version}",),
+        memory_policy={"read_private_workspace": True} if with_memory else {},
         capability_bindings=(
             {
                 "capability_id": card.id,
@@ -963,10 +1113,35 @@ async def _verify_resident_desktop_agent_procedure(tmp_path, monkeypatch, state)
             },
         ),
     )
+    activation_review = state in {"activation_record_current", "activation_record_changed"}
+    if activation_review:
+        definition = replace(definition, lifecycle_status=AgentLifecycle.APPROVED)
     AgentDefinitionStore().save(definition, actor_user_id=OWNER)
     set_agent_workspace_grant(OWNER, definition.workspace_scope, actor_user_id=OWNER, allowed=True)
     grant_permission(OWNER, "computer_control")
-    prompts = []
+    scope = {
+        "owner": OWNER,
+        "workspace": definition.workspace_scope,
+        "agent_id": definition.agent_id,
+        "actor_user_id": OWNER,
+    }
+    if with_memory:
+        LongTermMemory.replace_agent_context_entries(
+            **scope, entries=[_memory_entry("Inventory private note")]
+        )
+    return SimpleNamespace(
+        definition=definition,
+        card=card,
+        memory=memory,
+        linked=linked,
+        fingerprint=fingerprint,
+        scope=scope,
+    )
+
+
+def _procedure_model(monkeypatch, state, fixture, prompts):
+    memory, linked = fixture.memory, fixture.linked
+    fingerprint, scope = fixture.fingerprint, fixture.scope
 
     def generate(prompt, **_kwargs):
         prompts.append(prompt)
@@ -975,6 +1150,40 @@ async def _verify_resident_desktop_agent_procedure(tmp_path, monkeypatch, state)
     assistant = Assistant.__new__(Assistant)
     assistant._llm, manager = _local_model(generate, window=512)
     assert manager.warm("synthetic")
+    memory_changed = False
+    if state == "procedure_revalidated_before_dispatch":
+
+        def revalidate_during_model_setup(_seed):
+            refreshed = memory.revalidate(
+                linked.procedure_id,
+                requester_user_id=OWNER,
+                outcome=lifecycle_from_legacy_status("verified", action_id="fresh-linked"),
+                dependency_fingerprint=fingerprint,
+            )
+            assert refreshed.version == linked.version
+            assert refreshed != linked
+
+        manager.peek("synthetic").torch.manual_seed = revalidate_during_model_setup
+    if state == "memory_changed_during_procedure":
+        read_entries = ProceduralMemory.read_context_entries
+        model_ready = False
+
+        def mark_model_ready(_seed):
+            nonlocal model_ready
+            model_ready = True
+
+        def read_then_replace_note(self, **kwargs):
+            nonlocal memory_changed
+            records = read_entries(self, **kwargs)
+            if model_ready and records and not memory_changed:
+                LongTermMemory.replace_agent_context_entries(
+                    **scope, entries=[_memory_entry("Inventory revised note")]
+                )
+                memory_changed = True
+            return records
+
+        manager.peek("synthetic").torch.manual_seed = mark_model_ready
+        monkeypatch.setattr(ProceduralMemory, "read_context_entries", read_then_replace_note)
     assistant._settings = SimpleNamespace(llm_routing_mode="local_only")
     assistant._context_builder = ContextBuilder(
         assistant._settings,
@@ -984,6 +1193,146 @@ async def _verify_resident_desktop_agent_procedure(tmp_path, monkeypatch, state)
             "transformers", "synthetic", 512, 32, 4, 128, "test"
         ),
     )
+    return assistant, lambda: memory_changed
+
+
+def _activate_procedure_for_review(monkeypatch, state, fixture, assistant):
+    definition, linked = fixture.definition, fixture.linked
+    memory, fingerprint = fixture.memory, fixture.fingerprint
+    monkeypatch.setattr(
+        "rex.agents.policy.configured_agent_route",
+        lambda **_: ProviderRouteSelection("transformers", "synthetic"),
+    )
+    workspace_revision = read_agent_workspace_grant_revision(OWNER, definition.workspace_scope)
+    assert workspace_revision is not None
+    assert (
+        assistant.activate_confirmed_agent_draft(
+            owner=OWNER,
+            agent_id=definition.agent_id,
+            workspace_scope=definition.workspace_scope,
+            confirmed_activation=activation_review_digest(
+                definition_revision(definition), workspace_revision, (linked,)
+            ),
+            is_current_visit=lambda: True,
+        )
+        == "activated"
+    )
+    if state == "activation_record_changed":
+        refreshed = memory.revalidate(
+            linked.procedure_id,
+            requester_user_id=OWNER,
+            outcome=lifecycle_from_legacy_status("verified", action_id="activation-followup"),
+            dependency_fingerprint=fingerprint,
+        )
+        assert refreshed.version == linked.version and refreshed != linked
+        return workspace_revision, refreshed
+    return workspace_revision, linked
+
+
+def _revoke_during_procedure(monkeypatch, state, memory, linked):
+    if state == "permission_revoked":
+        finish = AgentRunStore.finish
+
+        def finish_then_revoke(self, *args, **kwargs):
+            result = finish(self, *args, **kwargs)
+            revoke_permission(OWNER, "computer_control")
+            return result
+
+        monkeypatch.setattr(AgentRunStore, "finish", finish_then_revoke)
+    if state == "procedure_revoked_during_result_authorization":
+        from rex.permissions import get_permissions
+
+        finish = AgentRunStore.finish
+        settled = False
+        result_permission_reads = 0
+
+        def mark_settled(self, *args, **kwargs):
+            nonlocal settled
+            result = finish(self, *args, **kwargs)
+            settled = True
+            return result
+
+        def read_permissions_then_revoke(owner):
+            nonlocal result_permission_reads
+            permissions = get_permissions(owner)
+            if settled:
+                result_permission_reads += 1
+                if result_permission_reads == 2:
+                    memory.revoke(linked.procedure_id, requester_user_id=OWNER)
+            return permissions
+
+        monkeypatch.setattr(AgentRunStore, "finish", mark_settled)
+        monkeypatch.setattr("rex.permissions.get_permissions", read_permissions_then_revoke)
+    if state == "permission_revoked_during_readback":
+        read_entries = ProceduralMemory.read_context_entries
+        reads = 0
+
+        def read_then_revoke(self, **kwargs):
+            nonlocal reads
+            records = read_entries(self, **kwargs)
+            reads += 1
+            if reads == 2:
+                revoke_permission(OWNER, "computer_control")
+            return records
+
+        monkeypatch.setattr(ProceduralMemory, "read_context_entries", read_then_revoke)
+
+
+def _assert_procedure_prompt(state, prompts, card):
+    (prompt,) = prompts
+    assert ('"Inventory tally"' in prompt) == (
+        state
+        in {
+            "current",
+            "activation_record_current",
+            "permission_revoked",
+            "procedure_revoked_during_result_authorization",
+            "memory_current",
+        }
+    )
+    assert ("Inventory private note" in prompt) == (state == "memory_current")
+    assert "Inventory unrelated" not in prompt
+    assert "Inventory forged" not in prompt
+    assert "outside the prompt" not in prompt
+    assert card.id not in prompt
+
+
+async def _verify_procedure_dispatch(state, invoke, prompts, definition, memory_changed):
+    if state in {"permission_revoked", "procedure_revoked_during_result_authorization"}:
+        with pytest.raises(AgentResultWithheld):
+            await invoke()
+    elif state in {"memory_changed_during_procedure", "procedure_revalidated_before_dispatch"}:
+        with pytest.raises(TurnCancelledError, match="agent_authority_changed"):
+            await invoke()
+        if state == "memory_changed_during_procedure":
+            assert memory_changed()
+        assert not prompts
+        return False
+    else:
+        run, output = await invoke()
+        assert run.status is AgentRunStatus.COMPLETED
+        assert output == "I can help you brainstorm."
+        runs = AgentRunStore()
+        try:
+            assert not runs.action_ids(
+                run.run_id, actor_user_id=OWNER, workspace_scope=definition.workspace_scope
+            )
+        finally:
+            runs.close()
+    return True
+
+
+async def _verify_resident_desktop_agent_procedure(tmp_path, monkeypatch, state):
+    monkeypatch.setenv("ASKREX_USERS_DATA_DIR", str(tmp_path / "users"))
+    monkeypatch.setattr("rex.permissions._get_db_path", lambda: tmp_path / "policy.db")
+    fixture = _seed_desktop_procedure(monkeypatch, state)
+    definition = fixture.definition
+    prompts = []
+    assistant, memory_changed = _procedure_model(monkeypatch, state, fixture, prompts)
+    if state in {"activation_record_current", "activation_record_changed"}:
+        workspace_revision, refreshed = _activate_procedure_for_review(
+            monkeypatch, state, fixture, assistant
+        )
     visit_open = True
     opened_procedures = []
     if state == "visit_retired_before_open":
@@ -1002,15 +1351,7 @@ async def _verify_resident_desktop_agent_procedure(tmp_path, monkeypatch, state)
 
         monkeypatch.setattr(ProceduralMemory, "_require_store_path", staticmethod(retire_visit))
         monkeypatch.setattr(Path, "open", observe_open)
-    if state == "permission_revoked":
-        finish = AgentRunStore.finish
-
-        def finish_then_revoke(self, *args, **kwargs):
-            result = finish(self, *args, **kwargs)
-            revoke_permission(OWNER, "computer_control")
-            return result
-
-        monkeypatch.setattr(AgentRunStore, "finish", finish_then_revoke)
+    _revoke_during_procedure(monkeypatch, state, fixture.memory, fixture.linked)
 
     async def invoke():
         return await assistant.invoke_desktop_agent(
@@ -1028,26 +1369,35 @@ async def _verify_resident_desktop_agent_procedure(tmp_path, monkeypatch, state)
         assert not opened_procedures
         assert not prompts
         return
-    if state == "permission_revoked":
-        with pytest.raises(AgentResultWithheld):
-            await invoke()
-    else:
-        run, output = await invoke()
-        assert run.status is AgentRunStatus.COMPLETED
-        assert output == "I can help you brainstorm."
-        runs = AgentRunStore()
-        try:
-            assert not runs.action_ids(
-                run.run_id, actor_user_id=OWNER, workspace_scope=definition.workspace_scope
+    if not await _verify_procedure_dispatch(state, invoke, prompts, definition, memory_changed):
+        return
+    _assert_procedure_prompt(state, prompts, fixture.card)
+    if state == "activation_record_changed":
+        definitions = AgentDefinitionStore()
+        active = definitions.get(OWNER, definition.agent_id, actor_user_id=OWNER)
+        assert active is not None
+        paused = definitions.restrict_definition(
+            active,
+            actor_user_id=OWNER,
+            confirmed_revision=definition_revision(active),
+            target_status=AgentLifecycle.PAUSED,
+            authorize=lambda: True,
+        )
+        assert (
+            assistant.activate_confirmed_agent_draft(
+                owner=OWNER,
+                agent_id=definition.agent_id,
+                workspace_scope=definition.workspace_scope,
+                confirmed_activation=activation_review_digest(
+                    definition_revision(paused), workspace_revision, (refreshed,)
+                ),
+                is_current_visit=lambda: True,
             )
-        finally:
-            runs.close()
-    (prompt,) = prompts
-    assert ('"Inventory tally"' in prompt) == (state in {"current", "permission_revoked"})
-    assert "Inventory unrelated" not in prompt
-    assert "Inventory forged" not in prompt
-    assert "outside the prompt" not in prompt
-    assert card.id not in prompt
+            == "activated"
+        )
+        run, _ = await invoke()
+        assert run.status is AgentRunStatus.COMPLETED
+        assert len(prompts) == 2 and '"Inventory tally"' in prompts[1]
 
 
 @pytest.mark.parametrize(

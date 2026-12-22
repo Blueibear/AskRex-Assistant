@@ -587,12 +587,13 @@ JobDefinition = ScheduledJob
 
 
 def task_schedule_statuses(
-    owner: str, jobs: Sequence[ScheduledJob]
+    owner: str, jobs: Sequence[ScheduledJob], *, now: datetime | None = None
 ) -> Iterator[tuple[ScheduledJob, bool]]:
-    """Project owned schedule rows against current consent and reviewed drafts."""
+    """Project owned schedule rows without settling or dispatching occurrences."""
     from rex.proactivity.unattended import UnattendedAuthority
     from rex.workflow import Workflow
 
+    now = now if now is not None else _utc_now()
     consent = None
     for job in jobs:
         if job.owner_user_id != owner:
@@ -607,7 +608,10 @@ def task_schedule_statuses(
                 if consent is None:
                     consent = UnattendedAuthority().scheduled_light_consent_deadlines(owner)
                 expiry = consent.get((registration.grant_id, binding.digest()))
-                enabled = expiry is not None and job.next_run < expiry
+                next_run = job.next_run
+                if now - next_run >= _LIGHT_OCCURRENCE_WINDOW:
+                    next_run = binding.next_after(now)
+                enabled = expiry is not None and next_run < expiry
                 if enabled:
                     try:
                         Workflow.load_approved_single_step(
@@ -615,6 +619,8 @@ def task_schedule_statuses(
                         )
                     except ValueError:
                         enabled = False
+                if enabled and next_run != job.next_run:
+                    job = replace(job, next_run=next_run)
         yield job, enabled
 
 

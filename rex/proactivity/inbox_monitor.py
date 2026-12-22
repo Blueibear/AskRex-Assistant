@@ -9,7 +9,7 @@ from concurrent.futures import CancelledError
 from functools import partial
 from typing import TypeVar
 
-from rex.agents.lifecycle import AgentLifecycle
+from rex.agents.policy import supports_agent_execution_policy
 from rex.agents.run import (
     INBOX_AGENT_SOURCE,
     AgentOccurrenceClaimed,
@@ -17,7 +17,7 @@ from rex.agents.run import (
     MonitorOccurrence,
 )
 from rex.agents.runtime import AgentRuntime
-from rex.agents.store import AgentDefinitionStore, definition_revision
+from rex.agents.store import AgentDefinitionStore, AgentDraftConflictError
 from rex.email_accounts import DEFAULT_PROFILE, EmailAccountResolver
 from rex.email_service import EmailService, get_email_service
 from rex.runtime.cancellation import TurnCancelledError
@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 _POLL_INTERVAL_SECONDS = 60
 T = TypeVar("T")
 InboxAgentRun = Callable[
-    [str, InboxAgentApproval, str, MonitorOccurrence, Callable[[], bool]], bool
+    [str, InboxAgentApproval, str, MonitorOccurrence, Callable[[], bool], str], bool
 ]
 
 
@@ -48,7 +48,7 @@ def install_resident_inbox_monitor(
     definitions: AgentDefinitionStore,
     authority: UnattendedAuthority,
     *,
-    read_workspaces: Callable[[str], frozenset[str]],
+    read_workspace_revision: Callable[[str, str], str | None],
     is_stopping: Callable[[], bool],
 ) -> None:
     """Register one resident callback while preserving persisted pause and progress."""
@@ -89,7 +89,7 @@ def install_resident_inbox_monitor(
                         authority,
                         definitions,
                         runs,
-                        read_workspaces=read_workspaces,
+                        read_workspace_revision=read_workspace_revision,
                         registration_generation=generation,
                         registration_is_current=current,
                         run_agent=partial(_run_agent, core_loop, runtime),
@@ -110,7 +110,7 @@ def poll_owner_inbox(
     definitions: AgentDefinitionStore,
     runs: AgentRunStore,
     *,
-    read_workspaces: Callable[[str], frozenset[str]],
+    read_workspace_revision: Callable[[str, str], str | None],
     registration_generation: str,
     registration_is_current: Callable[[], bool],
     run_agent: InboxAgentRun,
@@ -130,7 +130,14 @@ def poll_owner_inbox(
         return (
             registration_is_current()
             and authority.inbox_agent_approval(owner, mailbox_key) == approval
+            and registration_is_current()
         )
+
+    if not approval_is_current():
+        return
+    workspace_revision = read_workspace_revision(owner, target.workspace_scope)
+    if workspace_revision is None:
+        return
 
     def source_is_current() -> bool:
         return (
@@ -140,27 +147,23 @@ def poll_owner_inbox(
             and approval_is_current()
         )
 
-    def require_access() -> None:
-        if not (
+    def access_current() -> bool:
+        return (
             source_is_current()
-            and target.workspace_scope in read_workspaces(owner)
+            and read_workspace_revision(owner, target.workspace_scope) == workspace_revision
             and source_is_current()
-        ):
-            raise PermissionError("Inbox agent access changed")
+        )
 
     def require_target() -> None:
-        require_access()
-        definition = definitions.get(
-            owner, target.agent_id, actor_user_id=owner, require_current_access=require_access
+        definition = definitions.require_active_revision(
+            target.agent_id,
+            actor_user_id=owner,
+            workspace_scope=target.workspace_scope,
+            expected_revision=target.definition_digest,
+            authorize=access_current,
         )
-        if (
-            definition is None
-            or definition.lifecycle_status is not AgentLifecycle.ACTIVE
-            or definition.workspace_scope != target.workspace_scope
-            or definition_revision(definition) != target.definition_digest
-        ):
-            raise PermissionError("Inbox agent definition changed")
-        require_access()
+        if not supports_agent_execution_policy(definition):
+            raise PermissionError("Inbox agent execution policy is unsupported")
 
     def may_read(user: str, account_id: str) -> bool:
         if (user, account_id) != (owner, account):
@@ -196,17 +199,24 @@ def poll_owner_inbox(
                 or poll.position.mailbox.generation_key != previous.mailbox.generation_key
             ):
                 return
-            runs.reconcile_interrupted(actor_user_id=owner)
+            runs.reconcile_interrupted(
+                actor_user_id=owner,
+                workspace_scope=target.workspace_scope,
+                require_current=require_target,
+            )
             started = False
             for key in poll.notice_keys:
                 require_target()
                 occurrence = MonitorOccurrence(INBOX_AGENT_SOURCE, key, previous.observed_from)
                 if runs.has_monitor_occurrence(
-                    occurrence, actor_user_id=owner, workspace_scope=target.workspace_scope
+                    occurrence,
+                    actor_user_id=owner,
+                    workspace_scope=target.workspace_scope,
+                    require_current=require_target,
                 ):
                     continue
                 if started or not run_agent(
-                    owner, approval, mailbox_key, occurrence, source_is_current
+                    owner, approval, mailbox_key, occurrence, source_is_current, workspace_revision
                 ):
                     # Keep the cursor until remaining observations have been settled.
                     return
@@ -218,7 +228,7 @@ def poll_owner_inbox(
             expected=previous,
             require_current=require_target,
         )
-    except PermissionError:
+    except (AgentDraftConflictError, PermissionError):
         return
 
 
@@ -230,6 +240,7 @@ def _run_agent(
     mailbox_key: str,
     occurrence: MonitorOccurrence,
     source_is_current: Callable[[], bool],
+    workspace_revision: str,
 ) -> bool:
     context = TurnContext.create(
         user_id=owner,
@@ -246,6 +257,7 @@ def _run_agent(
         mailbox_key=mailbox_key,
         occurrence=occurrence,
         source_is_current=source_is_current,
+        expected_workspace_revision=workspace_revision,
     )
     try:
         future = asyncio.run_coroutine_threadsafe(work, core_loop)
@@ -253,12 +265,19 @@ def _run_agent(
         work.close()
         return False
     try:
-        future.result(timeout=35)
-    except AgentOccurrenceClaimed:
-        return True
+        # Observe completion without raising a timeout reported by the worker.
+        future.exception(timeout=35)
     except TimeoutError:
+        context.cancellation.cancel("inbox_monitor_timeout")
         future.cancel()
         return False
+    except CancelledError:
+        return False
+
+    try:
+        future.result()
+    except AgentOccurrenceClaimed:
+        return True
     except (PermissionError, TurnCancelledError, CancelledError):
         return False
     return True

@@ -49,6 +49,16 @@ describe('background listening status', () => {
     expect(projectBackgroundListeningStatus(health(), 110).state).toBe('offline')
   })
 
+  it.each(['voice_start_timeout', 'voice_heartbeat_timeout'])(
+    'keeps %s distinct from an unavailable Core',
+    (detailCode) => {
+      expect(projectBackgroundListeningStatus(health('failed', detailCode), 102)).toEqual({
+        state: 'degraded',
+        detailCode,
+      })
+    },
+  )
+
   it('reads only bounded health metadata from the runtime state file', () => {
     mockReadFileSync.mockReturnValue(JSON.stringify(health('paused', 'listening_paused')))
     expect(readBackgroundListeningStatus(102).state).toBe('paused')

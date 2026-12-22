@@ -996,3 +996,15 @@ class TestSupervisorReviewRegressions:
 
         with pytest.raises(ValueError, match="dimensions"):
             service.set_avatar("alice", output.getvalue(), "image/png")
+
+
+def test_profile_avatar_excludes_tiff_before_decoding(service: UserProfileService) -> None:
+    import io
+
+    from PIL import Image
+
+    upload = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(upload, format="TIFF")
+    with pytest.raises(ValueError, match="not a valid image"):
+        service.set_avatar("alice", upload.getvalue(), "image/jpeg")
+    assert not service.get_profile("alice").avatar_present

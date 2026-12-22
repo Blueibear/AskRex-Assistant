@@ -540,6 +540,13 @@ def install_scheduled_light_callback(
                 # Reopening the saved review can outlast the grant or occurrence.
                 require_current_authority(for_dispatch=for_dispatch)
                 _require_home_control(context)
+                # Connection and permission reads can outlast the grant or occurrence.
+                if (
+                    not authority.recheck(ticket).allowed
+                    or not scheduler.light_occurrence_is_current(job, for_dispatch=for_dispatch)
+                    or is_stopping()
+                ):
+                    raise PermissionError("Scheduled light authority is no longer current")
                 _check_deadline(context)
                 return step
 

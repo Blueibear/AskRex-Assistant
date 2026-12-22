@@ -59,7 +59,8 @@
     "node-gyp": {
       "undici": "^6.29.0"
     },
-    "tar": "8.0.5"
+    "tar": "8.0.5",
+    "plist": "5.0.1"
   },
   "build": {
     "appId": "com.askrex.app",

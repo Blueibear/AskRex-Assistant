@@ -61,7 +61,7 @@ def cmd_remember(args: argparse.Namespace) -> int:
             value = fact_text
         assert key is not None and value is not None
         try:
-            store(user, key, value)
+            store(user, key, value, source="cli")
         except UserFactsUnreadableError:
             print(_UNREADABLE_MSG)
             return 1

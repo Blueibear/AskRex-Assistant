@@ -122,7 +122,9 @@ def test_agent_read_rechecks_pairing_after_post_commit_authorization(tmp_path, m
     assert result is not None and (result.status, result.value) == ("cancelled", None)
 
 
-def test_agent_read_uses_the_current_desktop_visit_and_exact_run_and_grant(client, tmp_path):
+def test_agent_read_uses_the_current_desktop_visit_and_exact_run_and_grant(
+    client, tmp_path, monkeypatch
+):
     import asyncio
     from dataclasses import replace
 
@@ -130,6 +132,7 @@ def test_agent_read_uses_the_current_desktop_visit_and_exact_run_and_grant(clien
     from rex.agents.runtime import AgentRuntime
     from rex.agents.store import AgentDefinitionStore
     from rex.capabilities.registry import get_capability_registry
+    from rex.mobile_api import device_capabilities
     from rex.mobile_api.device_capabilities import SCOPE, create_agent_request, take_agent_result
     from rex.runtime.turn_engine import TurnEngine
     from tests.test_agent_run import _context, _definition
@@ -176,6 +179,20 @@ def test_agent_read_uses_the_current_desktop_visit_and_exact_run_and_grant(clien
             return
         with pytest.raises(DeviceCapabilityError, match="Request not found"):
             create(other)
+
+        check_binding = device_capabilities._active_binding
+
+        def revoke_after_pairing_check(conn, target, now):
+            check_binding(conn, target, now)
+            permissions.clear()
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(device_capabilities, "_active_binding", revoke_after_pairing_check)
+            with pytest.raises(DeviceCapabilityError, match="Request not found"):
+                create()
+        permissions.add(SCOPE)
+        assert phone.get(LIST, headers=headers).get_json()["requests"] == []
+
         request_id = create()
         assert read() is None
         [item] = phone.get(LIST, headers=headers).get_json()["requests"]

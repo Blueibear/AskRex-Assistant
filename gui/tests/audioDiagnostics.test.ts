@@ -12,7 +12,7 @@ describe('voice audio diagnostics', () => {
     expect(bridge).toContain('diagnostic_callback=emit_audio_diagnostic')
     expect(bridge).toContain('"error": user_message')
     expect(handler).toContain("broadcastVoiceEvent('rex:voiceError', { error })")
-    expect(handler).toContain('context.failStartup(error)')
+    expect(handler).toContain("context.failStartup(error, event.code === 'wake_detector_inference_failed')")
     expect(preload).toContain("ipcRenderer.on('rex:voiceError'")
     expect(page).toContain('role="alert"')
     expect(page).toContain('subtext={error}')

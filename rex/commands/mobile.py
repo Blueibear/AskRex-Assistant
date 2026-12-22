@@ -14,32 +14,66 @@ Heavy imports (Flask, the mobile package) happen inside the handlers so
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from flask import Flask
+
+    from rex.config import MobileApiConfig
+    from rex.mobile_api.tls import TlsMaterial
 
 
-def cmd_mobile_api(args: argparse.Namespace) -> int:
-    """Run the mobile API gateway.
+def _check_gateway_runtime() -> int:
+    """Check the dedicated gateway's import surface without building an app."""
+    for module_name, exports in (
+        ("flask", ("Flask",)),
+        ("flask_cors", ("CORS",)),
+        ("flask_limiter", ("Limiter", "RequestLimit")),
+        ("flask_limiter.util", ("get_remote_address",)),
+        ("flask_sock", ("Sock",)),
+        ("simple_websocket", ("Server",)),
+        ("rex.mobile_api.app", ("create_mobile_app",)),
+    ):
+        try:
+            module = import_module(module_name)
+            for name in exports:
+                getattr(module, name)
+        except (ImportError, AttributeError, OSError):
+            print(f"Mobile gateway runtime check failed at {module_name}.")
+            print(
+                "Use the separate gateway Python environment, with its full dependencies installed."
+            )
+            return 1
+    print("Mobile gateway imports passed. Gateway startup, TLS, and pairing were not checked.")
+    return 0
 
-    Any non-loopback bind requires usable TLS (S7): ``create_mobile_app``
-    fails closed with ``MobileTlsConfigurationError`` before a socket is ever
-    opened if TLS material cannot be provisioned. Loopback binds stay plain
-    HTTP for local development unless ``mobile_api.require_tls`` opts in.
-    """
-    from rex.config import load_config
-    from rex.mobile_api.app import create_mobile_app
-    from rex.mobile_api.auth import MobileAuthConfigurationError
-    from rex.mobile_api.tls import MobileTlsConfigurationError, host_is_loopback
 
-    settings = load_config()
-    config = settings.mobile_api
+def _gateway_launch_allowed(args: argparse.Namespace, managed: bool) -> bool:
+    from rex.credentials import legacy_plaintext_fallback_enabled
 
+    # Reject unsafe launches before loading configuration or the gateway stack.
+    if managed and any(
+        getattr(args, name, None) is not None
+        for name in ("host", "port", "advertised_host", "advertised_port")
+    ):
+        print("Error: use the shared mobile_api configuration for a managed gateway.")
+        return False
+    if managed and legacy_plaintext_fallback_enabled():
+        print("Error: the managed gateway requires vault-only credentials.")
+        return False
+    return True
+
+
+def _gateway_config(args: argparse.Namespace, config: MobileApiConfig) -> MobileApiConfig | None:
     # Precedence: explicit CLI flags > typed mobile_api config > safe defaults
     # (the typed config already carries the safe localhost defaults).
     host = args.host if args.host is not None else config.host
     port = args.port if args.port is not None else config.port
     if not 1 <= port <= 65535:
         print(f"Error: invalid port {port}; must be between 1 and 65535.")
-        return 1
-    effective = config.model_copy(
+        return None
+    return config.model_copy(
         update={
             "host": host,
             "port": port,
@@ -56,24 +90,11 @@ def cmd_mobile_api(args: argparse.Namespace) -> int:
         }
     )
 
-    try:
-        app = create_mobile_app(config=effective)
-    except MobileAuthConfigurationError as exc:
-        print(f"Error: {exc}")
-        return 1
-    except MobileTlsConfigurationError as exc:
-        print(f"Error: {exc}")
-        if not host_is_loopback(host):
-            print(
-                "  Non-loopback binds require usable TLS and cannot start "
-                "without it. Bind to 127.0.0.1/localhost for local "
-                "development, or resolve the TLS provisioning error above "
-                "(see docs/mobile/MOBILE_API_SETUP_WINDOWS.md)."
-            )
-        return 1
 
-    tls_material = app.extensions.get("mobile_api_tls")
-    scheme = "https" if tls_material else "http"
+def _print_gateway_status(
+    app: Flask, effective: MobileApiConfig, tls_material: TlsMaterial | None, scheme: str
+) -> None:
+    host, port = effective.host, effective.port
     print("AskRex mobile API gateway")
     print(f"  Bind:       {host}:{port}")
     services = app.extensions.get("mobile_api_services")
@@ -93,9 +114,74 @@ def cmd_mobile_api(args: argparse.Namespace) -> int:
         print("  TLS: disabled (loopback development bind)")
     print("  Press Ctrl+C to stop.")
 
+
+def cmd_mobile_api(args: argparse.Namespace) -> int:
+    """Run the mobile API gateway.
+
+    Any non-loopback bind requires usable TLS (S7): ``create_mobile_app``
+    fails closed with ``MobileTlsConfigurationError`` before a socket is ever
+    opened if TLS material cannot be provisioned. Loopback binds stay plain
+    HTTP for local development unless ``mobile_api.require_tls`` opts in.
+    """
+    if getattr(args, "check_runtime", False):
+        return _check_gateway_runtime()
+
+    managed = getattr(args, "managed", False)
+    if not _gateway_launch_allowed(args, managed):
+        return 1
+
+    from rex.config import load_config
+    from rex.mobile_api.app import create_mobile_app
+    from rex.mobile_api.auth import MobileAuthConfigurationError
+    from rex.mobile_api.tls import (
+        MobileTlsConfigurationError,
+        host_is_loopback,
+        validate_managed_gateway,
+    )
+
+    settings = load_config()
+    config = settings.mobile_api
+
+    effective = _gateway_config(args, config)
+    if effective is None:
+        return 1
+    host, port = effective.host, effective.port
+
+    try:
+        if managed:
+            validate_managed_gateway(effective)
+        app = create_mobile_app(config=effective)
+    except MobileAuthConfigurationError as exc:
+        print(f"Error: {exc}")
+        return 1
+    except MobileTlsConfigurationError as exc:
+        print(f"Error: {exc}")
+        if not host_is_loopback(host):
+            print(
+                "  Non-loopback binds require usable TLS and cannot start "
+                "without it. Bind to 127.0.0.1/localhost for local "
+                "development, or resolve the TLS provisioning error above "
+                "(see docs/mobile/MOBILE_API_SETUP_WINDOWS.md)."
+            )
+        return 1
+
+    tls_material = app.extensions.get("mobile_api_tls")
+    scheme = "https" if tls_material else "http"
+    try:
+        ssl_context = tls_material.build_ssl_context() if tls_material is not None else None
+    except MobileTlsConfigurationError as exc:
+        print(f"Error: {exc}")
+        return 1
+    if managed and ssl_context is None:
+        print("Error: the managed gateway requires TLS.")
+        return 1
+    _print_gateway_status(app, effective, tls_material, scheme)
+
     run_kwargs: dict = {"host": host, "port": port}
-    if tls_material is not None:
-        run_kwargs["ssl_context"] = tls_material.build_ssl_context()
+    if ssl_context is not None:
+        run_kwargs["ssl_context"] = ssl_context
+    if managed:
+        run_kwargs.update(debug=False, load_dotenv=False, use_reloader=False)
     app.run(**run_kwargs)
     return 0
 
@@ -184,6 +270,16 @@ def register(subparsers: argparse._SubParsersAction) -> None:
             "Requires vault entry REX_JWT_SECRET (at least 32 characters)."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    api_parser.add_argument(
+        "--check-runtime",
+        action="store_true",
+        help="Check gateway imports without starting the server",
+    )
+    api_parser.add_argument(
+        "--managed",
+        action="store_true",
+        help="Run an owner-enabled private gateway using the shared config and TLS",
     )
     api_parser.add_argument(
         "--host",

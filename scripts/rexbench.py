@@ -931,7 +931,7 @@ def run_memory_retrieval(iterations: int) -> dict:
     with (
         tempfile.TemporaryDirectory(prefix="rexbench-memory-") as directory,
         patch("rex.memory._DATA_DIR", Path(directory) / "memory"),
-        patch("rex.user_facts.recall_all", return_value={}),
+        patch("rex.user_facts.recall_records", return_value={}),
         patch.object(ContextBuilder, "_load_user_profile_context", return_value=None),
         ThreadPoolExecutor(max_workers=2) as executor,
     ):

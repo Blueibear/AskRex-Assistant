@@ -44,6 +44,7 @@ const BRIDGE_REGISTRY: Record<string, string> = {
   rex_email_bridge: 'rex_email_bridge.py',
   rex_sms_bridge: 'rex_sms_bridge.py',
   rex_setup_bridge: 'rex_setup_bridge.py',
+  rex_local_model_discovery_bridge: 'rex_local_model_discovery_bridge.py',
   rex_credential_vault_bridge: 'rex_credential_vault_bridge.py',
   rex_pairing_bridge: 'rex_pairing_bridge.py',
   rex_profile_bridge: 'rex_profile_bridge.py',
@@ -89,30 +90,44 @@ export function resolveRuntimeRoot(): string {
   return app.isPackaged ? app.getPath('userData') : join(app.getAppPath(), '..')
 }
 
+const windowsBridgeEnv = new Set([
+  'APPDATA', 'LOCALAPPDATA', 'USERPROFILE', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP',
+  // The current desktop and mobile speech paths still resolve FFmpeg by name.
+  'PATH', 'PATHEXT'
+])
+const posixBridgeEnv = new Set(['HOME', 'TMPDIR', 'XDG_RUNTIME_DIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'PATH'])
+
+function packagedBridgeEnvironment(artifactSmoke: boolean): NodeJS.ProcessEnv {
+  const windows = process.platform === 'win32'
+  const allowed = windows ? windowsBridgeEnv : posixBridgeEnv
+  const env: NodeJS.ProcessEnv = { PYTHONNOUSERSITE: '1' }
+  for (const key of Object.keys(process.env)) {
+    const canonicalKey = windows ? key.toUpperCase() : key
+    if (allowed.has(canonicalKey)) {
+      env[canonicalKey] ??= process.env[canonicalKey] ?? process.env[key]
+    }
+  }
+  if (
+    artifactSmoke &&
+    process.env.ASKREX_ARTIFACT_SMOKE === '1' &&
+    process.env.ASKREX_ARTIFACT_SMOKE_RUNTIME_ROOT
+  ) {
+    env.ASKREX_ARTIFACT_SMOKE = '1'
+  }
+  return env
+}
+
 /**
  * Return the canonical CWD and path environment for every Python bridge.
  * This prevents config, profiles, data, and memory from being created beneath
  * whichever bridge directory happened to launch the process.
  */
-export function bridgeSpawnOptions(): { cwd: string; env: NodeJS.ProcessEnv } {
+export function bridgeSpawnOptions(purpose?: 'artifact-smoke-chat'): { cwd: string; env: NodeJS.ProcessEnv } {
   const runtimeRoot = resolveRuntimeRoot()
-  const env = { ...process.env }
-  if (app.isPackaged) {
-    // Packaged production must not inherit an operator shell's legacy
-    // plaintext credential escape hatch. Every managed Python child is
-    // vault-only even when the parent environment contains the flag.
-    delete env.REX_ALLOW_PLAINTEXT_CREDENTIAL_FALLBACK
-    // The managed runtime must not resolve Python modules or its prefix from
-    // an operator shell.  Doing so can load user-controlled code ahead of the
-    // packaged application, or make the child use incompatible libraries.
-    delete env.PYTHONPATH
-    delete env.PYTHONHOME
-    env.PYTHONNOUSERSITE = '1'
-  }
   return {
     cwd: runtimeRoot,
     env: {
-      ...env,
+      ...(app.isPackaged ? packagedBridgeEnvironment(purpose === 'artifact-smoke-chat') : process.env),
       ASKREX_PACKAGED: app.isPackaged ? '1' : '0',
       ASKREX_RUNTIME_DIR: runtimeRoot,
       ASKREX_CONFIG_PATH: join(runtimeRoot, 'config', 'rex_config.json'),
@@ -130,12 +145,16 @@ export function bridgeSpawnOptions(): { cwd: string; env: NodeJS.ProcessEnv } {
 // Python executable resolution
 // ---------------------------------------------------------------------------
 
+function managedPythonPath(executable: 'python.exe' | 'pythonw.exe'): string {
+  return join(process.resourcesPath, 'python', executable)
+}
+
 /** Return managed Python in packages; development may use the repo venv or PATH. */
 export function resolvePythonCommand(): string {
   if (app.isPackaged) {
-    const managedPython = join(process.resourcesPath, 'python', 'python.exe')
+    const managedPython = managedPythonPath('python.exe')
     if (!existsSync(managedPython)) {
-      throw new Error(`AskRex managed Python runtime is missing: ${managedPython}`)
+      throw new Error('AskRex managed Python runtime is missing. Reinstall AskRex to restore it.')
     }
     return managedPython
   }
@@ -146,9 +165,9 @@ export function resolvePythonCommand(): string {
 /** Return windowless managed Python for detached background-runtime launches. */
 export function resolvePythonwCommand(): string {
   if (app.isPackaged) {
-    const managedPythonw = join(process.resourcesPath, 'python', 'pythonw.exe')
+    const managedPythonw = managedPythonPath('pythonw.exe')
     if (!existsSync(managedPythonw)) {
-      throw new Error(`AskRex managed Python windowless runtime is missing: ${managedPythonw}`)
+      throw new Error('AskRex managed Python windowless runtime is missing. Reinstall AskRex to restore it.')
     }
     return managedPythonw
   }
@@ -160,34 +179,13 @@ export function resolvePythonwCommand(): string {
 // Startup validation
 // ---------------------------------------------------------------------------
 
-/**
- * Validate that all registered bridge scripts exist on disk.
- * Call once at app launch (inside `app.whenReady()`).
- * Logs an error for each missing script so the developer knows exactly
- * which bridge is absent and where it should be.
- */
-export function validateBridges(): void {
-  // Log the bridge base directory so it can be inspected in packaged app logs.
-  const bridgeBase = app.isPackaged
-    ? join(process.resourcesPath, 'bridge')
-    : join(app.getAppPath(), '..', 'bridge')
-  console.log(`[bridgeResolver] Bridge base path: ${bridgeBase} (isPackaged=${app.isPackaged})`)
-
-  let allPresent = true
-  for (const [name, filename] of Object.entries(BRIDGE_REGISTRY)) {
-    const resolvedPath = resolveBridgePath(filename)
-    if (!existsSync(resolvedPath)) {
-      console.error(
-        `[bridgeResolver] Missing bridge script "${name}": expected at ${resolvedPath}`
-      )
-      allPresent = false
-    }
-  }
-  if (allPresent) {
-    console.log('[bridgeResolver] All bridge scripts validated successfully.')
-  }
-  if (app.isPackaged) {
-    resolvePythonCommand()
-    console.log('[bridgeResolver] Managed Python runtime validated successfully.')
+/** Check desktop startup files and return only registered names and status. */
+export function validateBridges(): { missingScripts: string[]; managedPythonMissing: boolean } {
+  const missingScripts = Object.entries(BRIDGE_REGISTRY)
+    .filter(([, filename]) => !existsSync(resolveBridgePath(filename)))
+    .map(([name]) => name)
+  return {
+    missingScripts,
+    managedPythonMissing: app.isPackaged && !existsSync(managedPythonPath('python.exe'))
   }
 }

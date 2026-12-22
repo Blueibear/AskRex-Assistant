@@ -77,3 +77,35 @@ it('binds consent to the authenticated owner and retires delivery on navigation'
   child.emit('close', 0)
   await expect(pending).resolves.toMatchObject({ ok: false })
 })
+
+it('delivers a memory review only to the focused visit that requested it', async () => {
+  const { contents, frame, window, write } = windowFixture()
+  const review = handlers.get('rex:reviewDreamingConflicts')!
+  const current = { sender: contents, senderFrame: frame }
+  await expect(write(current, 'review_dreaming_conflicts', {})).resolves.toMatchObject({ ok: false })
+  await expect(review({ ...current, senderFrame: { ...frame } })).resolves.toMatchObject({ ok: false })
+  window.isFocused.mockReturnValue(false)
+  await expect(review(current)).resolves.toMatchObject({ ok: false })
+  expect(spawn).not.toHaveBeenCalled()
+  window.isFocused.mockReturnValue(true)
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(), stdin: { write: vi.fn(), end: vi.fn() }
+  })
+  spawn.mockReturnValue(child)
+  const result = { ok: true, dreaming_review: { status: 'ready', conflicts: [], complete: true } }
+  const finish = (): void => {
+    child.stdout.emit('data', Buffer.from(JSON.stringify(result)))
+    child.emit('close', 0)
+  }
+  const retired = review(current, { user: 'bob' })
+  expect(JSON.parse(child.stdin.write.mock.calls[0][0])).toMatchObject({
+    command: 'review_dreaming_conflicts', user: 'alice', data_scope: 'private',
+    selection_epoch: 'current-selection'
+  })
+  window.emit('blur')
+  finish()
+  await expect(retired).resolves.toMatchObject({ ok: false })
+  const active = review(current)
+  finish()
+  await expect(active).resolves.toEqual(result)
+})

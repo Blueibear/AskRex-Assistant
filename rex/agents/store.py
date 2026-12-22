@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime
+from fnmatch import fnmatch
 from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from rex.file_transactions import (
     atomic_write_text,
@@ -22,6 +25,12 @@ from rex.runtime_paths import users_data_dir as canonical_users_data_dir
 from .definition import AgentDefinition, AgentDefinitionValidationError, _require_identifier
 from .lifecycle import AgentLifecycle, transition
 
+if TYPE_CHECKING:
+    from rex.procedural_memory import ProcedureRecord
+
+
+ACTIVE_PROCEDURE_REVIEW = "active_procedure_review"
+
 
 def _encode_definition(definition: AgentDefinition) -> str:
     return definition.to_json() + "\n"
@@ -30,6 +39,51 @@ def _encode_definition(definition: AgentDefinition) -> str:
 def definition_revision(definition: AgentDefinition) -> str:
     """Return a digest of the complete canonical record for an owner editor."""
     return sha256(_encode_definition(definition).encode("utf-8")).hexdigest()
+
+
+def activation_review_digest(
+    revision: str, workspace_revision: str, procedures: tuple[ProcedureRecord, ...] = ()
+) -> str:
+    """Bind confirmation to the definition, workspace grant and exact linked records."""
+    if not procedures:
+        evidence = f"rex.agent.activation/1:{revision}:{workspace_revision}"
+        return sha256(evidence.encode("utf-8")).hexdigest()
+    return _procedure_review_digest(
+        "rex.agent.activation/2", revision, workspace_revision, procedures
+    )
+
+
+def approval_review_digest(
+    revision: str, workspace_revision: str, procedures: tuple[ProcedureRecord, ...]
+) -> str:
+    """Bind Approve or Reapprove to the exact reviewed private records."""
+    return _procedure_review_digest(
+        "rex.agent.approval/1", revision, workspace_revision, procedures
+    )
+
+
+def _procedure_review_digest(
+    domain: str, revision: str, workspace_revision: str, procedures: tuple[ProcedureRecord, ...]
+) -> str:
+    evidence = json.dumps(
+        [domain, revision, workspace_revision, [record.model_dump_json() for record in procedures]],
+        separators=(",", ":"),
+    )
+    return sha256(evidence.encode("utf-8")).hexdigest()
+
+
+def procedure_context_revision(procedures: tuple[ProcedureRecord, ...]) -> str:
+    """Identify the exact linked context records reviewed for an active definition."""
+    evidence = json.dumps(
+        ["rex.agent.procedure-context/1", [record.model_dump_json() for record in procedures]],
+        separators=(",", ":"),
+    )
+    return sha256(evidence.encode("utf-8")).hexdigest()
+
+
+def _file_revision(path: Path) -> tuple[int, int, int, int, int]:
+    stat = path.stat(follow_symlinks=False)
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 class AgentStoreCorruptRecordError(ValueError):
@@ -217,12 +271,17 @@ class AgentDefinitionStore:
         expected_status: AgentLifecycle,
         target_status: AgentLifecycle,
         new_approval: bool = False,
+        reviewed_procedure_revision: str | None = None,
     ) -> AgentDefinition:
         if draft.lifecycle_status is not expected_status:
             raise AgentDraftConflictError("agent draft lifecycle changed")
+        provenance = draft.provenance
+        if reviewed_procedure_revision is not None:
+            provenance = {**provenance, ACTIVE_PROCEDURE_REVIEW: reviewed_procedure_revision}
         return self._save(
             replace(
                 draft,
+                provenance=provenance,
                 lifecycle_status=transition(
                     draft.lifecycle_status, target_status, new_approval=new_approval
                 ),
@@ -243,6 +302,7 @@ class AgentDefinitionStore:
         confirmed_revision: str,
         authorize: Callable[[], bool],
         ready_to_activate: Callable[[AgentDefinition], bool],
+        reviewed_procedures: tuple[ProcedureRecord, ...] = (),
     ) -> AgentDefinition:
         """Activate or resume the exact revision confirmed by trusted Core ingress."""
         source = draft.lifecycle_status
@@ -257,6 +317,9 @@ class AgentDefinitionStore:
             references_resolve=ready_to_activate,
             expected_status=source,
             target_status=AgentLifecycle.ACTIVE,
+            reviewed_procedure_revision=(
+                procedure_context_revision(reviewed_procedures) if reviewed_procedures else None
+            ),
         )
 
     def restrict_definition(
@@ -383,6 +446,53 @@ class AgentDefinitionStore:
         except OSError:
             raise AgentStoreCorruptRecordError("agent draft could not be checked") from None
 
+    def require_active_revision(
+        self,
+        agent_id: str,
+        *,
+        actor_user_id: str,
+        workspace_scope: str,
+        expected_revision: str,
+        authorize: Callable[[], bool],
+        revision_of: Callable[[AgentDefinition], str] = definition_revision,
+    ) -> AgentDefinition:
+        """Return the active definition after checking the exact monitor binding."""
+        owner = validate_user_id(actor_user_id)
+        path = self.path_for(owner, agent_id)
+
+        def require_access() -> None:
+            if not authorize():
+                raise AgentDraftConflictError("agent monitor access changed")
+
+        require_access()
+        self._check_path(path)
+        # Consent writes can check the definition while holding their own lock.
+        # Recheck the atomic file identity after authorization without nesting locks.
+        try:
+            before = _file_revision(path)
+            current = self.get(
+                owner,
+                agent_id,
+                actor_user_id=owner,
+                require_current_access=require_access,
+            )
+            if (
+                current is None
+                or current.lifecycle_status is not AgentLifecycle.ACTIVE
+                or current.workspace_scope != workspace_scope
+                or revision_of(current) != expected_revision
+                or _file_revision(path) != before
+            ):
+                raise AgentDraftConflictError("agent monitor definition changed")
+            self._check_path(path)
+        except FileNotFoundError:
+            raise AgentDraftConflictError("agent monitor definition changed") from None
+        except OSError:
+            raise AgentStoreCorruptRecordError(
+                "agent monitor definition could not be checked"
+            ) from None
+        return current
+
     def _save(
         self,
         definition: AgentDefinition,
@@ -485,6 +595,8 @@ class AgentDefinitionStore:
             definition = AgentDefinition.from_dict(payload)
         except FileNotFoundError:
             self._check_path(path)
+            if require_current_access is not None:
+                require_current_access()
             return None
         except (
             OSError,
@@ -493,7 +605,11 @@ class AgentDefinitionStore:
             AgentDefinitionValidationError,
             TypeError,
         ) as exc:
+            if require_current_access is not None:
+                require_current_access()
             raise AgentStoreCorruptRecordError("agent definition record is unreadable") from exc
+        if require_current_access is not None:
+            require_current_access()
         if definition.owner_user_id != owner or definition.agent_id != agent_id:
             raise AgentStoreCorruptRecordError("agent definition record has invalid ownership")
         return definition
@@ -510,8 +626,24 @@ class AgentDefinitionStore:
         self._check_path(directory)
         if require_current_access is not None:
             require_current_access()
-        paths = sorted(directory.glob("*.json"))
+        paths: list[Path] = []
+        try:
+            entries = os.scandir(directory)
+        except FileNotFoundError:
+            pass
+        else:
+            with entries as stream:
+                if require_current_access is not None:
+                    require_current_access()
+                for entry in stream:
+                    if require_current_access is not None:
+                        require_current_access()
+                    if fnmatch(entry.name, "*.json"):
+                        paths.append(directory / entry.name)
         self._check_path(directory)
+        if require_current_access is not None:
+            require_current_access()
+        paths.sort()
         definitions: list[AgentDefinition] = []
         for path in paths:
             try:

@@ -3,7 +3,7 @@
 This module provides the `rex doctor` command functionality, checking:
 - Python version compatibility
 - Configuration file presence and readability
-- Required environment variables
+- Credential vault availability and legacy fallback status
 - External dependencies (binaries on PATH)
 - Basic security checks
 
@@ -24,6 +24,7 @@ from enum import Enum
 from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
+from typing import Literal
 
 from rex.audio.speaker_discovery import get_speaker_discovery
 from rex.compat.python_compat import (
@@ -43,6 +44,19 @@ class Status(Enum):
     INFO = "info"
 
 
+class AudioCheckState(Enum):
+    """What a non-recording audio inventory check established."""
+
+    INVENTORY_ONLY = "inventory_only"
+    NOT_TESTED = "not_tested"
+    DEVICE_MISSING = "device_missing"
+    DEFAULT_UNAVAILABLE = "default_unavailable"
+    SELECTION_UNAVAILABLE = "selection_unavailable"
+    DEPENDENCY_MISSING = "dependency_missing"
+    ACCESS_DENIED = "access_denied"
+    QUERY_FAILED = "query_failed"
+
+
 @dataclass
 class CheckResult:
     """Result of a single diagnostic check."""
@@ -52,6 +66,7 @@ class CheckResult:
     message: str
     details: str = ""
     release_blocking: bool = False
+    audio_state: AudioCheckState | None = None
 
 
 @dataclass
@@ -200,6 +215,8 @@ def check_config_file(root: Path | None) -> CheckResult:
 
 def check_env_file(root: Path | None) -> CheckResult:
     """Check for presence of .env file."""
+    from rex.credentials import legacy_plaintext_fallback_enabled
+
     if root is None:
         return CheckResult(
             name="Environment File",
@@ -208,21 +225,19 @@ def check_env_file(root: Path | None) -> CheckResult:
         )
 
     env_path = root / ".env"
-    example_path = root / ".env.example"
-
     if not env_path.exists():
-        if example_path.exists():
+        if not legacy_plaintext_fallback_enabled():
             return CheckResult(
                 name="Environment File",
-                status=Status.WARNING,
-                message=".env not found (example exists)",
-                details=f"Copy {example_path} to {env_path} and add your API keys.",
+                status=Status.INFO,
+                message=".env is optional with vault-only credentials",
             )
+        example_available = (root / ".env.example").exists()
         return CheckResult(
             name="Environment File",
             status=Status.WARNING,
-            message=".env file not found",
-            details="Create a .env file with your API keys. See .env.example for template.",
+            message=".env not found (example exists)" if example_available else ".env not found",
+            details="Legacy fallback is enabled. Save credentials in the OS-backed vault.",
         )
 
     return CheckResult(
@@ -261,7 +276,16 @@ def check_credential_vault_backend() -> CheckResult:
 
 
 def check_environment_variables() -> CheckResult:
-    """Check for legacy plaintext API-key environment variables."""
+    """Report legacy plaintext API-key environment variables when enabled."""
+    from rex.credentials import legacy_plaintext_fallback_enabled
+
+    if not legacy_plaintext_fallback_enabled():
+        return CheckResult(
+            name="Legacy API Key Environment",
+            status=Status.INFO,
+            message="Plaintext credential fallback is disabled",
+        )
+
     # List of common API key environment variables
     # We don't hardcode specific key names, just check common patterns
     api_key_patterns = [
@@ -498,86 +522,133 @@ def check_gpu_availability() -> CheckResult:
 
 def check_audio_input_device() -> CheckResult:
     """Check if an audio input device (microphone) is available."""
-    if os.getenv("ASKREX_DEVELOPER_CONTAINER", "").strip().lower() in {"1", "true", "yes", "on"}:
-        return CheckResult(
-            name="Audio Input",
-            status=Status.INFO,
-            message="Developer-only Docker image: host audio input is outside the supported container contract",
-        )
-    try:
-        import sounddevice as sd
-
-        devices = sd.query_devices()
-        input_devices = [d for d in devices if d["max_input_channels"] > 0]
-        if not input_devices:
-            return CheckResult(
-                name="Audio Input",
-                status=Status.ERROR,
-                message="No audio input devices detected",
-                details="Connect a microphone and check system audio settings.",
-            )
-        default = sd.query_devices(kind="input")
-        available_names = ", ".join(str(device["name"]) for device in input_devices)
-        return CheckResult(
-            name="Audio Input",
-            status=Status.OK,
-            message=f"Input device found: {default['name']} (available: {available_names})",
-        )
-    except ImportError:
-        return CheckResult(
-            name="Audio Input",
-            status=Status.ERROR,
-            message="sounddevice not installed",
-            details="Run 'pip install sounddevice' or 'pip install .[full]' to enable audio input.",
-        )
-    except Exception as e:
-        return CheckResult(
-            name="Audio Input",
-            status=Status.ERROR,
-            message=f"Audio input check failed: {e}",
-            details="Ensure a microphone is connected and audio drivers are installed.",
-        )
+    return _check_audio_device("input")
 
 
 def check_audio_output_device() -> CheckResult:
     """Check if an audio output device (speaker/headphones) is available."""
+    return _check_audio_device("output")
+
+
+def _check_audio_device(direction: Literal["input", "output"]) -> CheckResult:
+    is_input = direction == "input"
+    name = f"Audio {direction.title()}"
+    device = "microphone" if is_input else "speaker"
+    channels = f"max_{direction}_channels"
+    select_device = (
+        "Select a default microphone in system sound settings."
+        if is_input
+        else "Select a default output in system sound settings."
+    )
+    access_recovery = (
+        "Check your system microphone access and the selected microphone."
+        if is_input
+        else "Check your system output and the selected speakers or headphones."
+    )
+
     if os.getenv("ASKREX_DEVELOPER_CONTAINER", "").strip().lower() in {"1", "true", "yes", "on"}:
         return CheckResult(
-            name="Audio Output",
+            name=name,
             status=Status.INFO,
-            message="Developer-only Docker image: host audio output is outside the supported container contract",
+            message=f"Developer-only Docker image: host audio {direction} is outside the supported container contract",
+            audio_state=AudioCheckState.NOT_TESTED,
         )
+    from rex.config_manager import read_config_snapshot
+
+    try:
+        config = read_config_snapshot()
+        audio_settings = (config or {}).get("audio", {})
+        if not isinstance(audio_settings, dict):
+            raise ValueError("Invalid audio settings")
+        saved_index = audio_settings.get(f"{direction}_device_index")
+    except (OSError, ValueError, RecursionError):
+        return CheckResult(
+            name=name,
+            status=Status.ERROR,
+            message=f"Could not read the saved {device} selection",
+            details="Reopen AskRex and check Settings > Voice.",
+            audio_state=AudioCheckState.QUERY_FAILED,
+        )
+
     try:
         import sounddevice as sd
 
-        devices = sd.query_devices()
-        output_devices = [d for d in devices if d["max_output_channels"] > 0]
-        if not output_devices:
+        inventory = sd.query_devices()
+        devices = [item for item in inventory if item[channels] > 0]
+        if not devices:
             return CheckResult(
-                name="Audio Output",
+                name=name,
                 status=Status.ERROR,
-                message="No audio output devices detected",
-                details="Connect speakers or headphones and check system audio settings.",
+                message=f"No audio {direction} devices detected",
+                details=f"Connect a {device} and check system audio settings.",
+                audio_state=AudioCheckState.DEVICE_MISSING,
             )
-        default = sd.query_devices(kind="output")
+
+        if saved_index is None:
+            default_index = sd.default.device[0 if is_input else 1]
+            selected = sd.query_devices(kind=direction) if default_index != -1 else None
+            if selected is None or selected[channels] <= 0:
+                return CheckResult(
+                    name=name,
+                    status=Status.ERROR,
+                    message=f"No default audio {direction} device is available",
+                    details=select_device,
+                    audio_state=AudioCheckState.DEFAULT_UNAVAILABLE,
+                )
+            message = f"{direction.title()} device found: {selected['name']}"
+        else:
+            selected = (
+                inventory[saved_index]
+                if type(saved_index) is int and 0 <= saved_index < len(inventory)
+                else None
+            )
+            if selected is None or selected[channels] <= 0:
+                return CheckResult(
+                    name=name,
+                    status=Status.ERROR,
+                    message=f"The saved {device} selection is unavailable",
+                    details=f"Reconnect the {device} or select an available device in Settings > Voice.",
+                    audio_state=AudioCheckState.SELECTION_UNAVAILABLE,
+                )
+            message = f"Saved {device} found: {selected['name']}"
+
+        if is_input:
+            available_names = ", ".join(str(item["name"]) for item in devices)
+            message += f" (available: {available_names})"
+        test = "Microphone capture" if is_input else "Speaker playback"
         return CheckResult(
-            name="Audio Output",
+            name=name,
             status=Status.OK,
-            message=f"Output device found: {default['name']}",
+            message=f"{message}. {test} has not been tested.",
+            audio_state=AudioCheckState.INVENTORY_ONLY,
         )
     except ImportError:
         return CheckResult(
-            name="Audio Output",
+            name=name,
             status=Status.ERROR,
             message="sounddevice not installed",
-            details="Run 'pip install sounddevice' or 'pip install .[full]' to enable audio output.",
+            details=(
+                "Repair the AskRex installation to restore the audio runtime."
+                if os.getenv("ASKREX_PACKAGED") == "1"
+                else f"Run 'pip install sounddevice' or 'pip install .[full]' to enable audio {direction}."
+            ),
+            audio_state=AudioCheckState.DEPENDENCY_MISSING,
         )
-    except Exception as e:
+    except PermissionError:
         return CheckResult(
-            name="Audio Output",
+            name=name,
             status=Status.ERROR,
-            message=f"Audio output check failed: {e}",
-            details="Ensure speakers or headphones are connected and audio drivers are installed.",
+            message=f"Access denied while checking audio {direction} devices",
+            details=access_recovery,
+            audio_state=AudioCheckState.ACCESS_DENIED,
+        )
+    except Exception:
+        return CheckResult(
+            name=name,
+            status=Status.ERROR,
+            message=f"Could not check audio {direction} devices",
+            details=f"{access_recovery} Check the audio drivers, then run Doctor again.",
+            audio_state=AudioCheckState.QUERY_FAILED,
         )
 
 
@@ -974,8 +1045,29 @@ def check_xtts_transformers_compat() -> CheckResult:
         )
 
 
+def _check_wakeword_file(path: Path, label: str, missing_guidance: str) -> CheckResult | None:
+    try:
+        if path.is_file():
+            return None
+    except OSError:
+        return CheckResult(
+            name="Wake Word Config",
+            status=Status.ERROR,
+            message=f"{label} file could not be accessed",
+            details="Check file permissions or choose an accessible file in Voice settings.",
+        )
+    return CheckResult(
+        name="Wake Word Config",
+        status=Status.ERROR,
+        message=f"{label} file not found",
+        details=missing_guidance,
+    )
+
+
 def check_wakeword_config() -> CheckResult:
-    """Check wake word configuration: keyword presence and model file existence."""
+    """Check wake word configuration and custom asset loading without opening the mic."""
+    from .assistant_errors import WakeWordAssetAccessError
+
     try:
         from .config import load_config
         from .wakeword.utils import (
@@ -985,16 +1077,24 @@ def check_wakeword_config() -> CheckResult:
         )
 
         config = load_config(reload=True)
-    except Exception as exc:
+    except Exception:
         return CheckResult(
             name="Wake Word Config",
             status=Status.WARNING,
-            message=f"Could not load config: {exc}",
+            message="Could not check wake word configuration",
+            details="Check Voice settings and the installed wake word dependencies.",
         )
 
-    keyword = (getattr(config, "wakeword", "hey_rex") or "").strip()
-    raw_backend = getattr(config, "wakeword_backend", "openwakeword")
-    backend = raw_backend.strip() if isinstance(raw_backend, str) else "openwakeword"
+    if config.voice is None:
+        return CheckResult(
+            name="Wake Word Config",
+            status=Status.WARNING,
+            message="Wake word configuration is unavailable",
+            details="Check Voice settings before testing the wake word.",
+        )
+
+    keyword = (config.wakeword_keyword or config.voice.wakeword_model or "").strip()
+    backend = config.voice.wakeword_backend.strip().lower()
     if not keyword:
         return CheckResult(
             name="Wake Word Config",
@@ -1005,21 +1105,19 @@ def check_wakeword_config() -> CheckResult:
 
     explicit_model_path = getattr(config, "wakeword_model_path", None)
     if isinstance(explicit_model_path, str) and explicit_model_path.strip():
-        resolved_model = Path(explicit_model_path)
-        if not resolved_model.is_file():
-            return CheckResult(
-                name="Wake Word Config",
-                status=Status.ERROR,
-                message=f"Wake word model file not found: {resolved_model}",
-                details="Set wakeword.model_path to an existing custom ONNX file.",
-            )
+        failure = _check_wakeword_file(
+            Path(explicit_model_path),
+            "Wake word model",
+            "Set wakeword.model_path to an existing custom ONNX file.",
+        )
+        if failure is not None:
+            return failure
         if backend != "custom_onnx":
             return CheckResult(
                 name="Wake Word Config",
                 status=Status.OK,
-                message=(
-                    f"backend={backend}, keyword='{keyword}', " f"model='{resolved_model.name}'"
-                ),
+                message="Configured wake word model file present",
+                details="The model and microphone were not tested.",
             )
 
     if backend == "custom_onnx":
@@ -1027,33 +1125,40 @@ def check_wakeword_config() -> CheckResult:
             keyword,
             explicit_model_path,
         )
-        if not resolved.is_file():
-            return CheckResult(
-                name="Wake Word Config",
-                status=Status.ERROR,
-                message=f"Wake word model file not found: {resolved}",
-                details=("Set wakeword.model_path or place a custom ONNX file at " f"{resolved}."),
-            )
+        failure = _check_wakeword_file(
+            resolved,
+            "Custom ONNX wake word model",
+            "Choose an existing ONNX model file in Voice settings.",
+        )
+        if failure is not None:
+            return failure
         try:
-            _, selection = load_wakeword_model_with_metadata(
+            load_wakeword_model_with_metadata(
                 keyword=keyword,
                 model_path=str(resolved),
                 backend="custom_onnx",
                 fallback_to_builtin=False,
-                fallback_keyword=getattr(config, "wakeword_fallback_keyword", "hey jarvis"),
+                fallback_keyword=config.voice.wakeword_fallback_keyword,
             )
-        except Exception as exc:
+        except WakeWordAssetAccessError:
             return CheckResult(
                 name="Wake Word Config",
                 status=Status.ERROR,
-                message=f"Wake word model failed validation: {resolved}",
-                details=str(exc),
+                message="Custom ONNX wake word model file could not be accessed",
+                details="Check file permissions or choose an accessible file in Voice settings.",
+            )
+        except Exception:
+            return CheckResult(
+                name="Wake Word Config",
+                status=Status.ERROR,
+                message="Custom ONNX wake word model failed validation",
+                details="Choose a valid ONNX model and check the wake word dependencies.",
             )
         return CheckResult(
             name="Wake Word Config",
             status=Status.OK,
-            message=f"backend=custom_onnx, phrase='{keyword}', model='{resolved.name}'",
-            details=f"Validated custom ONNX asset. Active backend: {selection.active_backend}.",
+            message="Custom ONNX wake word model loaded",
+            details="Microphone capture and wake detection were not tested.",
         )
 
     if backend == "custom_embedding":
@@ -1061,41 +1166,47 @@ def check_wakeword_config() -> CheckResult:
             keyword,
             getattr(config, "wakeword_embedding_path", None),
         )
-        if not resolved.is_file():
-            return CheckResult(
-                name="Wake Word Config",
-                status=Status.ERROR,
-                message=f"Wake word embedding file not found: {resolved}",
-                details=(
-                    "Set wakeword.embedding_path or place a trained embedding at " f"{resolved}."
-                ),
-            )
+        failure = _check_wakeword_file(
+            resolved,
+            "Custom wake word embedding",
+            "Select or train a wake word embedding in Voice settings.",
+        )
+        if failure is not None:
+            return failure
         try:
-            _, selection = load_wakeword_model_with_metadata(
+            load_wakeword_model_with_metadata(
                 keyword=keyword,
                 embedding_path=str(resolved),
                 backend="custom_embedding",
                 fallback_to_builtin=False,
-                fallback_keyword=getattr(config, "wakeword_fallback_keyword", "hey jarvis"),
+                fallback_keyword=config.voice.wakeword_fallback_keyword,
             )
-        except Exception as exc:
+        except WakeWordAssetAccessError:
             return CheckResult(
                 name="Wake Word Config",
                 status=Status.ERROR,
-                message=f"Wake word embedding failed validation: {resolved}",
-                details=str(exc),
+                message="Custom wake word embedding file could not be accessed",
+                details="Check file permissions or choose an accessible file in Voice settings.",
+            )
+        except Exception:
+            return CheckResult(
+                name="Wake Word Config",
+                status=Status.ERROR,
+                message="Custom wake word embedding failed validation",
+                details="Select or train a valid wake word embedding in Voice settings.",
             )
         return CheckResult(
             name="Wake Word Config",
             status=Status.OK,
-            message=f"backend=custom_embedding, phrase='{keyword}', embedding='{resolved.name}'",
-            details=f"Validated custom embedding asset. Active backend: {selection.active_backend}.",
+            message="Custom wake word embedding loaded",
+            details="Microphone capture and wake detection were not tested.",
         )
 
     return CheckResult(
         name="Wake Word Config",
         status=Status.OK,
-        message=f"backend=openwakeword, keyword='{keyword}'",
+        message="Built-in wake word configured",
+        details="Detector loading and microphone capture were not tested.",
     )
 
 

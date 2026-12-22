@@ -16,6 +16,7 @@ from email.parser import BytesHeaderParser
 from io import BytesIO, StringIO
 from operator import eq, ge, gt, le, lt, ne
 from pathlib import PurePosixPath
+from types import ModuleType
 from typing import Literal
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 from zlib import error as CompressionError
@@ -38,6 +39,10 @@ _MAX_WHEEL_MEMBERS = 1024
 _MAX_WHEEL_EXPANDED_BYTES = 8 * 1024 * 1024
 _MAX_WHEEL_SET_PATHS = 32_768
 _WHEEL_HASHES = {"sha256": hashlib.sha256, "sha384": hashlib.sha384, "sha512": hashlib.sha512}
+# The importer adds file and path metadata to an otherwise empty namespace module.
+_NAMESPACE_PACKAGE_ATTRIBUTES = frozenset(dir(ModuleType)).union(
+    vars(ModuleType("forge_review")), {"__file__", "__path__"}
+)
 _ENCODING_COOKIE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)", re.ASCII)
 _DISTRIBUTION = r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?"
 _VERSION = r"[0-9]+(?:\.[0-9]+)*"
@@ -84,6 +89,10 @@ class _WheelStartupHook(ValueError):
 
 class _UnsupportedWheelBinary(ValueError):
     """The pure Python review does not cover compiled or native artifacts."""
+
+
+class _InvalidWheelSource(Exception):
+    """A pinned pure Python wheel contains source outside the supported compiler check."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +184,7 @@ class ForgeDependencyArtifact:
         "python_incompatible",
         "wheel_tag_incompatible",
         "invalid_record",
+        "invalid_wheel_source",
         "unsafe_wheel_layout",
         "startup_hook",
         "unsupported_binary_member",
@@ -193,10 +203,12 @@ class ForgeDependencyReview:
     artifacts: tuple[ForgeDependencyArtifact, ...] = field(repr=False)
     python_version: str
     wheel_layout_status: WheelLayoutStatus = "unreviewed"
+    wheel_import_modules: frozenset[str] = field(default_factory=frozenset, repr=False)
+    wheel_namespace_packages: frozenset[str] = field(default_factory=frozenset, repr=False)
 
     @property
     def wheel_metadata_closed(self) -> bool:
-        """Whether all wheels satisfy the reviewed tags, pins, RECORD, and layout checks."""
+        """Whether all wheels pass static checks for tags, pins, RECORD, source, and layout."""
         return (
             self.manifest_status == "pinned_hashes"
             and self.wheel_layout_status == "compatible"
@@ -232,6 +244,20 @@ class ForgeSourceReview:
     stdlib_shadow_roots: tuple[str, ...] = field(default=(), repr=False)
     dependency_status: DependencyStatus = "manifest_absent"
     dependency_pins: tuple[ForgeDependencyPin, ...] = field(default=(), repr=False)
+    external_import_modules: tuple[str, ...] = field(default=(), repr=False)
+    missing_bundled_import_modules: tuple[str, ...] = field(default=(), repr=False)
+    external_from_import_members: tuple[tuple[str, str], ...] = field(default=(), repr=False)
+
+    def unmatched_wheel_imports(self, dependencies: ForgeDependencyReview) -> set[str]:
+        # Only namespaces lack an initializer that could define an ordinary attribute.
+        required = set(self.external_import_modules)
+        required.update(
+            f"{module}.{member}"
+            for module, member in self.external_from_import_members
+            if module in dependencies.wheel_namespace_packages
+            and member not in _NAMESPACE_PACKAGE_ATTRIBUTES
+        )
+        return required - dependencies.wheel_import_modules
 
 
 def _normalize_distribution(name: str) -> str:
@@ -242,6 +268,16 @@ def _python_module_path(path: str) -> str | None:
     stem, separator, suffix = path.rpartition(".")
     # Windows imports .pyw through the same source loader as .py.
     return stem if separator and suffix.casefold() in {"py", "pyw"} else None
+
+
+def _decode_review_source(source: bytes) -> str:
+    text = source.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    # Decode explicitly so a package-controlled codec never reaches Python's loader.
+    for line in text.split("\n", 2)[:2]:
+        cookie = _ENCODING_COOKIE.match(line)
+        if cookie and cookie[1].lower().replace("_", "-") not in {"utf-8", "utf8"}:
+            raise ValueError("Forge source review supports UTF-8 only")
+    return text
 
 
 def _is_python_startup_path(path: str, *, is_directory: bool = False) -> bool:
@@ -258,8 +294,31 @@ def _python_import_roots(paths: Iterable[str]) -> set[str]:
         if stem is not None:
             root = stem.split("/", 1)[0]
             if root.isidentifier():
-                roots.add(root.casefold())
+                roots.add(root)
     return roots
+
+
+def _python_import_modules(paths: Iterable[str]) -> set[str]:
+    modules = set()
+    for path in paths:
+        stem = _python_module_path(path)
+        if stem is None:
+            continue
+        parts = stem.split("/")
+        if all(part.isidentifier() for part in parts):
+            # Parent directories can be namespace packages without an __init__.py.
+            for depth in range(1, len(parts) + 1):
+                modules.add(".".join(parts[:depth]))
+    return modules
+
+
+def _python_namespace_packages(paths: Iterable[str], modules: set[str]) -> set[str]:
+    regular_packages = {
+        stem.removesuffix("/__init__").replace("/", ".")
+        for name in paths
+        if (stem := _python_module_path(name)) is not None and stem.endswith("/__init__")
+    }
+    return {module.rpartition(".")[0] for module in modules if "." in module} - regular_packages
 
 
 def _has_conflicting_imports(occupied: _InstallPaths) -> bool:
@@ -494,6 +553,16 @@ def _wheel_record_matches(
             actual = base64.urlsafe_b64encode(digest(data).digest()).rstrip(b"=").decode("ascii")
             if len(data) != item.file_size or expected != actual:
                 return False
+            if _python_module_path(name) is not None:
+                try:
+                    compile(
+                        _decode_review_source(data),
+                        "<forge wheel source>",
+                        "exec",
+                        dont_inherit=True,
+                    )
+                except (SyntaxError, ValueError, RecursionError):
+                    raise _InvalidWheelSource from None
     except (
         BadZipFile,
         CompressionError,
@@ -568,6 +637,8 @@ def _review_matched_wheel(
         return ForgeDependencyArtifact(*identity, "metadata_limit")
     except NotImplementedError:
         return ForgeDependencyArtifact(*identity, "unsupported_metadata")
+    except _InvalidWheelSource:
+        return ForgeDependencyArtifact(*identity, "invalid_wheel_source")
     except _UnsafeWheelLayout:
         return ForgeDependencyArtifact(*identity, "unsafe_wheel_layout")
     except _WheelStartupHook:
@@ -623,8 +694,9 @@ def check_dependency_artifacts(
     normalized distribution names. For matching wheels, check their
     declared unconditional requirements against the complete sealed pin set and
     any supported Requires-Python range and pure Python tags against this interpreter.
-    Confirm each archive's RECORD and check that the sealed wheels can share
-    a direct install root without overwriting files or aliasing imports, including
+    Confirm each archive's RECORD and compile its Python source without running it.
+    Check that the sealed wheels can share a direct install root without
+    overwriting files or aliasing imports, including
     standard library names. Check for names shared with the candidate's own source.
     If the caller supplies observed basenames, compare their distribution,
     release and expanded tags to the sealed wheel. This review supports pure
@@ -689,19 +761,111 @@ def check_dependency_artifacts(
                 layout_status = "layout_limit"
             else:
                 occupied.update(install_paths)
+    wheel_paths = tuple(path for path, is_dir in occupied.values() if not is_dir)
     if layout_status == "compatible":
         if not pins or any(item.metadata_status != "requirements_sealed" for item in results):
             layout_status = "unreviewed"
         elif _has_conflicting_imports(occupied):
             layout_status = "conflict"
         elif _candidate_has_conflicting_imports(candidate) or (
-            _python_import_roots(name for name, _ in candidate.files)
-            & _python_import_roots(path for path, (_, is_dir) in occupied.items() if not is_dir)
+            {root.casefold() for root in _python_import_roots(name for name, _ in candidate.files)}
+            & {root.casefold() for root in _python_import_roots(wheel_paths)}
         ):
             layout_status = "candidate_import_conflict"
-    return ForgeDependencyReview(
-        candidate.digest, manifest_status, tuple(results), python_version, layout_status
+    wheel_modules = _python_import_modules(wheel_paths) if layout_status == "compatible" else set()
+    wheel_namespaces = (
+        _python_namespace_packages(wheel_paths, wheel_modules) if wheel_modules else ()
     )
+    return ForgeDependencyReview(
+        candidate.digest,
+        manifest_status,
+        tuple(results),
+        python_version,
+        layout_status,
+        frozenset(wheel_modules),
+        frozenset(wheel_namespaces),
+    )
+
+
+@dataclass(slots=True)
+class _SourceImports:
+    modules: set[str] = field(default_factory=set)
+    members: set[tuple[str, str]] = field(default_factory=set)
+    missing: set[str] = field(default_factory=set)
+    invalid: list[str] = field(default_factory=list)
+
+    def collect(self, name: str, tree: ast.Module, bundled_modules: set[str]) -> None:
+        package_parts = name.split("/")[:-1]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                self.modules.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0:
+                    if node.module is None:
+                        continue
+                    module = node.module
+                    self.modules.add(module)
+                elif node.level > len(package_parts) or not all(
+                    part.isidentifier() for part in package_parts
+                ):
+                    relative = "." * node.level + (node.module or "")
+                    self.missing.add(f"{name}: {relative}")
+                    continue
+                else:
+                    # Resolve relative paths from the sealed source tree.
+                    target = package_parts[: len(package_parts) - node.level + 1]
+                    if node.module:
+                        target = [*target, node.module]
+                    module = ".".join(target)
+                    if module not in bundled_modules:
+                        self.missing.add(module)
+                self.members.update(
+                    (module, alias.name) for alias in node.names if alias.name != "*"
+                )
+
+
+def _scan_source_imports(
+    python_files: list[tuple[str, bytes]], bundled_modules: set[str]
+) -> _SourceImports:
+    namespace_packages = _python_namespace_packages(
+        (name for name, _ in python_files), bundled_modules
+    )
+    found = _SourceImports()
+    for name, source in python_files:
+        try:
+            tree = ast.parse(_decode_review_source(source), filename="<forge candidate>")
+            # The AST parser omits compiler checks such as scope and parameter rules.
+            compile(tree, "<forge candidate>", "exec", dont_inherit=True)
+        except (SyntaxError, ValueError, RecursionError):
+            found.invalid.append(name)
+            continue
+        found.collect(name, tree, bundled_modules)
+
+    for module, member in found.members:
+        child = f"{module}.{member}"
+        if (
+            module in namespace_packages
+            and member not in _NAMESPACE_PACKAGE_ATTRIBUTES
+            and child not in bundled_modules
+        ):
+            found.missing.add(child)
+    return found
+
+
+def _source_status(
+    candidate: ForgeCandidate, invalid: list[str], shadow_roots: frozenset[str]
+) -> SourceReviewStatus:
+    if invalid:
+        return "invalid_source"
+    if any(_is_python_startup_path(name) for name, _ in candidate.files):
+        return "startup_hook"
+    if any(_PYTHON_BINARY_SUFFIX.search(name.casefold()) for name, _ in candidate.files):
+        return "unsupported_binary_member"
+    if _candidate_has_conflicting_imports(candidate):
+        return "ambiguous_import_layout"
+    if shadow_roots:
+        return "stdlib_shadow"
+    return "parsed"
 
 
 def review_source(candidate: ForgeCandidate) -> ForgeSourceReview:
@@ -717,51 +881,44 @@ def review_source(candidate: ForgeCandidate) -> ForgeSourceReview:
             dependency_pins=pins,
         )
 
-    roots: set[str] = set()
-    invalid: list[str] = []
-    for name, source in python_files:
-        try:
-            text = source.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
-            # Decode explicitly so candidate-controlled codec names never reach Python's loader.
-            for line in text.split("\n", 2)[:2]:
-                cookie = _ENCODING_COOKIE.match(line)
-                if cookie and cookie[1].lower().replace("_", "-") not in {"utf-8", "utf8"}:
-                    raise ValueError("Forge source review supports UTF-8 only")
-            tree = ast.parse(text, filename="<forge candidate>")
-            # The AST parser omits compiler checks such as scope and parameter rules.
-            compile(tree, "<forge candidate>", "exec", dont_inherit=True)
-        except (SyntaxError, ValueError, RecursionError):
-            invalid.append(name)
-            continue
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                roots.update(alias.name.split(".", 1)[0] for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                roots.add(node.module.split(".", 1)[0])
+    bundled_modules = _python_import_modules(name for name, _ in python_files)
+    found = _scan_source_imports(python_files, bundled_modules)
 
     # Compare names without resolving or loading modules from the package or host.
+    roots = {name.partition(".")[0] for name in found.modules}
     bundled_roots = {name.rpartition(".")[0].split("/", 1)[0] for name, _ in python_files}
     standard_roots = sys.stdlib_module_names
+    external_roots = roots - standard_roots - bundled_roots
     shadow_roots = standard_roots & {root.casefold() for root in bundled_roots}
-    status: SourceReviewStatus = "parsed"
-    if invalid:
-        status = "invalid_source"
-    elif any(_is_python_startup_path(name) for name, _ in candidate.files):
-        status = "startup_hook"
-    elif any(_PYTHON_BINARY_SUFFIX.search(name.casefold()) for name, _ in candidate.files):
-        status = "unsupported_binary_member"
-    elif _candidate_has_conflicting_imports(candidate):
-        status = "ambiguous_import_layout"
-    elif shadow_roots:
-        status = "stdlib_shadow"
+    status = _source_status(candidate, found.invalid, shadow_roots)
     return ForgeSourceReview(
         candidate.digest,
         status,
         len(python_files),
         tuple(sorted(roots)),
-        tuple(invalid),
-        external_import_roots=tuple(sorted(roots - standard_roots - bundled_roots)),
+        tuple(found.invalid),
+        external_import_roots=tuple(sorted(external_roots)),
         stdlib_shadow_roots=tuple(sorted(shadow_roots)),
         dependency_status=dependency_status,
         dependency_pins=pins,
+        external_import_modules=tuple(
+            sorted(name for name in found.modules if name.partition(".")[0] in external_roots)
+        ),
+        missing_bundled_import_modules=tuple(
+            sorted(
+                found.missing
+                | {
+                    name
+                    for name in found.modules - bundled_modules
+                    if name.partition(".")[0] in bundled_roots
+                }
+            )
+        ),
+        external_from_import_members=tuple(
+            sorted(
+                (module, member)
+                for module, member in found.members
+                if module.partition(".")[0] in external_roots
+            )
+        ),
     )

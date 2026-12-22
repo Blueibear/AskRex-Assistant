@@ -46,11 +46,11 @@ def _sender() -> WebhookSender:
     )
 
 
-def _request(sender, *, when=NOW, signing_key=KEY):
+def _request(sender, *, when=NOW, signing_key=KEY, event_id=EVENT):
     timestamp = str(int(when.timestamp()))
     transcript = (
         f"askrex-agent-event/v1\nPOST\n{WEBHOOK_PATH}\n{sender.recipient_id}\n"
-        f"{sender.sender_id}\n{sender.key_id}\n{EVENT}\n{timestamp}\n"
+        f"{sender.sender_id}\n{sender.key_id}\n{event_id}\n{timestamp}\n"
         f"{hashlib.sha256(BODY).hexdigest()}\n"
     ).encode("ascii")
     return {
@@ -60,7 +60,7 @@ def _request(sender, *, when=NOW, signing_key=KEY):
         "headers": (
             ("X-Rex-Sender", sender.sender_id),
             ("X-Rex-Key", sender.key_id),
-            ("X-Rex-Event", EVENT),
+            ("X-Rex-Event", event_id),
             ("X-Rex-Time", timestamp),
             ("X-Rex-Signature", hmac.digest(signing_key, transcript, "sha256").hex()),
         ),

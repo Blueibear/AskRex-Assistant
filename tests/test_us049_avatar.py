@@ -140,6 +140,23 @@ def test_upload_avatar_no_file_field_rejected(flask_client) -> None:  # type: ig
     assert resp.status_code == 400
 
 
+def test_avatar_does_not_decode_tiff_labeled_as_png(flask_client, tmp_data_dir: Path) -> None:
+    from PIL import Image
+
+    token = _register_and_login(flask_client, "avatar-user")
+    upload = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(upload, format="TIFF")
+    upload.seek(0)
+    resp = flask_client.post(
+        "/api/user/avatar",
+        headers=_auth(token),
+        data={"file": (upload, "avatar.png", "image/png")},
+        content_type="multipart/form-data",
+    )
+    assert resp.status_code == 400
+    assert not list((tmp_data_dir / "avatars").glob("*.jpg"))
+
+
 def test_uploaded_avatar_is_256x256(flask_client, tmp_data_dir: Path) -> None:  # type: ignore[override]
     """Uploaded image must be resized to 256x256."""
     from PIL import Image

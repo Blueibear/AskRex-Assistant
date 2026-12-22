@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { AgentDraftLifecycle } from './AgentDraftLifecycle'
 import { AgentDraftReferences } from './AgentDraftReferences'
+import { DisabledMcpDrafts } from './AgentWorkspaceAccess'
 
 const hooks = vi.hoisted(() => {
   const values = new Map<number, unknown>()
@@ -10,7 +11,18 @@ const hooks = vi.hoisted(() => {
   function dependenciesChanged(previous: readonly unknown[] | undefined, next: readonly unknown[]): boolean {
     return !previous || previous.length !== next.length || next.some((value, index) => !Object.is(value, previous[index]))
   }
-  return { cursor: 0, values, effects, dependenciesChanged }
+  const state = { cursor: 0, values, effects, dependenciesChanged, scheduleEffect }
+  function scheduleEffect(effect: () => void | (() => void), deps: readonly unknown[]): void {
+    const index = state.cursor++
+    const previous = values.get(index) as { deps: readonly unknown[]; cleanup?: () => void } | undefined
+    if (!previous || dependenciesChanged(previous.deps, deps)) {
+      effects.push(() => {
+        previous?.cleanup?.()
+        values.set(index, { deps, cleanup: effect() })
+      })
+    }
+  }
+  return state
 })
 
 vi.mock('react', async (original) => ({
@@ -36,16 +48,8 @@ vi.mock('react', async (original) => ({
     hooks.values.set(index, { deps, value })
     return value
   },
-  useLayoutEffect(effect: () => void | (() => void), deps: readonly unknown[]) {
-    const index = hooks.cursor++
-    const previous = hooks.values.get(index) as { deps: readonly unknown[]; cleanup?: () => void } | undefined
-    if (!previous || hooks.dependenciesChanged(previous.deps, deps)) {
-      hooks.effects.push(() => {
-        previous?.cleanup?.()
-        hooks.values.set(index, { deps, cleanup: effect() })
-      })
-    }
-  }
+  useLayoutEffect: hooks.scheduleEffect,
+  useEffect: hooks.scheduleEffect
 }))
 
 beforeEach(() => {
@@ -84,6 +88,70 @@ function renderLifecycle(props: Parameters<typeof AgentDraftLifecycle>[0]): Reac
   return renderWithHooks(() => AgentDraftLifecycle(props))
 }
 
+it('withholds a catalog delivered after the Settings document loses focus', async () => {
+  const catalog = { status: 'ready', tools: ['private_tool'], resources: null, prompts: null, rejected: 0 }
+  let finishReview!: (value: typeof catalog) => void
+  const reviewMcpCatalog = vi.fn()
+    .mockImplementationOnce(() => new Promise(resolve => { finishReview = resolve }))
+    .mockResolvedValue(catalog)
+  const listMcpDrafts = vi.fn()
+    .mockResolvedValueOnce({ status: 'ready', visit: 1, drafts: [{ serverId: 'saved', transport: 'http' }] })
+    .mockResolvedValueOnce({ status: 'ready', visit: 2, drafts: [{ serverId: 'saved', transport: 'http' }] })
+  const cancelMcpDraftOperation = vi.fn().mockResolvedValue(undefined)
+  const windowFixture = Object.assign(new EventTarget(), { rex: { listMcpDrafts, reviewMcpCatalog, cancelMcpDraftOperation } })
+  const documentFixture = Object.assign(new EventTarget(), { hidden: false, hasFocus: vi.fn(() => true) })
+  vi.stubGlobal('React', React)
+  vi.stubGlobal('window', windowFixture)
+  vi.stubGlobal('document', documentFixture)
+  const render = () => renderWithHooks(() => DisabledMcpDrafts({ scope: 'project' }))
+  const inspect = () => find<{ onClick(): void }>(render(), element =>
+    element.type === 'button' && (element.props as Record<string, unknown>)['aria-label'] === 'Inspect catalog for saved')
+
+  render()
+  await Promise.resolve()
+  const earlierControl = inspect()
+  earlierControl.onClick()
+  expect(renderToStaticMarkup(render())).toContain('Reading catalog')
+  documentFixture.hasFocus.mockReturnValue(false)
+  finishReview(catalog)
+  await Promise.resolve()
+  await Promise.resolve()
+  expect(renderToStaticMarkup(render())).not.toContain('private_tool')
+
+  documentFixture.hasFocus.mockReturnValue(true)
+  windowFixture.dispatchEvent(new Event('focus'))
+  await Promise.resolve()
+  expect(cancelMcpDraftOperation).toHaveBeenCalledWith(listMcpDrafts.mock.calls[0][1])
+  earlierControl.onClick()
+  expect(reviewMcpCatalog).toHaveBeenCalledTimes(1)
+  inspect().onClick()
+  await vi.waitFor(() => expect(renderToStaticMarkup(render())).toContain('private_tool'))
+  expect(reviewMcpCatalog).toHaveBeenLastCalledWith('project', 'saved', 2, expect.any(Number))
+})
+
+it('cancels a pending MCP draft list when the Settings panel leaves its workspace', async () => {
+  let finishList!: (value: unknown) => void
+  const listMcpDrafts = vi.fn()
+    .mockImplementationOnce(() => new Promise(resolve => { finishList = resolve }))
+    .mockResolvedValueOnce({ status: 'ready', visit: 2, drafts: [] })
+  const cancelMcpDraftOperation = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { rex: { listMcpDrafts, cancelMcpDraftOperation } }))
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false, hasFocus: () => true }))
+  vi.stubGlobal('React', React)
+  const render = (scope: string) => renderWithHooks(() => DisabledMcpDrafts({ scope }))
+
+  render('first')
+  const oldRequestId = listMcpDrafts.mock.calls[0][1]
+  render('second')
+  expect(cancelMcpDraftOperation).toHaveBeenCalledExactlyOnceWith(oldRequestId)
+  expect(listMcpDrafts.mock.calls[1][1]).not.toBe(oldRequestId)
+  finishList({ status: 'ready', visit: 1, drafts: [{ serverId: 'old-draft', transport: 'http' }] })
+  await Promise.resolve()
+  const markup = renderToStaticMarkup(render('second'))
+  expect(markup).toContain('No disabled MCP drafts in this workspace.')
+  expect(markup).not.toContain('old-draft')
+})
+
 it('retires an unconfirmed creation form and refreshes the saved drafts without resubmitting', async () => {
   const createAgentDraft = vi.fn().mockResolvedValue({ status: 'unavailable' })
   const reload = vi.fn().mockResolvedValue(undefined)
@@ -112,6 +180,79 @@ it('retires an unconfirmed creation form and refreshes the saved drafts without 
   expect(renderToStaticMarkup(render())).toContain('Review new draft')
   form.onSubmit(event)
   expect(createAgentDraft).toHaveBeenCalledOnce()
+})
+
+it('opens native creation review with the current workspace and form values', () => {
+  const createAgentDraft = vi.fn(() => new Promise(() => {}))
+  vi.stubGlobal('React', React)
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { rex: { createAgentDraft } }))
+  const render = () => renderLifecycle({
+    agents: [], scopes: ['project', 'personal'], disabled: false, reload: async () => {}
+  })
+  const event = { preventDefault: vi.fn() }
+  const select = () => find<{ onChange(event: { target: { value: string } }): void }>(
+    render(), element => element.type === 'select'
+  )
+  const edit = (value: string) => ({ target: { value } })
+  const form = () => find<{ onSubmit(event: { preventDefault(): void }): void }>(
+    render(), element => element.type === 'form'
+  )
+  const inputWith = (value: string) => find<{ onChange(event: { target: { value: string } }): void }>(
+    render(), element => element.type === 'input' && (element.props as { value?: string }).value === value
+  )
+
+  find<{ onClick(): void }>(render(), element =>
+    element.type === 'button' && (element.props as { children?: ReactNode }).children === 'New agent draft').onClick()
+  select().onChange(edit('project'))
+  for (const value of ['Reading assistant', 'Summarize documents', 'Use short sentences']) {
+    inputWith('').onChange(edit(value))
+  }
+  const oldForm = form()
+  const purpose = inputWith('Summarize documents')
+  const instructions = inputWith('Use short sentences')
+  purpose.onChange(edit('Summarize reports'))
+  instructions.onChange(edit('Use short paragraphs'))
+  select().onChange(edit('personal'))
+
+  oldForm.onSubmit(event)
+  expect(createAgentDraft).not.toHaveBeenCalled()
+  form().onSubmit(event)
+  expect(createAgentDraft).toHaveBeenCalledExactlyOnceWith(
+    'personal', expect.any(String), 'Reading assistant', 'Summarize reports', 'Use short paragraphs'
+  )
+})
+
+it('reviews a draft rename only from the current name and Settings visit', () => {
+  const renameAgentDraft = vi.fn().mockResolvedValue({ status: 'cancelled' })
+  const reload = vi.fn().mockResolvedValue(undefined)
+  const windowFixture = Object.assign(new EventTarget(), { rex: { renameAgentDraft } })
+  vi.stubGlobal('React', React)
+  vi.stubGlobal('window', windowFixture)
+  const draft = { agentId: 'reader', scope: 'project', revision: 'r1', name: 'Reader', lifecycle: 'draft' as const }
+  const render = (): ReactElement | null => renderLifecycle({ agents: [draft], scopes: ['project'], disabled: false, reload })
+  const input = () => find<{ onChange(event: { target: { value: string } }): void }>(render(), element => element.type === 'input')
+  const form = () => find<{ onSubmit(event: { preventDefault(): void }): void }>(render(), element => element.type === 'form')
+  find<{ onChange(event: { target: { value: string } }): void }>(render(), element =>
+    element.type === 'select').onChange({ target: { value: draft.agentId } })
+
+  input().onChange({ target: { value: 'Earlier name' } })
+  const oldForm = form()
+  input().onChange({ target: { value: 'Current name' } })
+  const currentForm = form()
+  const event = { preventDefault: vi.fn() }
+  oldForm.onSubmit(event)
+  expect(renameAgentDraft).not.toHaveBeenCalled()
+
+  windowFixture.dispatchEvent(new Event('blur'))
+  currentForm.onSubmit(event)
+  form()
+  currentForm.onSubmit(event)
+  expect(renameAgentDraft).not.toHaveBeenCalled()
+
+  form().onSubmit(event)
+  expect(renameAgentDraft).toHaveBeenCalledExactlyOnceWith(
+    draft.agentId, draft.scope, draft.revision, expect.any(String), 'Current name'
+  )
 })
 
 it('requires a fresh private draft editor after an unconfirmed save', async () => {
@@ -569,4 +710,46 @@ it('retires the exact procedure entry on blur and submits only the current name'
   expect(addProcedure).toHaveBeenCalledExactlyOnceWith('Current procedure')
   removal().onClick()
   expect(removeProcedure).toHaveBeenCalledExactlyOnceWith('Current procedure')
+})
+
+it('keeps draft reference controls drawn during inspection retired after it finishes', async () => {
+  let finishRead!: (value: unknown) => void
+  const inspectAgentDraftReferences = vi.fn().mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve }))
+  const addProcedure = vi.fn()
+  const removeProcedure = vi.fn()
+  const desktop = Object.assign(new EventTarget(), { rex: { inspectAgentDraftReferences } })
+  vi.stubGlobal('React', React)
+  vi.stubGlobal('window', desktop)
+  const agent = { agentId: 'reader', scope: 'project', revision: 'r1', name: 'Reader', lifecycle: 'draft' } as const
+  function render(): ReactElement | null {
+    return renderWithHooks(() => AgentDraftReferences({ agent, disabled: false, addProcedure, removeProcedure,
+      removeCapability: vi.fn(), removeObsoleteProcedures: vi.fn(), clearAutomation: vi.fn(), clearPolicy: vi.fn() }))
+  }
+  function button(label: string): { disabled: boolean; onClick(): void } {
+    return find(render(), element => element.type === 'button'
+      && (element.props as { children?: ReactNode }).children === label)
+  }
+  function submit(): { onSubmit(event: { preventDefault(): void }): void } {
+    return find(render(), element => element.type === 'form')
+  }
+  const event = { preventDefault: vi.fn() }
+  find<{ onChange(event: { target: { value: string } }): void }>(render(), element => element.type === 'input')
+    .onChange({ target: { value: 'Current procedure' } })
+  button('Check draft references').onClick()
+  const pendingCheck = button('Check draft references')
+  const pendingRemoval = button('Review removing link')
+  const pendingSubmit = submit()
+  expect(pendingCheck.disabled).toBe(true)
+  expect(pendingRemoval.disabled).toBe(true)
+  finishRead(referenceReview)
+  await Promise.resolve()
+
+  pendingSubmit.onSubmit(event)
+  pendingRemoval.onClick()
+  pendingCheck.onClick()
+  expect(addProcedure).not.toHaveBeenCalled()
+  expect(removeProcedure).not.toHaveBeenCalled()
+  expect(inspectAgentDraftReferences).toHaveBeenCalledOnce()
+  submit().onSubmit(event)
+  expect(addProcedure).toHaveBeenCalledExactlyOnceWith('Current procedure')
 })

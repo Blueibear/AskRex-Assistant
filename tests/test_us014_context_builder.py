@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+from rex.user_facts import FactRecord
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -333,7 +335,7 @@ def _context_cache_versions():
     )
 
 
-def test_repeated_safe_build_reuses_one_private_artifact_load() -> None:
+def test_repeated_safe_build_reuses_private_artifacts_and_rechecks_facts() -> None:
     builder = _make_builder(user_id="default")
     request = _context_cache_request("alice")
 
@@ -346,7 +348,9 @@ def test_repeated_safe_build_reuses_one_private_artifact_load() -> None:
             builder, "_get_active_personality_prompt", return_value="[persona]"
         ) as personality,
         patch.object(builder, "_load_user_profile_context", return_value="[profile]") as profile,
-        patch.object(builder, "_get_user_facts", return_value={"city": "Dallas"}) as facts,
+        patch.object(
+            builder, "_get_user_facts", return_value={"city": FactRecord("Dallas")}
+        ) as facts,
         patch.object(type(builder), "build_system_context", return_value="[sys]"),
     ):
         first = builder.build("first", active_user_id="alice", cache_request=request)
@@ -354,11 +358,11 @@ def test_repeated_safe_build_reuses_one_private_artifact_load() -> None:
 
     assert personality.call_count == 1
     assert profile.call_count == 1
-    assert facts.call_count == 1
+    assert facts.call_count == 3  # initial artifact load, then one readback for each prompt
     assert first.user_facts == {"city": "Dallas"}
     assert second.user_facts == {"city": "Dallas"}
     assert first.user_facts is not second.user_facts
-    assert "[Remembered facts about alice: city=Dallas]" in first.prompt
+    assert 'Legacy entry (source and date unrecorded): {"city": "Dallas"}' in first.prompt
     assert first.messages[-1]["content"] == "first"
     assert second.messages[-1]["content"] == "second"
 
@@ -375,7 +379,7 @@ def test_cached_hit_matches_uncached_output_with_dynamic_context() -> None:
         return (
             patch.object(builder, "_get_active_personality_prompt", return_value="[persona]"),
             patch.object(builder, "_load_user_profile_context", return_value="[profile]"),
-            patch.object(builder, "_get_user_facts", return_value={"city": "Dallas"}),
+            patch.object(builder, "_get_user_facts", return_value={"city": FactRecord("Dallas")}),
         )
 
     with patch(

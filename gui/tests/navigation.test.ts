@@ -33,7 +33,8 @@ describe('primary navigation contract', () => {
   })
 
   it('preserves active-section and collapsed-sidebar behavior', () => {
-    expect(layout).toContain('sectionNames[path]')
+    expect(layout).toContain('const { pathname } = useLocation()')
+    expect(layout).toContain('sectionNames[pathname]')
     expect(layout).toContain('title={narrow ? item.label : undefined}')
     expect(layout).toContain('style={{ width: narrow ? 64 : 240 }}')
   })

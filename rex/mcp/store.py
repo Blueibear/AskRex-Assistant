@@ -6,10 +6,12 @@ import hashlib
 import json
 import os
 from collections.abc import Callable
-from itertools import islice
+from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 from rex.file_transactions import (
+    FileLockTimeoutError,
     atomic_write_text,
     file_transaction,
     is_redirected_path,
@@ -22,7 +24,8 @@ from .definition import SERVER_ID_RE, McpServerDefinition, validate_workspace_sc
 from .wire import decode_json
 
 _STDIO_VERSION = 1
-_HTTP_VERSION = 2
+_LEGACY_HTTP_VERSION = 2
+_HTTP_VERSION = 3
 _MAX_RECORD_BYTES = 65_536
 _MAX_DRAFTS_PER_LIST = 64
 
@@ -37,6 +40,10 @@ class McpDraftConflictError(McpStoreError):
 
 class McpDraftLimitError(McpStoreError):
     """A workspace cannot accept another draft within its review limit."""
+
+
+class McpDraftReadbackDenied(PermissionError):
+    """A draft was committed before the caller lost readback access."""
 
 
 class _McpDraftReviewEnded(Exception):
@@ -89,7 +96,7 @@ class McpServerDefinitionStore:
         expected: McpServerDefinition | None = None,
         may_write: Callable[[], bool] | None = None,
         create_only: bool = False,
-    ) -> None:
+    ) -> McpServerDefinition:
         if (expected is not None and create_only) or (expected is not None or create_only) != (
             may_write is not None
         ):
@@ -114,6 +121,8 @@ class McpServerDefinitionStore:
             payload.update(command=definition.command, cwd=definition.cwd)
         else:
             payload["endpoint"] = definition.endpoint
+            definition = replace(definition, saved_revision=uuid4().hex)
+            payload["saved_revision"] = definition.saved_revision
         encoded = json.dumps(payload, sort_keys=True) + "\n"
         if len(encoded.encode()) > _MAX_RECORD_BYTES:
             raise McpStoreError("MCP configuration draft is too large")
@@ -128,10 +137,13 @@ class McpServerDefinitionStore:
             self._require_direct_path(lock_path)
             self._require_direct_path(inventory_lock)
 
-        def check_before_replace() -> None:
+        def require_write_access() -> None:
             if may_write is not None and may_write() is not True:
                 raise PermissionError("MCP draft workspace access is unavailable")
+
+        def check_before_replace() -> None:
             check_write_paths()
+            require_write_access()
 
         check_before_replace()
         try:
@@ -142,30 +154,42 @@ class McpServerDefinitionStore:
                     present = path.exists()
                     if create_only and present:
                         raise McpDraftConflictError("MCP configuration draft already exists")
-                    if (
-                        expected is not None
-                        and self.get(
+                    if expected is not None and not expected.matches_saved_revision(
+                        self.get(
                             definition.owner_user_id,
                             definition.server_id,
                             actor_user_id=actor_user_id,
                             workspace_scope=workspace_scope,
+                            require_current_access=require_write_access,
                         )
-                        != expected
                     ):
                         raise McpDraftConflictError("MCP configuration draft changed")
-                    if not present and len(self._draft_names(directory)) >= _MAX_DRAFTS_PER_LIST:
+                    if (
+                        not present
+                        and len(self._draft_names(directory, require_write_access))
+                        >= _MAX_DRAFTS_PER_LIST
+                    ):
                         raise McpDraftLimitError("MCP draft list has reached the review limit")
                     check_before_replace()
                     atomic_write_text(path, encoded, before_replace=check_before_replace)
-                    saved = self.get(
-                        definition.owner_user_id,
-                        definition.server_id,
-                        actor_user_id=actor_user_id,
-                        workspace_scope=workspace_scope,
-                    )
+                    try:
+                        saved = self.get(
+                            definition.owner_user_id,
+                            definition.server_id,
+                            actor_user_id=actor_user_id,
+                            workspace_scope=workspace_scope,
+                            require_current_access=(
+                                require_write_access if may_write is not None else None
+                            ),
+                        )
+                    except PermissionError:
+                        raise McpDraftReadbackDenied(
+                            "MCP draft readback access ended after save"
+                        ) from None
                     check_write_paths()
-                    if saved != definition:
+                    if saved is None or not definition.matches_saved_revision(saved):
                         raise McpStoreError("MCP configuration draft readback did not match")
+                    return saved
         except PermissionError:
             raise
         except OSError:
@@ -187,6 +211,7 @@ class McpServerDefinitionStore:
             require_current_access()
             self._directory(owner_user_id, workspace_scope, actor_user_id)
             self._require_direct_path(path)
+            require_current_access()
         definition: McpServerDefinition | None
         try:
             with path.open("rb") as handle:
@@ -199,9 +224,11 @@ class McpServerDefinitionStore:
             version = payload.pop("version", None)
             if (
                 type(version) is not int
-                or version not in {_STDIO_VERSION, _HTTP_VERSION}
-                or (version == _HTTP_VERSION) != ("endpoint" in payload)
-                or (version == _HTTP_VERSION and not isinstance(payload["endpoint"], str))
+                or version not in {_STDIO_VERSION, _LEGACY_HTTP_VERSION, _HTTP_VERSION}
+                or (version != _STDIO_VERSION) != ("endpoint" in payload)
+                or (version != _STDIO_VERSION and not isinstance(payload["endpoint"], str))
+                or (version == _HTTP_VERSION) != ("saved_revision" in payload)
+                or (version == _HTTP_VERSION and not isinstance(payload["saved_revision"], str))
             ):
                 raise ValueError
             draft = McpServerDefinition(**payload, enabled=False, args=(), env={})
@@ -250,14 +277,15 @@ class McpServerDefinitionStore:
             with file_transaction(path, timeout=0):
                 self._require_direct_path(lock_path)
                 if (
-                    self.get(
-                        owner,
-                        server,
-                        actor_user_id=actor_user_id,
-                        workspace_scope=workspace,
-                        require_current_access=require_visit,
+                    not definition.matches_saved_revision(
+                        self.get(
+                            owner,
+                            server,
+                            actor_user_id=actor_user_id,
+                            workspace_scope=workspace,
+                            require_current_access=require_visit,
+                        )
                     )
-                    != definition
                     or is_current_visit() is not True
                 ):
                     return False
@@ -269,29 +297,30 @@ class McpServerDefinitionStore:
                     require_current_access=require_visit,
                 )
                 self._require_direct_path(lock_path)
-                return current == definition and is_current_visit() is True
-        except _McpDraftReviewEnded:
+                return definition.matches_saved_revision(current) and is_current_visit() is True
+        except (_McpDraftReviewEnded, FileLockTimeoutError):
+            # A review cannot confirm the draft while another writer owns it.
             return False
         except OSError:
             raise McpStoreError("MCP configuration draft could not be checked") from None
 
     @staticmethod
-    def _draft_names(directory: Path) -> list[str]:
+    def _draft_names(directory: Path, require_access: Callable[[], None]) -> list[str]:
+        require_access()
         try:
-            with os.scandir(directory) as entries:
-                names = sorted(
-                    islice(
-                        (
-                            item.name
-                            for item in entries
-                            if item.name.startswith("server-") and item.name.endswith(".json")
-                        ),
-                        _MAX_DRAFTS_PER_LIST + 1,
-                    )
-                )
+            entries = os.scandir(directory)
         except FileNotFoundError:
-            names = []
-        return names
+            return []
+        names = []
+        with entries as stream:
+            for entry in stream:
+                require_access()
+                name = entry.name
+                if name.startswith("server-") and name.endswith(".json"):
+                    names.append(name)
+                    if len(names) > _MAX_DRAFTS_PER_LIST:
+                        break
+        return sorted(names)
 
     def list(
         self,
@@ -307,8 +336,7 @@ class McpServerDefinitionStore:
 
         require_visit()
         directory = self._directory(owner_user_id, workspace_scope, actor_user_id)
-        require_visit()
-        names = self._draft_names(directory)
+        names = self._draft_names(directory, require_visit)
         require_visit()
         if len(names) > _MAX_DRAFTS_PER_LIST:
             raise McpStoreError("MCP draft list exceeds the review limit")

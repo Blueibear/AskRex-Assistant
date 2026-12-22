@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 import logging
-import math
 import os
 import subprocess
 import tempfile
@@ -18,13 +17,13 @@ from typing import Any, Protocol
 
 from rex.background.core_client import CoreClient
 from rex.background.core_server import CoreEndpoint
+from rex.background.listening import background_listening_allowed
 from rex.background.lock import SingleInstanceLock
 from rex.background.paths import BackgroundPaths
-from rex.background.types import ComponentHealth, HealthState, RuntimeHealth
+from rex.background.types import ComponentHealth, HealthState, RuntimeHealth, parse_health_timestamp
 
 _VOICE_DETAIL_CODES = frozenset(
     {
-        None,
         "core_unavailable",
         "microphone_unavailable",
         "speaker_unavailable",
@@ -36,6 +35,8 @@ _VOICE_DETAIL_CODES = frozenset(
 )
 
 _VOICE_HEALTH_MAX_AGE_SECONDS = 5.0
+# Match Electron's foreground startup allowance for cold audio/model initialization.
+_VOICE_START_TIMEOUT_SECONDS = 90.0
 _WINDOWS_REPLACE_RETRY_ATTEMPTS = 5
 _WINDOWS_REPLACE_RETRY_SECONDS = 0.05
 _WINDOWS_SHARING_WINERRORS = frozenset({5, 32, 33})
@@ -138,6 +139,7 @@ class RuntimeSupervisor:
         self._containment: _ProcessContainment | None = None
         self._running = False
         self._core_started_at: float | None = None
+        self._voice_start_deadline: float | None = None
 
     def start(self) -> None:
         """Acquire ownership and launch Core; Voice waits for Core readiness."""
@@ -457,7 +459,7 @@ class RuntimeSupervisor:
         if self._handle_voice_recovery_request(core_ready=core_ready):
             return
         process = self._voice.process
-        if self.paths.pause_file.exists():
+        if not background_listening_allowed(self.paths):
             self._handle_voice_pause(process)
             return
         if not core_ready:
@@ -469,11 +471,36 @@ class RuntimeSupervisor:
         if self._voice_requires_core_rebind():
             self._replace_voice_after_core_restart()
             return
+        if self._retire_voice_after_failed_stop(process):
+            return
         child_health = self._read_voice_child_health(int(process.pid))
+        self._handle_current_voice_process(process, child_health)
+
+    def _handle_current_voice_process(
+        self, process: Any, child_health: ComponentHealth | None
+    ) -> None:
+        if (
+            child_health is not None
+            and child_health.state is HealthState.FAILED
+            and child_health.detail_code == "wakeword_unavailable"
+        ):
+            self._stop_failed_voice("wakeword_unavailable")
+            return
         if process.poll() is None:
             self._refresh_running_voice_health(child_health)
             return
         self._handle_exited_voice(child_health)
+
+    def _retire_voice_after_failed_stop(self, process: Any) -> bool:
+        health = self._voice.health
+        if health is None or health.detail_code != "stop_failed":
+            return False
+        # Ignore late readiness and retain ownership until the child has exited.
+        if process.poll() is not None:
+            self._voice.process = None
+            self._discard_voice_health_file()
+            self._set_voice_health(HealthState.FAILED, "stop_failed", pid=None)
+        return True
 
     def _handle_voice_recovery_request(self, *, core_ready: bool) -> bool:
         path = self.paths.voice_recovery_file
@@ -494,7 +521,7 @@ class RuntimeSupervisor:
                 return True
         self._discard_voice_health_file()
 
-        if self.paths.pause_file.exists():
+        if not background_listening_allowed(self.paths):
             self._set_voice_health(HealthState.PAUSED, "listening_paused", pid=None)
             return True
         if not core_ready:
@@ -539,11 +566,38 @@ class RuntimeSupervisor:
         self._relaunch_within_policy(self._voice)
 
     def _refresh_running_voice_health(self, child_health: ComponentHealth | None) -> None:
+        deadline = self._voice_start_deadline
+        if child_health is not None and child_health.state is not HealthState.STARTING:
+            if deadline is not None and child_health.observed_at >= deadline:
+                child_health = None
+            else:
+                self._voice_start_deadline = deadline = None
+        if deadline is not None and self._clock() >= deadline:
+            logger.warning("Background Voice Agent startup timed out")
+            self._stop_failed_voice("voice_start_timeout")
+            return
         if child_health is not None:
             self._voice.health = child_health
             return
-        if self._voice.health is None or self._voice.health.state is not HealthState.STARTING:
-            self._set_voice_health(HealthState.STARTING, None)
+        # A transient read failure may reuse the last still-fresh observation.
+        # Never return to Starting after the current child misses its heartbeat.
+        last_health = self._voice.health
+        if deadline is None and (
+            last_health is None or not self._voice_health_is_fresh(last_health.observed_at)
+        ):
+            logger.warning("Background Voice Agent heartbeat timed out")
+            self._stop_failed_voice("voice_heartbeat_timeout")
+
+    def _stop_failed_voice(self, detail_code: str) -> None:
+        # Leave retry to the existing explicit recovery or pause/resume path.
+        self._voice_start_deadline = None
+        try:
+            self._stop_component(self._voice)
+        except Exception:
+            self._set_voice_health(HealthState.FAILED, "stop_failed")
+            return
+        self._discard_voice_health_file()
+        self._set_voice_health(HealthState.FAILED, detail_code, pid=None)
 
     def _handle_exited_voice(self, child_health: ComponentHealth | None) -> None:
         self._voice.process = None
@@ -581,7 +635,7 @@ class RuntimeSupervisor:
         path = self.paths.voice_agent_health_file
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, OSError, json.JSONDecodeError):
+        except (OSError, ValueError, RecursionError):
             return None
         if not isinstance(payload, dict):
             return None
@@ -589,20 +643,16 @@ class RuntimeSupervisor:
         if set(payload) != allowed or payload.get("component") != "voice_agent":
             return None
         pid = payload.get("pid")
-        observed_at = payload.get("observed_at")
+        observed_at = parse_health_timestamp(payload.get("observed_at"))
         detail_code = payload.get("detail_code")
         state_value = payload.get("state")
         if isinstance(pid, bool) or not isinstance(pid, int) or pid != expected_pid:
             return None
-        if isinstance(observed_at, bool) or not isinstance(observed_at, (int, float)):
+        if observed_at is None or not self._voice_health_is_fresh(observed_at):
             return None
-        observed_at_float = float(observed_at)
-        if not math.isfinite(observed_at_float):
-            return None
-        age = self._clock() - observed_at_float
-        if age < -_VOICE_HEALTH_MAX_AGE_SECONDS or age > _VOICE_HEALTH_MAX_AGE_SECONDS:
-            return None
-        if detail_code not in _VOICE_DETAIL_CODES:
+        if detail_code is not None and (
+            not isinstance(detail_code, str) or detail_code not in _VOICE_DETAIL_CODES
+        ):
             return None
         if not isinstance(state_value, str):
             return None
@@ -614,9 +664,13 @@ class RuntimeSupervisor:
             component="voice_agent",
             state=state,
             detail_code=detail_code,
-            observed_at=observed_at_float,
+            observed_at=observed_at,
             pid=pid,
         )
+
+    def _voice_health_is_fresh(self, observed_at: float) -> bool:
+        age = self._clock() - observed_at
+        return -_VOICE_HEALTH_MAX_AGE_SECONDS <= age <= _VOICE_HEALTH_MAX_AGE_SECONDS
 
     def _launch(self, runtime: _ComponentRuntime, state: HealthState) -> None:
         containment = self._containment
@@ -639,6 +693,8 @@ class RuntimeSupervisor:
         runtime.health = self._component_health(runtime, state, None)
         if runtime is self._core:
             self._core_started_at = self._clock()
+        else:
+            self._voice_start_deadline = self._clock() + _VOICE_START_TIMEOUT_SECONDS
 
     def _stop_voice_orderly(self) -> None:
         process = self._voice.process

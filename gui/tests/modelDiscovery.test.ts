@@ -1,5 +1,63 @@
 import { describe, expect, it, vi } from 'vitest'
-import { discoverAiModelsAtEndpoint } from '../src/main/modelDiscovery'
+import { discoverAiModelsAtEndpoint, discoverAiModelsWithPolicy } from '../src/main/modelDiscovery'
+
+const { execFile, readRexConfigStrict, sendInput } = vi.hoisted(() => ({
+  execFile: vi.fn(), readRexConfigStrict: vi.fn(), sendInput: vi.fn()
+}))
+vi.mock('child_process', () => ({ execFile }))
+vi.mock('../src/main/configStore', () => ({ readRexConfigStrict }))
+vi.mock('../src/main/bridgeResolver', () => ({
+  bridgeSpawnOptions: () => ({}),
+  resolveBridgePath: (name: string) => name,
+  resolvePythonCommand: () => 'python'
+}))
+
+describe('Local Only model discovery', () => {
+  it('passes the saved Ollama Cloud setting to the Core bridge, with no direct-fetch fallback', async () => {
+    readRexConfigStrict.mockReturnValue({
+      model_routing: { llm_routing_mode: 'local_only' },
+      ollama: { base_url: 'http://localhost:11434', use_cloud: true }
+    })
+    execFile.mockImplementation((_command, _args, _options, callback) => {
+      callback(null, JSON.stringify({ ok: false, models: [], error: 'Ollama Cloud disabled required' }))
+      return { stdin: { end: sendInput, on: vi.fn() } }
+    })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    try {
+      await expect(discoverAiModelsWithPolicy('ollama')).resolves.toEqual({
+        ok: false, models: [], error: 'Ollama Cloud disabled required'
+      })
+      expect(execFile).toHaveBeenCalledWith('python', ['rex_local_model_discovery_bridge.py'],
+        expect.objectContaining({ timeout: 12000 }), expect.any(Function))
+      expect(JSON.parse(sendInput.mock.lastCall![0])).toEqual({
+        provider: 'ollama', endpoint: 'http://localhost:11434', useOllamaCloud: true
+      })
+      expect(fetchSpy).not.toHaveBeenCalled()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it('uses the same Core bridge for a setup endpoint and fails closed on bridge failure', async () => {
+    readRexConfigStrict.mockReturnValue({ model_routing: { llm_routing_mode: 'local_only' } })
+    execFile.mockImplementation((_command, _args, _options, callback) => {
+      callback(new Error('private path'), '')
+      return { stdin: { end: sendInput, on: vi.fn() } }
+    })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    try {
+      await expect(discoverAiModelsWithPolicy('lmstudio', 'https://example.invalid/v1')).resolves.toEqual({
+        ok: false, models: [], error: 'Local model inventory is unavailable.'
+      })
+      expect(JSON.parse(sendInput.mock.lastCall![0])).toEqual({
+        provider: 'lmstudio', endpoint: 'https://example.invalid/v1', useOllamaCloud: false
+      })
+      expect(fetchSpy).not.toHaveBeenCalled()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+})
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {

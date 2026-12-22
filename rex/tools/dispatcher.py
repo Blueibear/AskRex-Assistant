@@ -14,14 +14,17 @@ the current ``execute_tools()`` API is preserved for backward compatibility.
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
+from threading import Lock
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
+from weakref import ref
 
 from rex.capabilities.recovery import (
     CapabilityGapResolver,
@@ -33,6 +36,7 @@ from rex.capabilities.recovery import (
 )
 from rex.capabilities.registry import Capability
 from rex.capabilities.retrieval import CapabilityRetriever
+from rex.runtime.cancellation import TurnCancellation, current_turn_cancellation
 
 from .execution import _is_auth_error as _is_auth_error
 from .execution import _is_transient_error as _is_transient_error
@@ -128,9 +132,53 @@ class ToolDispatcher:
         )
         from rex.tools.registry import _web_search_handler  # noqa: PLC0415
 
-        self._canonical_retrieval_receipts: OrderedDict[int, _CanonicalRetrievalReceipt] = (
-            OrderedDict()
-        )
+        # Keep the live store in this dispatcher's closures. The caller checks
+        # guard first-party misuse, not arbitrary code running in this process.
+        outstanding: OrderedDict[
+            int, tuple[_CanonicalRetrievalReceipt, TurnCancellation | None]
+        ] = OrderedDict()
+        receipts_lock = Lock()
+        issuer = ref(self)
+        canonical_dispatch = _CANONICAL_DISPATCH_CODE
+        canonical_projection = _CANONICAL_PROJECTION_CODE
+
+        def issue_receipt(receipt: _CanonicalRetrievalReceipt) -> None:
+            caller = sys._getframe(1)
+            if (
+                caller.f_code is not canonical_dispatch
+                or caller.f_locals.get("self") is not issuer()
+            ):
+                raise PermissionError("retrieval receipts are issued only by canonical dispatch")
+            turn = current_turn_cancellation()
+            with receipts_lock:
+                outstanding[id(receipt)] = (receipt, turn)
+                if len(outstanding) > _MAX_OUTSTANDING_RECEIPTS:
+                    outstanding.popitem(last=False)
+
+        def consume_receipt(
+            receipt: Any, requester_user_id: str | None
+        ) -> _CanonicalRetrievalReceipt:
+            caller = sys._getframe(1)
+            if (
+                caller.f_code is not canonical_projection
+                or caller.f_locals.get("self") is not issuer()
+            ):
+                raise ValueError("evidence requires a canonical retrieval receipt")
+            turn = current_turn_cancellation()
+            with receipts_lock:
+                entry = outstanding.get(id(receipt))
+                if entry is None or entry[0] is not receipt:
+                    raise ValueError("evidence requires a canonical retrieval receipt")
+                canonical, issued_turn = entry
+                if issued_turn is not turn or (turn is not None and turn.cancelled):
+                    raise ValueError("retrieval receipt is not for the current turn")
+                if canonical.requester_user_id != requester_user_id:
+                    raise ValueError("retrieval receipt is not authorized for this requester")
+                del outstanding[id(receipt)]
+                return canonical
+
+        self.__issue_receipt = issue_receipt
+        self.__consume_receipt = consume_receipt
         # Ledger admission is confined to the receipt projection method below.
         # There is no module/class registry: ordinary producers have no
         # callable that upgrades their SourceEvidence to canonical provenance.
@@ -376,6 +424,8 @@ class ToolDispatcher:
                 and registration_guard(tool) is True
             )
 
+        handler = tool.handler
+        requester = (context or {}).get("user_id")
         with authorized_mobile_tool(
             tool.name,
             capability_tags=tool.capability_tags,
@@ -397,6 +447,13 @@ class ToolDispatcher:
                 effect_admission=effect_admission,
                 agent_plan_step=agent_plan_step,
             )
+        # Tool metadata and the caller's context can change during a retrieval.
+        if (
+            tool.name != name
+            or tool.handler is not handler
+            or (context or {}).get("user_id") != requester
+        ):
+            return result
         receipt_output: Any | None = None
         if (
             result.success
@@ -422,7 +479,6 @@ class ToolDispatcher:
         ):
             receipt_output = result.output
         if receipt_output is not None:
-            requester = (context or {}).get("user_id")
             receipt = _CanonicalRetrievalReceipt(
                 tool_name=tool.name,
                 output=receipt_output,
@@ -430,9 +486,7 @@ class ToolDispatcher:
                 retrieved_at=self._retrieval_clock(),
                 requester_user_id=requester if isinstance(requester, str) else None,
             )
-            self._canonical_retrieval_receipts[id(receipt)] = receipt
-            while len(self._canonical_retrieval_receipts) > _MAX_OUTSTANDING_RECEIPTS:
-                self._canonical_retrieval_receipts.popitem(last=False)
+            self.__issue_receipt(receipt)
             result.retrieval_receipt = receipt
         return result
 
@@ -461,20 +515,11 @@ class ToolDispatcher:
             WebSearchRetrievalRecord,
         )
 
-        if not isinstance(ledger, EvidenceLedger):
+        if not isinstance(ledger, EvidenceLedger) or not ledger.belongs_to_current_turn():
             raise ValueError("evidence requires the current turn's evidence ledger")
-        canonical = self._canonical_retrieval_receipts.get(id(receipt))
-        if canonical is None or canonical is not receipt:
-            raise ValueError("evidence requires a canonical retrieval receipt")
         if ledger.requester_user_id != requester_user_id:
             raise ValueError("evidence ledger is not bound to this requester")
-        if canonical.requester_user_id != requester_user_id:
-            raise ValueError("retrieval receipt is not authorized for this requester")
-        # Single use: the receipt cannot be replayed into another ledger.  An
-        # atomic pop means a concurrent consume or eviction fails closed with
-        # ValueError (abstention) rather than a KeyError.
-        if self._canonical_retrieval_receipts.pop(id(receipt), None) is not receipt:
-            raise ValueError("evidence requires a canonical retrieval receipt")
+        canonical = self.__consume_receipt(receipt, requester_user_id)
 
         def project_source(source: SourceEvidence) -> SourceEvidence:
             return ledger._admit(source)
@@ -569,3 +614,8 @@ class ToolDispatcher:
             lines.append(f"  {name}: {value}")
         lines.append("]")
         return "\n".join(lines)
+
+
+# Capture the implementations before callers can construct a dispatcher.
+_CANONICAL_DISPATCH_CODE = ToolDispatcher.dispatch.__code__
+_CANONICAL_PROJECTION_CODE = ToolDispatcher.source_from_retrieval_receipt.__code__

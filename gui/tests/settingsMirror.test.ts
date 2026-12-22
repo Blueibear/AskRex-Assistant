@@ -16,7 +16,7 @@ const { mockReadRexConfig, mockWriteRexConfig } = vi.hoisted(() => ({
 }))
 
 vi.mock('../src/main/configStore', () => ({
-  readRexConfig: mockReadRexConfig,
+  readRexConfigStrict: mockReadRexConfig,
   writeRexConfig: mockWriteRexConfig
 }))
 
@@ -78,11 +78,13 @@ describe('mirrorToRexConfig truthful failures (S4)', () => {
     const result = mirrorToRexConfig('ai', { temperature: 0.5 } as never)
     expect(result.ok).toBe(false)
     expect(result.error).toContain('corrupt json')
+    expect(mockWriteRexConfig).not.toHaveBeenCalled()
   })
 
   it('returns {ok:true} for a section with no mirror mapping (no-op)', () => {
     const result = mirrorToRexConfig('unmapped-section', {} as never)
     expect(result).toEqual({ ok: true })
+    expect(mockReadRexConfig).not.toHaveBeenCalled()
   })
   it('mirrors background voice auto-start into canonical runtime config', () => {
     mockReadRexConfig.mockReturnValue({ runtime: { background_voice_enabled: true } })

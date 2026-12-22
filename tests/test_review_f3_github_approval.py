@@ -29,6 +29,8 @@ from rex.github_policy import (
     agent_run_context,
 )
 from rex.github_service import GitHubAuthorizationError, GitHubService
+from rex.policy import PolicyDecision
+from rex.policy_engine import PolicyEngine
 
 NOW = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
 REPO = "example-owner/example-repo"
@@ -59,6 +61,7 @@ def _grant(**overrides) -> GitHubGrant:
         "expires_at": NOW + timedelta(hours=1),
         "credential_ref": REF,
         "installation_id": 1,
+        "rex_owner_user_id": "alice",
     }
     values.update(overrides)
     return GitHubGrant(**values)
@@ -155,7 +158,8 @@ def test_approval_does_not_transfer_to_a_different_request(changes) -> None:
     authority, ledger, _clock, _held = _setup()
     approval_id = _approve(authority, ledger)
     decision = authority.authorize_mutation(_merge(approval_digest=approval_id, **changes))
-    assert decision.decision is Decision.REQUIRE_APPROVAL
+    expected = Decision.DENY if "user_id" in changes else Decision.REQUIRE_APPROVAL
+    assert decision.decision is expected
     # The original exact request still works: nothing was consumed by the miss.
     assert authority.authorize_mutation(_merge(approval_digest=approval_id)).allowed
 
@@ -288,10 +292,10 @@ def test_ledger_persists_across_instances(tmp_path) -> None:
 def _service(authority) -> GitHubService:
     service = GitHubService(authority=authority)
     service._policy_engine = MagicMock()
-    service._policy_engine.decide.return_value = MagicMock(allowed=True, reason="ok")
+    service._policy_engine.decide.return_value = PolicyDecision(allowed=True, reason="fixture")
     service._audit_logger = MagicMock()
-    service._get_token = lambda credential_name=None: (  # type: ignore[method-assign]
-        "synthetic-token" if credential_name == REF else ""
+    service._get_grant_token = lambda decision: (  # type: ignore[method-assign]
+        "synthetic-token" if decision.credential_ref == REF else ""
     )
     return service
 
@@ -301,8 +305,9 @@ def _issue_response() -> MagicMock:
     response.json.return_value = {
         "number": 3,
         "title": "t",
+        "body": "b",
         "state": "open",
-        "html_url": f"https://github.example.test/{REPO}/issues/3",
+        "html_url": f"https://github.com/{REPO}/issues/3",
         "user": {"login": "rex-app"},
         "created_at": "2026-11-21T12:00:00Z",
         "updated_at": "2026-11-21T12:00:00Z",
@@ -330,15 +335,39 @@ def test_service_consumes_a_bound_approval_once_and_uses_the_grant_credential() 
     authority, ledger, _clock, _held = _setup(require=frozenset({GitHubOperation.ISSUE_WRITE}))
     service = _service(authority)
     approval_id = ledger.issue(_issue_binding(authority, "t", "b"), approved_by="alice")
-    with patch("rex.github_service.requests.request", return_value=_issue_response()) as request:
+    with patch("requests.sessions.Session.request", return_value=_issue_response()) as request:
         issue = service.create_issue(REPO, "t", "b", user_id="alice", approval_id=approval_id)
         assert issue.number == 3
-        assert request.call_count == 1
-        headers = request.call_args.kwargs["headers"]
-        assert headers["Authorization"] == "token synthetic-token"
+        # One write and its independent read-back, both with the grant credential.
+        assert [c.kwargs["method"] for c in request.call_args_list] == ["POST", "GET"]
+        assert {c.kwargs["headers"]["Authorization"] for c in request.call_args_list} == {
+            "token synthetic-token"
+        }
         with pytest.raises(GitHubAuthorizationError):
             service.create_issue(REPO, "t", "b", user_id="alice", approval_id=approval_id)
-        assert request.call_count == 1
+        assert request.call_count == 2
+
+
+def test_issue_sends_reviewed_labels_when_caller_edits_original_list() -> None:
+    authority, ledger, _clock, _held = _setup(require=frozenset({GitHubOperation.ISSUE_WRITE}))
+    service = _service(authority)
+    labels = ["reviewed"]
+    preview = service.preview_create_issue(REPO, "t", "b", labels, user_id="alice")
+    assert preview.approval_binding is not None
+    approval_id = ledger.issue(preview.approval_binding, approved_by="alice")
+
+    def edit_labels(*_args, **_kwargs):
+        labels[:] = ["unreviewed"]
+        return PolicyDecision(allowed=True, reason="fixture")
+
+    service._policy_engine.decide.side_effect = edit_labels
+    response = _issue_response()
+    response.json.return_value["labels"] = [{"name": "reviewed"}, {"name": "automatic"}]
+    with patch("requests.sessions.Session.request", return_value=response) as request:
+        service.create_issue(REPO, "t", "b", labels, user_id="alice", approval_id=approval_id)
+
+    assert labels == ["unreviewed"]
+    assert request.call_args_list[0].kwargs["json"]["labels"] == ["reviewed"]
 
 
 @pytest.mark.parametrize(
@@ -357,7 +386,7 @@ def test_service_refuses_altered_arguments_without_network(kwargs) -> None:
     def no_network(*args, **kw):
         raise AssertionError("a refused write must not reach the network")
 
-    with patch("rex.github_service.requests.request", side_effect=no_network):
+    with patch("requests.sessions.Session.request", side_effect=no_network):
         with pytest.raises(GitHubAuthorizationError):
             service.create_issue(REPO, user_id="alice", approval_id=approval_id, **kwargs)
 
@@ -369,11 +398,53 @@ def test_service_refuses_a_fabricated_approval_without_network() -> None:
     def no_network(*args, **kw):
         raise AssertionError("a refused write must not reach the network")
 
-    with patch("rex.github_service.requests.request", side_effect=no_network):
+    with patch("requests.sessions.Session.request", side_effect=no_network):
         for fake in ("fabricated", " ", "sha256:abc"):
             with pytest.raises(GitHubAuthorizationError) as excinfo:
                 service.create_issue(REPO, "t", "b", user_id="alice", approval_id=fake)
             assert excinfo.value.decision.decision is Decision.REQUIRE_APPROVAL
+
+
+def test_tool_policy_approval_is_exact_and_consumed_once() -> None:
+    authority, ledger, _clock, _held = _setup()
+    service = _service(authority)
+    auto_policy = service._policy_engine
+    service._policy_engine = PolicyEngine()
+    with patch("requests.sessions.Session.request", return_value=_issue_response()) as request:
+        preview = service.preview_create_issue(REPO, "t", "b", user_id="alice")
+        assert preview.decision.decision is Decision.REQUIRE_APPROVAL
+        assert preview.approval_binding is not None
+        approval_id = ledger.issue(preview.approval_binding, approved_by="alice")
+        for body, approval in [("b", None), ("changed", approval_id)]:
+            with pytest.raises(GitHubAuthorizationError):
+                service.create_issue(REPO, "t", body, user_id="alice", approval_id=approval)
+        request.assert_not_called()
+        assert (
+            service.create_issue(REPO, "t", "b", user_id="alice", approval_id=approval_id).number
+            == 3
+        )
+        with pytest.raises(GitHubAuthorizationError):
+            service.create_issue(REPO, "t", "b", user_id="alice", approval_id=approval_id)
+        service._policy_engine = auto_policy
+        with pytest.raises(GitHubAuthorizationError):
+            service.create_issue(REPO, "t", "b", user_id="alice", approval_id=approval_id)
+        assert [call.kwargs["method"] for call in request.call_args_list] == ["POST", "GET"]
+
+
+def test_tool_policy_denial_is_previewed_and_keeps_approval_unspent() -> None:
+    authority, ledger, _clock, _held = _setup(require=frozenset({GitHubOperation.ISSUE_WRITE}))
+    service = _service(authority)
+    binding = _issue_binding(authority, "t", "b")
+    approval_id = ledger.issue(binding, approved_by="alice")
+    service._policy_engine.decide.return_value = PolicyDecision(
+        allowed=False, denied=True, reason="fixture"
+    )
+    with patch("requests.sessions.Session.request", side_effect=_no_network):
+        preview = service.preview_create_issue(REPO, "t", "b", user_id="alice")
+        assert preview.decision.decision is Decision.DENY
+        with pytest.raises(GitHubAuthorizationError, match="tool_policy_denied"):
+            service.create_issue(REPO, "t", "b", user_id="alice", approval_id=approval_id)
+    assert ledger.check(approval_id, binding) is ApprovalCheck.VALID
 
 
 # --- GHX-02 dry runs: evaluate the exact write, send and consume nothing ----------
@@ -387,12 +458,68 @@ def _no_token(credential_name=None):
     raise AssertionError("a dry run must not read a credential")
 
 
+@pytest.mark.parametrize("user_id", [None, "../alice", "bob"])
+def test_write_preview_and_dispatch_refuse_out_of_scope_owner(user_id) -> None:
+    authority, _ledger, _clock, _held = _setup([_grant(rex_owner_user_id="alice")])
+    service = _service(authority)
+    service._get_grant_token = _no_token  # type: ignore[method-assign]
+    with patch("requests.sessions.Session.request", side_effect=_no_network):
+        preview = service.preview_create_issue(REPO, "t", "b", user_id=user_id)
+        assert preview.decision.decision is Decision.DENY
+        assert preview.decision.credential_ref is None
+        assert preview.approval_binding is None
+        with pytest.raises(GitHubAuthorizationError):
+            service.create_issue(REPO, "t", "b", user_id=user_id)
+
+
+def test_write_preview_keeps_the_grant_from_its_single_evaluation() -> None:
+    original = _grant(rex_owner_user_id="alice")
+    replacement = _grant(rex_owner_user_id="alice", credential_ref="vault:synthetic/replaced")
+    snapshots = iter(
+        [
+            (_grant(rex_owner_user_id="bob"), original),
+            (replacement,),
+        ]
+    )
+    authority, ledger, _clock, _held = _setup(
+        lambda: next(snapshots), require=frozenset({GitHubOperation.ISSUE_WRITE})
+    )
+    service = _service(authority)
+    service._get_grant_token = _no_token  # type: ignore[method-assign]
+    with patch("requests.sessions.Session.request", side_effect=_no_network):
+        preview = service.preview_create_issue(REPO, "t", "b", user_id="alice")
+        assert preview.decision.decision is Decision.REQUIRE_APPROVAL
+        assert preview.approval_binding is not None
+        assert preview.decision.credential_ref == preview.approval_binding.credential_ref == REF
+        approval = ledger.issue(preview.approval_binding, approved_by="alice")
+        with pytest.raises(GitHubAuthorizationError) as error:
+            service.create_issue(REPO, "t", "b", user_id="alice", approval_id=approval)
+        assert error.value.decision.decision is Decision.REQUIRE_APPROVAL
+
+
+@pytest.mark.parametrize(
+    "grants",
+    [
+        [_grant(rex_owner_user_id=None)],
+        [
+            _grant(rex_owner_user_id="alice"),
+            _grant(rex_owner_user_id="alice", credential_ref="vault:synthetic/duplicate"),
+        ],
+    ],
+)
+def test_write_preview_refuses_unbound_or_ambiguous_grants(grants) -> None:
+    authority, _ledger, _clock, _held = _setup(grants)
+    preview = _service(authority).preview_create_issue(REPO, "t", "b", user_id="alice")
+    assert preview.decision.decision is Decision.DENY
+    assert preview.approval_binding is None
+
+
 def test_preview_reports_the_binding_a_human_must_approve_without_side_effects() -> None:
     authority, ledger, _clock, _held = _setup(require=frozenset({GitHubOperation.ISSUE_WRITE}))
     service = _service(authority)
-    real_token = service._get_token
-    service._get_token = _no_token  # type: ignore[method-assign]
-    with patch("rex.github_service.requests.request", side_effect=_no_network):
+    real_token = service._get_grant_token
+    service._get_grant_token = _no_token  # type: ignore[method-assign]
+    with patch("requests.sessions.Session.request", side_effect=_no_network):
         preview = service.preview_create_issue(REPO, "t", "b", user_id="alice")
     assert preview.decision.decision is Decision.REQUIRE_APPROVAL
     assert preview.approval_binding == _issue_binding(authority, "t", "b")
@@ -403,7 +530,7 @@ def test_preview_reports_the_binding_a_human_must_approve_without_side_effects()
 
     # Approving exactly the previewed binding lets the identical real write run once.
     approval_id = ledger.issue(preview.approval_binding, approved_by="alice")
-    with patch("rex.github_service.requests.request", side_effect=_no_network):
+    with patch("requests.sessions.Session.request", side_effect=_no_network):
         checked = service.preview_create_issue(
             REPO, "t", "b", user_id="alice", approval_id=approval_id
         )
@@ -411,12 +538,13 @@ def test_preview_reports_the_binding_a_human_must_approve_without_side_effects()
             REPO, "t", "b", user_id="alice", approval_id=approval_id
         )
     assert checked.decision.allowed and again.decision.allowed  # checked, not consumed
-    service._get_token = real_token  # type: ignore[method-assign]
-    with patch("rex.github_service.requests.request", return_value=_issue_response()) as request:
+    service._get_grant_token = real_token  # type: ignore[method-assign]
+    with patch("requests.sessions.Session.request", return_value=_issue_response()) as request:
         service.create_issue(REPO, "t", "b", user_id="alice", approval_id=approval_id)
-        assert request.call_count == 1
-        assert request.call_args.kwargs["url"].endswith(preview.endpoint)
-    with patch("rex.github_service.requests.request", side_effect=_no_network):
+        writes = [c for c in request.call_args_list if c.kwargs["method"] == "POST"]
+        assert len(writes) == 1
+        assert writes[0].kwargs["url"].endswith(preview.endpoint)
+    with patch("requests.sessions.Session.request", side_effect=_no_network):
         spent = service.preview_create_issue(
             REPO, "t", "b", user_id="alice", approval_id=approval_id
         )
@@ -434,19 +562,20 @@ def test_preview_of_a_changed_write_does_not_reuse_an_approval() -> None:
     assert changed.approval_binding != _issue_binding(authority, "t", "b")
 
 
-def test_preview_without_an_acting_user_still_reports_approval_required() -> None:
+def test_preview_without_an_acting_user_reports_identity_required() -> None:
     authority, _ledger, _clock, _held = _setup(require=frozenset({GitHubOperation.ISSUE_WRITE}))
     preview = _service(authority).preview_create_issue(REPO, "t", "b")
     summary = preview.summary()
-    assert summary["decision"] == "require_approval"
-    assert summary["approval_required"] is True
+    assert summary["decision"] == "deny"
+    assert summary["reason"] == "write_identity_required"
+    assert summary["approval_required"] is False
     assert summary["approval_binding_ready"] is False
 
 
 def test_preview_without_an_authority_is_denied() -> None:
     service = GitHubService(authority=None)
-    service._get_token = _no_token  # type: ignore[method-assign]
-    with patch("rex.github_service.requests.request", side_effect=_no_network):
+    service._get_grant_token = _no_token  # type: ignore[method-assign]
+    with patch("requests.sessions.Session.request", side_effect=_no_network):
         preview = service.preview_create_pr(REPO, "feature", "main", "t", "b", user_id="alice")
     assert preview.decision.decision is Decision.DENY
     assert preview.decision.reason == "authority_not_configured"
@@ -483,7 +612,7 @@ def test_preview_matches_the_real_request_for_each_write(preview_call, write_cal
     preview = preview_call(service)
     assert preview.decision.allowed and preview.approval_binding is None
     assert preview.method == method
-    with patch("rex.github_service.requests.request", return_value=MagicMock()) as request:
+    with patch("requests.sessions.Session.request", return_value=MagicMock()) as request:
         try:
             write_call(service)
         except RuntimeError:

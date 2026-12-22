@@ -116,6 +116,7 @@ class PairingAuthority:
         code_generator: Callable[[], str] | None = None,
         token_generator: Callable[[], str] | None = None,
         transport_binding_provider: Callable[[], TransportBinding] | None = None,
+        owner_user_id: str | None = None,
     ) -> None:
         self._db_path = Path(db_path)
         self._clock = clock or _utc_now
@@ -123,6 +124,7 @@ class PairingAuthority:
         self._code = code_generator or (lambda: f"{secrets.randbelow(100_000_000):08d}")
         self._token = token_generator or (lambda: secrets.token_urlsafe(32))
         self._transport_binding = transport_binding_provider
+        self._owner_user_id = validate_user_id(owner_user_id) if owner_user_id is not None else None
 
     def now(self) -> datetime:
         return self._clock()
@@ -155,6 +157,8 @@ class PairingAuthority:
 
     def create_challenge(self, *, user_id: str, scopes: object) -> PairingChallenge:
         user_id = validate_user_id(user_id)
+        if self._owner_user_id is not None and self._owner_user_id != user_id:
+            raise PairingError("Pairing owner does not match the desktop session.")
         try:
             canonical_scopes = canonicalize_scopes(scopes)
         except ScopeError as exc:
@@ -354,8 +358,9 @@ class PairingAuthority:
         conn = connect(self._db_path)
         try:
             rows = conn.execute(
-                "SELECT * FROM mobile_pairing_requests WHERE status = ? ORDER BY submitted_at",
-                (status,),
+                """SELECT * FROM mobile_pairing_requests
+                   WHERE status = ? AND (? IS NULL OR user_id = ?) ORDER BY submitted_at""",
+                (status, self._owner_user_id, self._owner_user_id),
             ).fetchall()
             return [self._request_projection(row) for row in rows]
         finally:
@@ -371,7 +376,9 @@ class PairingAuthority:
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT * FROM mobile_pairing_requests WHERE request_id = ?", (request_id,)
+                """SELECT * FROM mobile_pairing_requests
+                   WHERE request_id = ? AND (? IS NULL OR user_id = ?)""",
+                (request_id, self._owner_user_id, self._owner_user_id),
             ).fetchone()
             if row is None or row["status"] != PAIRING_PENDING:
                 raise PairingError("Pairing request is not pending approval.")
@@ -505,9 +512,12 @@ class PairingAuthority:
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT desktop_id, user_id FROM mobile_pairing_requests WHERE request_id = ?",
-                (request_id,),
+                """SELECT desktop_id, user_id FROM mobile_pairing_requests
+                   WHERE request_id = ? AND (? IS NULL OR user_id = ?)""",
+                (request_id, self._owner_user_id, self._owner_user_id),
             ).fetchone()
+            if row is None:
+                raise PairingError("Pairing request is not pending approval.")
             cursor = conn.execute(
                 """UPDATE mobile_pairing_requests SET status = ?, decision_at = ?,
                    decision_by = ?, denial_reason = ?
@@ -521,7 +531,7 @@ class PairingAuthority:
                     PAIRING_PENDING,
                 ),
             )
-            if cursor.rowcount != 1 or row is None:
+            if cursor.rowcount != 1:
                 raise PairingError("Pairing request is not pending approval.")
             self._audit(
                 conn,
@@ -576,13 +586,16 @@ class PairingAuthority:
     def list_devices(self) -> list[dict[str, Any]]:
         conn = connect(self._db_path)
         try:
-            rows = conn.execute("""SELECT d.*, g.grant_id, g.version, g.scopes_json, g.expires_at,
+            rows = conn.execute(
+                """SELECT d.*, g.grant_id, g.version, g.scopes_json, g.expires_at,
                    g.last_strong_auth_at, g.revoked_at AS grant_revoked_at
                    FROM mobile_paired_devices d
                    LEFT JOIN mobile_device_grants g ON g.grant_id = (
                      SELECT grant_id FROM mobile_device_grants x
                      WHERE x.device_id = d.device_id ORDER BY version DESC LIMIT 1
-                   ) ORDER BY d.created_at DESC""").fetchall()
+                   ) WHERE (? IS NULL OR d.user_id = ?) ORDER BY d.created_at DESC""",
+                (self._owner_user_id, self._owner_user_id),
+            ).fetchall()
             return [
                 {
                     "device_id": row["device_id"],
@@ -615,6 +628,16 @@ class PairingAuthority:
         conn = connect(self._db_path)
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if (
+                self._owner_user_id is not None
+                and conn.execute(
+                    "SELECT 1 FROM mobile_paired_devices WHERE device_id = ? AND user_id = ?",
+                    (device_id, self._owner_user_id),
+                ).fetchone()
+                is None
+            ):
+                conn.execute("COMMIT")
+                return False
             cursor = conn.execute(
                 "UPDATE mobile_paired_devices SET revoked_at = ?, revoke_reason = ? WHERE device_id = ? AND revoked_at IS NULL",
                 (now, reason[:128], device_id),

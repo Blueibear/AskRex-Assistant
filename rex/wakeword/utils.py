@@ -6,10 +6,13 @@ import logging
 import re
 import sys
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
+from stat import S_ISREG
+
+from rex.assistant_errors import WakeWordAssetAccessError
 
 
 def _import_optional(module_name: str):
@@ -144,7 +147,9 @@ def _normalize_backend(backend: str | None) -> tuple[str, str]:
     resolved = (backend or DEFAULT_BACKEND or "openwakeword").strip().lower()
     if resolved in {"onnx", "tflite"}:
         return "openwakeword", resolved
-    return resolved, "onnx"
+    if resolved in {"custom_onnx", "custom_embedding"}:
+        return resolved, "onnx"
+    return "openwakeword", "onnx"
 
 
 def _ensure_builtin_keyword_resources(keywords: Iterable[str], backend: str) -> None:
@@ -154,8 +159,8 @@ def _ensure_builtin_keyword_resources(keywords: Iterable[str], backend: str) -> 
 
     try:
         from openwakeword.utils import download_models
-    except Exception as exc:
-        logger.warning("Unable to prepare wake-word models automatically: %s", exc)
+    except Exception:
+        logger.warning("Unable to prepare built-in wake-word models automatically")
         return
 
     missing: list[str] = []
@@ -182,9 +187,9 @@ def _ensure_builtin_keyword_resources(keywords: Iterable[str], backend: str) -> 
 
     try:
         download_models(model_names=list(dict.fromkeys(missing)))
-        logger.info("Downloaded wake-word resources: %s", ", ".join(missing))
-    except Exception as exc:
-        logger.warning("Failed to download wake-word models %s: %s", missing, exc)
+        logger.info("Downloaded built-in wake-word resources")
+    except Exception:
+        logger.warning("Failed to download built-in wake-word resources")
 
 
 class EmbeddingWakeWordModel:
@@ -297,7 +302,7 @@ def _load_builtin_openwakeword_model(
     keyword: str | None,
     inference_framework: str,
     fallback_keyword: str | None,
-) -> tuple[WakeWordModel, str]:
+) -> tuple[WakeWordModel, str, bool]:
     openwakeword, model_cls = _get_openwakeword()
     if openwakeword is None:
         raise RuntimeError("openwakeword is not installed")
@@ -316,17 +321,17 @@ def _load_builtin_openwakeword_model(
         if normalize_keyword(item) in available_map
     ]
 
+    used_fallback = bool(requested_keywords and not valid_keywords)
     if not valid_keywords:
         fallback = select_fallback_keyword(
             available,
             fallback_keyword=fallback_keyword,
         )
-        logger.warning(
-            "Requested wake word %s not available. Falling back to '%s'. Available models: %s",
-            requested_keywords or [keyword or ""],
-            fallback,
-            available,
-        )
+        if used_fallback:
+            logger.warning(
+                "Requested built-in wake word unavailable. Falling back to an available model.",
+                extra={"event": "wakeword_asset_fallback", "reason": "builtin_keyword_unavailable"},
+            )
         valid_keywords = [fallback]
 
     models_to_load: list[str] = valid_keywords
@@ -339,7 +344,7 @@ def _load_builtin_openwakeword_model(
         enable_speex_noise_suppression=False,  # disabled for Windows compatibility
     )
     wake_model._rex_stream_chunk_samples = _OPENWAKEWORD_STREAM_CHUNK_SAMPLES
-    return wake_model, active_label
+    return wake_model, active_label, used_fallback
 
 
 def load_wakeword_model(
@@ -362,6 +367,18 @@ def load_wakeword_model(
     return model, selection.active_label
 
 
+def _inspect_custom_asset(path: Path) -> str | None:
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return "asset_missing_or_empty"
+    except OSError:
+        return "asset_unreadable"
+    if not S_ISREG(info.st_mode) or info.st_size <= 0:
+        return "asset_missing_or_empty"
+    return None
+
+
 def load_wakeword_model_with_metadata(
     *,
     keyword: str | None = None,
@@ -377,10 +394,33 @@ def load_wakeword_model_with_metadata(
     )
     fallback_keyword = fallback_keyword or DEFAULT_FALLBACK_KEYWORD
 
-    if resolved_backend == "custom_onnx":
-        resolved_path = resolve_custom_wakeword_model_path(keyword, model_path)
-        if resolved_path.is_file() and resolved_path.stat().st_size > 0:
+    if resolved_backend in {"custom_onnx", "custom_embedding"}:
+        is_onnx = resolved_backend == "custom_onnx"
+        resolved_path = (
+            resolve_custom_wakeword_model_path(keyword, model_path)
+            if is_onnx
+            else resolve_custom_wakeword_embedding_path(keyword, embedding_path)
+        )
+        selection = WakeWordModelSelection(
+            requested_backend=resolved_backend,
+            active_backend=resolved_backend,
+            requested_phrase=keyword,
+            active_label=resolved_path.stem,
+            requested_model_path=model_path if is_onnx else None,
+            resolved_model_path=str(resolved_path) if is_onnx else None,
+            requested_embedding_path=embedding_path if not is_onnx else None,
+            resolved_embedding_path=str(resolved_path) if not is_onnx else None,
+            fallback_keyword=fallback_keyword,
+        )
+        reason = _inspect_custom_asset(resolved_path)
+        if reason is None:
             try:
+                if not is_onnx:
+                    embedding = load_embedding(resolved_path)
+                    return (
+                        EmbeddingWakeWordModel(embedding, label=selection.active_label),
+                        selection,
+                    )
                 openwakeword, model_cls = _get_openwakeword()
                 if openwakeword is None:
                     raise RuntimeError("openwakeword is not installed")
@@ -390,136 +430,46 @@ def load_wakeword_model_with_metadata(
                     enable_speex_noise_suppression=False,
                 )
                 wake_model._rex_stream_chunk_samples = _OPENWAKEWORD_STREAM_CHUNK_SAMPLES
-                return wake_model, WakeWordModelSelection(
-                    requested_backend=resolved_backend,
-                    active_backend="custom_onnx",
-                    requested_phrase=keyword,
-                    active_label=resolved_path.stem,
-                    requested_model_path=model_path,
-                    resolved_model_path=str(resolved_path),
-                    fallback_keyword=fallback_keyword,
-                )
-            except Exception as exc:
-                if not fallback_to_builtin:
-                    raise RuntimeError(
-                        f"Custom wake word model at {resolved_path} failed validation/load: {exc}"
-                    ) from exc
-                logger.warning(
-                    "Custom wake word model at %s failed validation/load (%s). "
-                    "Falling back to built-in keyword '%s'.",
-                    resolved_path,
-                    exc,
-                    fallback_keyword,
-                )
-                fallback_model, fallback_label = _load_builtin_openwakeword_model(
-                    keyword=fallback_keyword,
-                    inference_framework=inference_framework,
-                    fallback_keyword=fallback_keyword,
-                )
-                return fallback_model, WakeWordModelSelection(
-                    requested_backend=resolved_backend,
-                    active_backend="openwakeword",
-                    requested_phrase=keyword,
-                    active_label=fallback_label,
-                    requested_model_path=model_path,
-                    resolved_model_path=str(resolved_path),
-                    used_fallback=True,
-                    fallback_keyword=fallback_keyword,
-                    validation_error=str(exc),
-                )
+                return wake_model, selection
+            except PermissionError:
+                reason = "asset_unreadable"
+            except (FileNotFoundError, NotADirectoryError):
+                reason = "asset_missing_or_empty"
+            except Exception:
+                reason = "asset_load_failed"
+
+        asset = "model" if is_onnx else "embedding"
+        if reason == "asset_unreadable":
+            message = f"Custom wake word {asset} file could not be accessed"
+        elif reason == "asset_missing_or_empty":
+            message = f"Custom wake word {asset} not found or empty"
+        else:
+            message = f"Custom wake word {asset} failed validation/load"
         if not fallback_to_builtin:
-            raise RuntimeError(f"Custom wake word model not found at {resolved_path}")
+            if reason == "asset_unreadable":
+                raise WakeWordAssetAccessError(message)
+            raise RuntimeError(message)
+
         logger.warning(
-            "Custom wake word model not found at %s. Falling back to built-in keyword '%s'.",
-            resolved_path,
-            fallback_keyword,
+            "%s. Falling back to built-in.",
+            message,
+            extra={"event": "wakeword_asset_fallback", "reason": reason},
         )
-        fallback_model, fallback_label = _load_builtin_openwakeword_model(
+        fallback_model, fallback_label, _ = _load_builtin_openwakeword_model(
             keyword=fallback_keyword,
             inference_framework=inference_framework,
             fallback_keyword=fallback_keyword,
         )
-        return fallback_model, WakeWordModelSelection(
-            requested_backend=resolved_backend,
+        return fallback_model, replace(
+            selection,
             active_backend="openwakeword",
-            requested_phrase=keyword,
             active_label=fallback_label,
-            requested_model_path=model_path,
-            resolved_model_path=str(resolved_path),
             used_fallback=True,
-            fallback_keyword=fallback_keyword,
+            validation_error=reason,
         )
 
-    if resolved_backend == "custom_embedding":
-        resolved_path = resolve_custom_wakeword_embedding_path(keyword, embedding_path)
-        if resolved_path.is_file() and resolved_path.stat().st_size > 0:
-            try:
-                embedding = load_embedding(resolved_path)
-                return EmbeddingWakeWordModel(
-                    embedding, label=resolved_path.stem
-                ), WakeWordModelSelection(
-                    requested_backend=resolved_backend,
-                    active_backend="custom_embedding",
-                    requested_phrase=keyword,
-                    active_label=resolved_path.stem,
-                    requested_embedding_path=embedding_path,
-                    resolved_embedding_path=str(resolved_path),
-                    fallback_keyword=fallback_keyword,
-                )
-            except Exception as exc:
-                if not fallback_to_builtin:
-                    raise RuntimeError(
-                        f"Custom wake word embedding at {resolved_path} failed validation/load: {exc}"
-                    ) from exc
-                logger.warning(
-                    "Custom wake word embedding at %s failed validation/load (%s). "
-                    "Falling back to built-in keyword '%s'.",
-                    resolved_path,
-                    exc,
-                    fallback_keyword,
-                )
-                fallback_model, fallback_label = _load_builtin_openwakeword_model(
-                    keyword=fallback_keyword,
-                    inference_framework=inference_framework,
-                    fallback_keyword=fallback_keyword,
-                )
-                return fallback_model, WakeWordModelSelection(
-                    requested_backend=resolved_backend,
-                    active_backend="openwakeword",
-                    requested_phrase=keyword,
-                    active_label=fallback_label,
-                    requested_embedding_path=embedding_path,
-                    resolved_embedding_path=str(resolved_path),
-                    used_fallback=True,
-                    fallback_keyword=fallback_keyword,
-                    validation_error=str(exc),
-                )
-        if not fallback_to_builtin:
-            raise RuntimeError(f"Custom wake word embedding not found at {resolved_path}")
-        logger.warning(
-            "Custom wake word embedding not found at %s. Falling back to built-in keyword '%s'.",
-            resolved_path,
-            fallback_keyword,
-        )
-        fallback_model, fallback_label = _load_builtin_openwakeword_model(
-            keyword=fallback_keyword,
-            inference_framework=inference_framework,
-            fallback_keyword=fallback_keyword,
-        )
-        return fallback_model, WakeWordModelSelection(
-            requested_backend=resolved_backend,
-            active_backend="openwakeword",
-            requested_phrase=keyword,
-            active_label=fallback_label,
-            requested_embedding_path=embedding_path,
-            resolved_embedding_path=str(resolved_path),
-            used_fallback=True,
-            fallback_keyword=fallback_keyword,
-        )
-
-    resolved_keyword = keyword
-    wake_model, label = _load_builtin_openwakeword_model(
-        keyword=resolved_keyword,
+    wake_model, label, used_fallback = _load_builtin_openwakeword_model(
+        keyword=keyword,
         inference_framework=inference_framework,
         fallback_keyword=fallback_keyword,
     )
@@ -528,7 +478,9 @@ def load_wakeword_model_with_metadata(
         active_backend="openwakeword",
         requested_phrase=keyword,
         active_label=label,
+        used_fallback=used_fallback,
         fallback_keyword=fallback_keyword,
+        validation_error="builtin_keyword_unavailable" if used_fallback else None,
     )
 
 
@@ -607,7 +559,6 @@ def evaluate_wakeword(
 
     predictions = _predict_wakeword_frame(model, audio_frame)
     predictions = {str(key): float(value) for key, value in predictions.items()}
-    logger.debug("Predictions: %s", predictions)
 
     keyword: str | None = None
     confidence = 0.0

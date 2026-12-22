@@ -7,8 +7,131 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
+from rex.assistant_errors import WakeWordError  # noqa: E402
 from rex.wakeword.listener import WakeWordListener, build_default_detector  # noqa: E402
-from rex.wakeword.utils import WakeWordDetectionResult  # noqa: E402
+from rex.wakeword.utils import WakeWordDetectionResult, WakeWordModelSelection  # noqa: E402
+
+
+@pytest.mark.unit
+def test_detector_selection_observes_actual_backend_after_rebuild(monkeypatch):
+    events = []
+    selections = iter(
+        (
+            WakeWordModelSelection(
+                requested_backend="custom_onnx",
+                active_backend="openwakeword",
+                requested_phrase="synthetic-private-phrase",
+                active_label="hey jarvis",
+                used_fallback=True,
+                validation_error="asset_missing_or_empty",
+            ),
+            WakeWordModelSelection(
+                requested_backend="custom_onnx",
+                active_backend="custom_onnx",
+                requested_phrase="synthetic-private-phrase",
+                active_label="synthetic-private-label",
+                resolved_model_path="synthetic-private-path",
+            ),
+        )
+    )
+
+    def load_model(**_kwargs):
+        return object(), next(selections)
+
+    monkeypatch.setattr("rex.wakeword.listener.load_wakeword_model_with_metadata", load_model)
+    listener = build_default_detector(
+        chunk_duration=1,
+        sample_rate=16000,
+        backend="custom_onnx",
+        event_callback=events.append,
+    )
+    listener.reset(reason="post_interaction")
+    listener.reset(reason="post_interaction")  # A failed rebuild keeps the installed detector.
+
+    assert [event["extra"] for event in events] == [
+        {
+            "event": "wakeword_detector_selected",
+            "backend": "openwakeword",
+            "fallback_reason": "asset_missing_or_empty",
+        },
+        {"event": "wakeword_detector_selected", "backend": "custom_onnx", "fallback_reason": None},
+    ]
+    assert listener._backend == "custom_onnx"
+
+
+@pytest.mark.unit
+def test_detector_failures_keep_private_details_out_of_logs_and_events(caplog):
+    private_detail = "synthetic-private-detector-detail"
+    events = []
+
+    def fail(*_args):
+        raise RuntimeError(private_detail)
+
+    listener = WakeWordListener(
+        fail,
+        poll_interval=0,
+        reset_detector=fail,
+        rebuild_detector=fail,
+        fallback_detector_factory=fail,
+        event_callback=events.append,
+    )
+
+    async def source():
+        listener.stop()
+        return np.zeros(1600, dtype=np.float32)
+
+    async def run():
+        assert [frame async for frame in listener.listen(source)] == []
+        await listener._activate_fallback(audio_rms=0, audio_peak=0, confidence=0.95)
+
+    with caplog.at_level(logging.DEBUG, logger="rex.wakeword.listener"):
+        asyncio.run(run())
+        listener.reset()
+        listener.reset(reason="accepted_wake")
+        listener.reset(reason="post_interaction")
+
+    assert {getattr(record, "event", None) for record in caplog.records} >= {
+        "wakeword_detector_failed",
+        "wakeword_backend_fallback_disabled",
+        "wakeword_detector_reset_failed",
+        "wakeword_detector_rebuild_failed",
+    }
+    assert any(event["extra"]["event"] == "wakeword_backend_fallback_disabled" for event in events)
+    assert private_detail not in caplog.text
+    assert private_detail not in repr(events)
+
+
+@pytest.mark.unit
+def test_listener_ends_after_consecutive_inference_failures(caplog):
+    private_detail = "synthetic-private-detector-detail"
+    events = []
+    # Each good frame clears the failure streak, even when it does not wake Rex.
+    outcomes = iter([False, None, None, True, None, None, None, True])
+    frame = np.zeros(1600, dtype=np.float32)
+
+    def detector(_frame):
+        outcome = next(outcomes, None)
+        if outcome is None:
+            raise RuntimeError(private_detail)
+        return outcome
+
+    async def source():
+        return frame
+
+    async def run():
+        listener = WakeWordListener(detector, poll_interval=0, event_callback=events.append)
+        async with asyncio.timeout(2):
+            async for _frame in listener.listen(source):
+                assert next(accepted, False), "A failed listener accepted another wake"
+
+    accepted = iter([True])
+    with pytest.raises(WakeWordError, match="Wake-word detector stopped processing audio"):
+        asyncio.run(run())
+
+    assert next(outcomes) is True
+    assert events[-1]["extra"]["event"] == "wakeword_listener_loop_exited"
+    assert private_detail not in caplog.text
+    assert private_detail not in repr(events)
 
 
 @pytest.mark.unit
@@ -499,6 +622,7 @@ def test_wakeword_listener_fallback_activation_events_emitted():
     )
 
     events_emitted: list[str] = []
+    detector_selections = []
 
     def event_callback(payload: dict) -> None:
         extra = payload.get("extra", {})
@@ -506,6 +630,8 @@ def test_wakeword_listener_fallback_activation_events_emitted():
             event_name = str(extra.get("event", ""))
             if event_name:
                 events_emitted.append(event_name)
+            if event_name == "wakeword_detector_selected":
+                detector_selections.append(extra)
 
     def fallback_detector(_frame):
         return _quiet_result(triggered=False, confidence=0.1)
@@ -545,6 +671,13 @@ def test_wakeword_listener_fallback_activation_events_emitted():
     asyncio.run(run())
     assert "high_confidence_silence" in events_emitted
     assert "wakeword_backend_fallback_activated" in events_emitted
+    assert detector_selections == [
+        {
+            "event": "wakeword_detector_selected",
+            "backend": "openwakeword",
+            "fallback_reason": "custom_model_unreliable",
+        }
+    ]
 
 
 @pytest.mark.unit

@@ -19,6 +19,7 @@ REQUIRED_BRIDGES = {
     "rex_ha_mutation_bridge.py",
     "rex_history_bridge.py",
     "rex_identity_bridge.py",
+    "rex_local_model_discovery_bridge.py",
     "rex_memories_bridge.py",
     "rex_microphone_foreground_bridge.py",
     "rex_notifications_bridge.py",

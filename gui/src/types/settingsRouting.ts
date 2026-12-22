@@ -17,8 +17,3 @@ export function settingsCategoryFromSearch(search: URLSearchParams): SettingsCat
   const requested = search.get('section')
   return SETTINGS_CATEGORY_IDS.find((category) => category === requested) ?? 'general'
 }
-
-export function settingsCategoryFromHash(hash: string): SettingsCategoryId {
-  const query = hash.includes('?') ? hash.slice(hash.indexOf('?') + 1) : ''
-  return settingsCategoryFromSearch(new URLSearchParams(query))
-}

@@ -11,7 +11,7 @@ import { TimerAgentPermission } from './TimerAgentPermission'
 import { FileAgentReview } from './FileAgentReview'
 import { useAgentConsentStatus, useFocusedPermissionStatus } from './useAgentPermissionStatus'
 
-let nextMcpOperation = 0
+let nextMcpRequestId = 0
 
 function AgentMemoryNote({ agent }: { agent: WorkspaceAgent }): React.ReactElement {
   const { agentId, scope } = agent
@@ -140,25 +140,25 @@ function AgentMemoryNote({ agent }: { agent: WorkspaceAgent }): React.ReactEleme
   )
 }
 
-function DisabledMcpDrafts({ scope }: { scope: string }): React.ReactElement {
+export function DisabledMcpDrafts({ scope }: { scope: string }): React.ReactElement {
   const [result, setResult] = useState<McpDraftsResult | null>(null)
   const [review, setReview] = useState<{ serverId: string; result: McpCatalogReviewResult | null } | null>(null)
   const [editor, setEditor] = useState<{ creating: boolean; serverId: string; endpoint: string } | null>(null)
   const [editStatus, setEditStatus] = useState<{ creating: boolean; status: McpDraftEditResult['status'] } | null>(null)
   const [saving, setSaving] = useState(false)
   const pending = useRef<number | null>(null)
-  const visible = useRef(false)
+  const inventory = useRef<Extract<McpDraftsResult, { status: 'ready' }> | null>(null)
   const [retry, setRetry] = useState(0)
 
-  useEffect(() => {
-    let request = 0
+  useLayoutEffect(() => {
+    let request: number | null = null
     function retire(): void {
-      request += 1
-      visible.current = false
-      if (pending.current !== null) {
-        void window.rex.cancelMcpDraftOperation(pending.current).catch(() => {})
-        pending.current = null
+      inventory.current = null
+      if (request !== null) {
+        void window.rex.cancelMcpDraftOperation(request).catch(() => {})
+        request = null
       }
+      pending.current = null
     }
     function clear(): void {
       retire()
@@ -174,14 +174,19 @@ function DisabledMcpDrafts({ scope }: { scope: string }): React.ReactElement {
     function load(): void {
       clear()
       if (document.hidden || !document.hasFocus()) return
-      const current = request
-      window.rex.listMcpDrafts(scope).then(
+      const current = ++nextMcpRequestId
+      request = current
+      window.rex.listMcpDrafts(scope, current).then(
         (value) => {
-          if (current !== request) return
-          visible.current = value.status === 'ready'
+          if (current !== request || document.hidden || !document.hasFocus()) return
+          inventory.current = value.status === 'ready' ? value : null
           setResult(value)
         },
-        () => { if (current === request) setResult({ status: 'unavailable' }) }
+        () => {
+          if (current === request && !document.hidden && document.hasFocus()) {
+            setResult({ status: 'unavailable' })
+          }
+        }
       )
     }
     load()
@@ -197,22 +202,28 @@ function DisabledMcpDrafts({ scope }: { scope: string }): React.ReactElement {
   }, [retry, scope])
 
   async function inspect(serverId: string): Promise<void> {
-    if (result?.status !== 'ready' || !visible.current || document.hidden || !document.hasFocus() ||
+    if (result?.status !== 'ready' || inventory.current !== result || document.hidden || !document.hasFocus() ||
       pending.current !== null) return
-    const requestId = ++nextMcpOperation
+    const requestId = ++nextMcpRequestId
     pending.current = requestId
     setReview({ serverId, result: null })
     const outcome = await window.rex.reviewMcpCatalog(scope, serverId, result.visit, requestId)
       .catch((): McpCatalogReviewResult => ({ status: 'unavailable' }))
     if (pending.current !== requestId) return
     pending.current = null
+    if (document.hidden || !document.hasFocus()) {
+      inventory.current = null
+      setResult(null)
+      setReview(null)
+      return
+    }
     setReview({ serverId, result: outcome })
   }
 
   async function saveEndpoint(): Promise<void> {
-    if (!editor || result?.status !== 'ready' || !visible.current || document.hidden ||
+    if (!editor || result?.status !== 'ready' || inventory.current !== result || document.hidden ||
       !document.hasFocus() || pending.current !== null) return
-    const requestId = ++nextMcpOperation
+    const requestId = ++nextMcpRequestId
     pending.current = requestId
     setEditStatus(null)
     setSaving(true)
@@ -225,7 +236,7 @@ function DisabledMcpDrafts({ scope }: { scope: string }): React.ReactElement {
     setSaving(false)
     setEditStatus({ creating: editor.creating, status: outcome.status })
     if (outcome.status === 'invalid' || outcome.status === 'cancelled') return
-    visible.current = false
+    inventory.current = null
     setResult(null)
     setRetry(value => value + 1)
   }
@@ -306,7 +317,7 @@ function DisabledMcpDrafts({ scope }: { scope: string }): React.ReactElement {
       )}
       {result.drafts.some(draft => draft.transport === 'http') && (
         <p className="text-xs text-text-secondary">
-          Inspecting connects to the saved loopback server to read its catalog. Tools stay disabled.
+          Inspecting reads catalog names from the saved loopback server. This connection stays disabled.
         </p>
       )}
       <ul className="space-y-2">
@@ -345,6 +356,19 @@ function DisabledMcpDrafts({ scope }: { scope: string }): React.ReactElement {
                         {review.result.tools.map(name => <li key={name}>{name}</li>)}
                       </ul>
                     )}
+                    {([
+                      ['Resources', review.result.resources],
+                      ['Prompts', review.result.prompts]
+                    ] as const).map(([label, names]) => names !== null && (
+                      <div key={label} className="mt-1">
+                        <p>{label}{names.length === 0 && ' (none listed)'}</p>
+                        {names.length > 0 && (
+                          <ul className="list-disc pl-5">
+                            {names.map((name, index) => <li key={index}>{name}</li>)}
+                          </ul>
+                        )}
+                      </div>
+                    ))}
                   </>
                 )}
               </div>

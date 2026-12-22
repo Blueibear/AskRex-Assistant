@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -85,6 +86,81 @@ def _count(db_path, table: str) -> int:
         return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
     finally:
         conn.close()
+
+
+def test_desktop_pairing_uses_gateway_endpoint_and_pins(mobile_env, monkeypatch, clock):
+    from bridge import rex_pairing_bridge
+    from rex.config import MobileApiConfig
+    from rex.mobile_api.app import create_mobile_app
+    from rex.mobile_api.services import MobileApiServices
+    from rex.mobile_api.tls import CERT_FILENAME, TLS_SUBDIR, MobileTlsConfigurationError
+    from tests.mobile_api.conftest import TEST_JWT_SECRET
+
+    user_id = create_user("pair-managed", "synthetic-pairing-password", admin=True)
+    db_path = mobile_env / "users.db"
+    config = MobileApiConfig(enabled=True, host="127.0.0.1", port=9765, require_tls=True)
+    monkeypatch.setattr(rex_pairing_bridge, "default_users_db_path", lambda: db_path)
+    monkeypatch.setattr(
+        rex_pairing_bridge, "load_config", lambda: SimpleNamespace(mobile_api=config)
+    )
+    request = {
+        "action": "create_challenge",
+        "data_scope": "private",
+        "user": user_id,
+        "approver": user_id,
+    }
+
+    with pytest.raises(MobileTlsConfigurationError, match="Start the mobile gateway"):
+        rex_pairing_bridge.dispatch(request)
+    assert not (mobile_env / TLS_SUBDIR / CERT_FILENAME).exists()
+
+    services = MobileApiServices.build(
+        config, db_path=db_path, clock=clock, jwt_secret=TEST_JWT_SECRET
+    )
+    gateway = create_mobile_app(config=config, services=services)
+    assert services.transport_binding is not None
+    challenge = rex_pairing_bridge.dispatch(request)["challenge"]
+    assert challenge["server_url"] == services.transport_binding.server_url
+    assert (
+        challenge["certificate_fingerprint"] == services.transport_binding.certificate_fingerprint
+    )
+    assert challenge["spki_pins"] == list(services.transport_binding.spki_pins)
+    proof = SimpleNamespace(**challenge, nonce_b64=challenge["nonce"])
+    response = gateway.test_client().post(
+        "/mobile/pairing/submit",
+        json=_payload(proof, generate_p256_private_key()),
+        base_url=challenge["server_url"],
+    )
+    assert response.status_code == 202
+    assert response.get_json()["status"] == "pending"
+    assert _count(db_path, "mobile_device_grants") == 0
+
+    request_id = response.get_json()["request_id"]
+    owner = {**request, "action": "list_pending"}
+    other_user = create_user("pair-other", "synthetic-other-password")
+    other = {**owner, "user": other_user, "approver": other_user}
+    assert [item["request_id"] for item in rex_pairing_bridge.dispatch(owner)["requests"]] == [
+        request_id
+    ]
+    assert rex_pairing_bridge.dispatch(other)["requests"] == []
+    for action in ("approve", "deny"):
+        with pytest.raises(PairingError, match="not pending"):
+            rex_pairing_bridge.dispatch({**other, "action": action, "request_id": request_id})
+    grant = rex_pairing_bridge.dispatch({**owner, "action": "approve", "request_id": request_id})[
+        "grant"
+    ]
+    assert grant["user_id"] == user_id
+    assert rex_pairing_bridge.dispatch({**other, "action": "list_devices"})["devices"] == []
+    revocation = {"action": "revoke", "device_id": grant["device_id"]}
+    assert rex_pairing_bridge.dispatch({**other, **revocation})["revoked"] is False
+    assert rex_pairing_bridge.dispatch({**owner, **revocation})["revoked"] is True
+
+    bad_config = config.model_copy(update={"advertised_port": config.port + 1})
+    monkeypatch.setattr(
+        rex_pairing_bridge, "load_config", lambda: SimpleNamespace(mobile_api=bad_config)
+    )
+    with pytest.raises(MobileTlsConfigurationError, match="same address and port"):
+        rex_pairing_bridge.dispatch(request)
 
 
 def test_password_login_does_not_create_device_or_grant(client, services, mobile_env):

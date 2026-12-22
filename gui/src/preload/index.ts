@@ -4,6 +4,8 @@ import type {
   Settings,
   SetSettingsResponse,
   VoiceTranscriptEntry,
+  VoiceStateListener,
+  VoiceStateUpdate,
   VoiceInfo,
   VoiceEnrollment,
   Task,
@@ -144,7 +146,7 @@ function makeSendChatStream(
 let voiceCleanup: (() => void) | null = null
 
 function attachVoiceSession(
-  onStateChange: (state: string) => void,
+  onStateChange: VoiceStateListener,
   onTranscript: (entry: VoiceTranscriptEntry) => void,
   onError: (error: string) => void,
   onStatus?: (status: string, label: string) => void
@@ -154,8 +156,8 @@ function attachVoiceSession(
     voiceCleanup = null
   }
 
-  function stateHandler(_e: unknown, data: { state: string }): void {
-    onStateChange(data.state)
+  function stateHandler(_e: unknown, data: VoiceStateUpdate): void {
+    onStateChange(data.state, data.wakeDetector)
   }
   function transcriptHandler(_e: unknown, data: VoiceTranscriptEntry): void {
     onTranscript(data)
@@ -188,7 +190,7 @@ function attachVoiceSession(
 }
 
 function makeStartVoice(
-  onStateChange: (state: string) => void,
+  onStateChange: VoiceStateListener,
   onTranscript: (entry: VoiceTranscriptEntry) => void,
   onError: (error: string) => void,
   onStatus?: (status: string, label: string) => void,
@@ -256,6 +258,11 @@ const rexAPI = {
     }
     ipcRenderer.on('rex:turnStatus', handler)
     return () => ipcRenderer.removeListener('rex:turnStatus', handler)
+  },
+  onOpenVoiceSettings: (cb: () => void): (() => void) => {
+    const handler = (): void => cb()
+    ipcRenderer.on('rex:openVoiceSettings', handler)
+    return () => ipcRenderer.removeListener('rex:openVoiceSettings', handler)
   },
   getSettings: (section: string): Promise<Settings> =>
     ipcRenderer.invoke('rex:getSettings', section),
@@ -333,7 +340,7 @@ const rexAPI = {
   exportTurnDiagnostics: (id) => ipcRenderer.invoke('rex:exportTurnDiagnostics', id),
   cancelTurnDiagnostics: (id) => ipcRenderer.invoke('rex:cancelTurnDiagnostics', id),
   cancelDesktopAgent: (id) => ipcRenderer.invoke('rex:cancelDesktopAgent', id),
-  listMcpDrafts: (scope: string) => ipcRenderer.invoke('rex:listMcpDrafts', scope),
+  listMcpDrafts: (scope: string, requestId: number) => ipcRenderer.invoke('rex:listMcpDrafts', scope, requestId),
   reviewMcpCatalog: (scope: string, serverId: string, visit: number, requestId: number) =>
     ipcRenderer.invoke('rex:reviewMcpCatalog', scope, serverId, visit, requestId),
   replaceMcpEndpoint: (scope: string, serverId: string, visit: number, requestId: number, endpoint: string) =>
@@ -376,6 +383,8 @@ const rexAPI = {
   cancelChatGptPlan: (requestId) => ipcRenderer.invoke('rex:cancelChatGptPlan', requestId),
   getContextPrivacy: (): Promise<ContextPrivacyResponse> =>
     ipcRenderer.invoke('rex:getContextPrivacy'),
+  reviewDreamingConflicts: (): Promise<ContextPrivacyResponse> =>
+    ipcRenderer.invoke('rex:reviewDreamingConflicts'),
   updateContextPrivacy: (
     command: string,
     payload: Record<string, unknown>

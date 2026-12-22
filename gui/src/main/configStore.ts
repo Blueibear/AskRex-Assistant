@@ -48,9 +48,19 @@ export function readRexConfig(): Record<string, unknown> {
   }
 }
 export function readRexConfigStrict(): Record<string, unknown> {
-  const p = getRexConfigPath()
-  if (!existsSync(p)) return {}
-  const parsed = JSON.parse(readFileSync(p, 'utf8')) as unknown
+  let document: string
+  try {
+    document = readFileSync(getRexConfigPath(), 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    throw new Error('AskRex could not read its runtime settings.', { cause: error })
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(document) as unknown
+  } catch {
+    throw new Error('AskRex runtime settings contain invalid JSON.')
+  }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('rex_config.json must contain a JSON object')
   }

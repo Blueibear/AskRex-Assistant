@@ -1,5 +1,5 @@
 import type { Settings } from '../types/ipc'
-import { readRexConfig, writeRexConfig } from './configStore'
+import { readRexConfigStrict, writeRexConfig } from './configStore'
 import { normalizeAiModelRouting, normalizeGuiAiProvider, toRuntimeAiProvider } from './aiSettings'
 import { normalizeAutonomyMode } from './autonomySettings'
 import { buildVoiceSettings, defaultCustomWakeWordAssetPath, wakeWordIdToPhrase } from './voiceSettings'
@@ -17,8 +17,9 @@ export interface MirrorResult {
  * rather than reporting a false "Saved" state (S4).
  */
 export function mirrorToRexConfig(section: string, values: Settings): MirrorResult {
+  if (!['ai', 'voice', 'general', 'integrations', 'system'].includes(section)) return { ok: true }
   try {
-    const rexConfig = readRexConfig()
+    const rexConfig = readRexConfigStrict()
 
     if (section === 'ai') {
       const models = ((rexConfig.models ?? {}) as Record<string, unknown>)
@@ -85,7 +86,7 @@ export function mirrorToRexConfig(section: string, values: Settings): MirrorResu
     }
 
     if (section === 'voice') {
-      const voice = buildVoiceSettings(values)
+      const voice = buildVoiceSettings(values, rexConfig)
       const models = ((rexConfig.models ?? {}) as Record<string, unknown>)
       if (typeof voice.ttsEngine === 'string') models.tts_provider = voice.ttsEngine
       if (typeof voice.ttsVoice === 'string') models.tts_voice = voice.ttsVoice

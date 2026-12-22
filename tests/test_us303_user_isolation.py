@@ -212,6 +212,7 @@ class TestGenerateReplyAttribution:
         a._action_dispatcher = ad
         a._llm = MagicMock()
         a._llm.model_name = "m"
+        a._llm.loaded_context_metadata_for_request.return_value = (None, None)
 
     def test_cached_answer_not_shared_across_active_users(self):
         a = _make_assistant(user_id="default")
@@ -256,6 +257,7 @@ class TestGenerateReplyAttribution:
         a._intent_router = ir
         a._llm = MagicMock()
         a._llm.model_name = "m"
+        a._llm.loaded_context_metadata_for_request.return_value = (None, None)
 
         captured: dict = {}
 
@@ -317,6 +319,7 @@ class TestGenerateReplySuggestionIsolation:
         a._action_dispatcher = ad
         a._llm = MagicMock()
         a._llm.model_name = "m"
+        a._llm.loaded_context_metadata_for_request.return_value = (None, None)
         return a, engine
 
     def test_other_users_yes_does_not_accept_pending(self, tmp_path):

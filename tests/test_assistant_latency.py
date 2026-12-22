@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import rex.assistant as assistant_module
 from rex.actions.dispatcher import ActionDispatcher
+from rex.context.builder import ContextPackage
 from rex.latency import LatencyTrace
 from rex.model_router import ModelRouter
 
@@ -181,7 +182,7 @@ class _ResultHandler:
 def test_action_dispatcher_records_tool_and_llm_segments() -> None:
     dispatcher = ActionDispatcher(
         context_builder=SimpleNamespace(
-            build=lambda *args, **kwargs: SimpleNamespace(
+            build=lambda *args, **kwargs: ContextPackage(
                 messages=[{"role": "user", "content": "benchmark"}],
                 prompt="benchmark",
             )
@@ -191,7 +192,7 @@ def test_action_dispatcher_records_tool_and_llm_segments() -> None:
         tool_dispatcher=_ToolDispatcher(),
     )
     trace = LatencyTrace(channel="chat", provider="transformers", model="bench-model")
-    context = SimpleNamespace(
+    context = ContextPackage(
         messages=[{"role": "user", "content": "benchmark"}], prompt="benchmark"
     )
 
@@ -227,7 +228,7 @@ def test_action_dispatcher_builds_tool_context_for_effective_user() -> None:
 
     dispatcher = ActionDispatcher(
         context_builder=SimpleNamespace(
-            build=lambda *args, **kwargs: SimpleNamespace(
+            build=lambda *args, **kwargs: ContextPackage(
                 messages=[{"role": "user", "content": "benchmark"}],
                 prompt="benchmark",
             )
@@ -237,7 +238,7 @@ def test_action_dispatcher_builds_tool_context_for_effective_user() -> None:
         build_tool_context_fn=build_tool_context,
     )
 
-    context = SimpleNamespace(
+    context = ContextPackage(
         messages=[{"role": "user", "content": "benchmark"}], prompt="benchmark"
     )
     asyncio.run(

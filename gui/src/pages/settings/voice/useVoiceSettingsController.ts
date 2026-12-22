@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
-import type { Settings, SetupAudioDevice, VoiceEnrollment, VoiceInfo, VoiceSettings, WakeWordInfo, WakeWordStatus } from '../../../types/ipc'
+import type { Settings, VoiceEnrollment, VoiceInfo, VoiceSettings, WakeWordInfo, WakeWordStatus } from '../../../types/ipc'
+import type { RuntimeAudioInventory } from './RuntimeAudioDeviceSelectors'
 import { useToast } from '../../../components/ui/Toast'
 import { useMicrophoneCapture } from '../../../components/voice/useMicrophoneCapture'
 import type { MediaDeviceOption } from './voiceHelpers'
@@ -85,7 +86,8 @@ export function useVoiceSettingsController() {
   const [loading, setLoading] = useState(true)
   const [mics, setMics] = useState<MediaDeviceOption[]>([])
   const [speakers, setSpeakers] = useState<MediaDeviceOption[]>([])
-  const [runtimeAudioDevices, setRuntimeAudioDevices] = useState<SetupAudioDevice[]>([])
+  const [runtimeAudio, setRuntimeAudio] = useState<RuntimeAudioInventory>({ status: 'checking' })
+  const [runtimeAudioScan, setRuntimeAudioScan] = useState(0)
   const [savedField, setSavedField] = useState<keyof VoiceSettings | null>(null)
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<'ok' | 'error' | null>(null)
@@ -190,14 +192,6 @@ export function useVoiceSettingsController() {
         })
     }
 
-    window.rex.getSetupAudioDevices()
-      .then((result) => {
-        setRuntimeAudioDevices(result.ok ? result.devices : [])
-      })
-      .catch(() => {
-        setRuntimeAudioDevices([])
-      })
-
     // Load settings
     window.rex
       .getSettings('voice')
@@ -212,6 +206,26 @@ export function useVoiceSettingsController() {
     loadEnrollmentState()
     loadWakeWords()
   }, [addToast])
+
+  useEffect(() => {
+    let active = true
+    window.rex.getSetupAudioDevices()
+      .then((result) => {
+        if (!active) return
+        setRuntimeAudio(result.ok && Array.isArray(result.devices)
+          ? { status: 'ready', devices: result.devices }
+          : { status: 'unavailable' })
+      })
+      .catch(() => {
+        if (active) setRuntimeAudio({ status: 'unavailable' })
+      })
+    return () => { active = false }
+  }, [runtimeAudioScan])
+
+  function refreshRuntimeAudio(): void {
+    setRuntimeAudio({ status: 'checking' })
+    setRuntimeAudioScan((scan) => scan + 1)
+  }
 
   useEffect(() => {
     if (!loading) {
@@ -614,7 +628,8 @@ export function useVoiceSettingsController() {
     loading,
     mics,
     speakers,
-    runtimeAudioDevices,
+    runtimeAudio,
+    refreshRuntimeAudio,
     savedField,
     testing,
     testResult,

@@ -505,7 +505,7 @@ def test_commute_assembly_reads_only_sources_used_for_advice(commute, monkeypatc
         knowledge_base, "get_knowledge_base", lambda: unrelated_reads.append("uploads")
     )
     monkeypatch.setattr(
-        user_facts, "recall_all", lambda _owner: unrelated_reads.append("memory") or {}
+        user_facts, "recall_records", lambda _owner: unrelated_reads.append("memory") or {}
     )
     monkeypatch.setattr(
         assistant, "_get_or_create_active_context_store", lambda: unrelated_reads.append("active")

@@ -95,13 +95,18 @@ The internal DREAM-01 batch worker requires an explicit, private owner policy an
 an independently confirmed idle runtime. A foreground turn in the same process
 invalidates the captured idle window, even if the turn ends during the batch.
 The worker uses no model or tools. It records a bounded cursor and exact duplicate
-row links in a separate private checkpoint tied to the source snapshot. The
-original snapshot stays intact. After an append, the worker verifies a digest of
-the processed prefix and resumes from its cursor. Edits that change that prefix
-require a fresh scan. Future-dated entries are reconsidered at their creation
+row links in a separate private checkpoint tied to the source snapshot. It also
+links differing scalar values for the same named preference field or the same
+fact topic and named field when both records have a recorded creation source.
+These links flag possible disagreements. The worker keeps both observations
+and leaves their authority and retrieval unchanged. The
+original snapshot stays intact. The worker verifies the processed prefix after
+an append and resumes from its cursor. After an edit or deletion, it keeps the
+last matching batch and discards links from the changed suffix before resuming.
+Future-dated entries are reconsidered at their creation
 time even if the source stays unchanged. A backward clock change also triggers
 a fresh scan. Entries with an expiration stay out of the derived links. Older
-checkpoints lacking a prefix digest or scan time are rebuilt once. The snapshot
+checkpoints lacking a prefix digest, scan time, or structured index are rebuilt once. The snapshot
 read and prefix verification remain bounded full-file work.
 The worker stages the checkpoint before trying the existing source write lock
 without waiting. If a writer holds it, the batch defers. The worker verifies the
@@ -112,9 +117,15 @@ An explicitly selected rehearsal owner gets a daily schedule bound to that
 owner. Another owner cannot inherit its pending runs. An older unbound
 schedule starts a fresh daily interval when the rehearsal owner is selected.
 
-The checkpoint is for internal review. Owners can withdraw consent and clear
-derived progress through Desktop Context & Privacy. Production scheduling,
-contradiction review, and installed idle measurements remain pending. Routine
+In Desktop Context & Privacy, the current owner can review up to ten saved
+candidate pairs with their creation time and source while consent is active.
+An edited source, renewed consent, or a retired desktop visit requires a fresh
+review. A changed snapshot needs another rehearsal batch before review.
+Owners can withdraw consent and clear derived progress. Clearing progress or
+reopening an eligible batch removes abandoned stages under the checkpoint lock.
+Older readers that cannot parse the current format can start with a cleared
+derived checkpoint. Production scheduling, general disagreement detection,
+and installed idle measurements remain pending. Routine
 memory reads and writes do not invoke the batch worker.
 
 ### Features

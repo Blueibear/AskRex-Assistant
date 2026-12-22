@@ -5,12 +5,39 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from rex import file_transactions
+from rex.context import source_policy
 from rex.context.source_policy import (
     AudienceScope,
     ContextSourcePolicyStore,
     ContextSourceType,
     DisclosurePolicy,
 )
+
+
+def test_locked_redirect_check_precedes_policy_stage_cleanup(tmp_path, monkeypatch) -> None:
+    store = ContextSourcePolicyStore(tmp_path)
+    owner_root = tmp_path / "user1"
+    stage = owner_root / "context" / ".source_policy.json.abcdefgh.tmp"
+    stage.parent.mkdir(parents=True)
+    stage.touch()
+    lock_acquired = False
+    try_os_lock = file_transactions._try_os_lock
+
+    def remember_acquisition(handle):
+        nonlocal lock_acquired
+        lock_acquired = try_os_lock(handle)
+        return lock_acquired
+
+    monkeypatch.setattr(file_transactions, "_try_os_lock", remember_acquisition)
+    monkeypatch.setattr(
+        source_policy, "is_redirected_path", lambda path: lock_acquired and path == owner_root
+    )
+    with pytest.raises(ValueError, match="redirected path"), store.hold_dreaming_consent("user1"):
+        pytest.fail("a redirected policy path must stay unavailable")
+
+    assert lock_acquired
+    assert stage.is_file()
 
 
 def test_private_source_is_filtered_before_retrieval(tmp_path) -> None:

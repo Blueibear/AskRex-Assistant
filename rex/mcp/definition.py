@@ -55,6 +55,11 @@ class McpServerDefinition:
     enabled: bool = False
     request_timeout_seconds: float = 30.0
     max_message_bytes: int = 1_048_576
+    saved_revision: str | None = field(default=None, kw_only=True, compare=False, repr=False)
+
+    def matches_saved_revision(self, other: McpServerDefinition | None) -> bool:
+        """Compare configuration and the revision assigned by the draft store."""
+        return other is not None and self == other and self.saved_revision == other.saved_revision
 
     @property
     def configuration_health(self) -> Literal["disabled", "configured"]:
@@ -68,6 +73,12 @@ class McpServerDefinition:
         validate_workspace_scope(self.workspace_scope)
         if type(self.enabled) is not bool:
             raise ValueError("invalid MCP enablement value")
+        if self.saved_revision is not None and (
+            self.endpoint is None
+            or not isinstance(self.saved_revision, str)
+            or re.fullmatch(r"[0-9a-f]{32}", self.saved_revision) is None
+        ):
+            raise ValueError("invalid MCP saved revision")
         if self.endpoint is not None:
             if (
                 self.enabled

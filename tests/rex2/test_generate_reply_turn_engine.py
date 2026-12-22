@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -10,6 +11,7 @@ import pytest
 from rex.actions.dispatcher import ActionResult
 from rex.assistant import Assistant
 from rex.assistant_errors import IdentityRequiredError
+from rex.context.builder import ContextPackage
 from rex.intent.router import IntentResult
 from rex.response.builder import FinalResponse
 from rex.runtime.events import EventKind, TurnEventStream
@@ -44,8 +46,8 @@ def _assistant(*, user_id: str | None = "james") -> Assistant:
     assistant._llm = MagicMock()
     assistant._llm.model_name = "test-model"
     assistant._context_builder = MagicMock()
-    assistant._context_builder.build.return_value = SimpleNamespace(
-        messages=[], prompt="prompt", system_prompt="system"
+    assistant._context_builder.build.return_value = ContextPackage(
+        prompt="prompt", system_prompt="system"
     )
     assistant._response_builder = MagicMock()
     assistant._response_builder.check_cache.return_value = None
@@ -62,6 +64,218 @@ def _unhandled_intent(assistant: Assistant) -> None:
 
 def _final_response(text: str) -> FinalResponse:
     return FinalResponse(text=text, tts_text=text)
+
+
+@pytest.mark.parametrize("enabled", [False, None, "false"])
+def test_disabled_transcripts_do_not_create_files(tmp_path, enabled) -> None:
+    assistant = _assistant(user_id="turn-owner")
+    assistant._settings.transcripts_enabled = enabled
+    assistant._transcripts_dir = tmp_path / "transcripts"
+
+    assistant._record_completion("request", "reply")
+
+    assert not assistant._transcripts_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("runtime", "enabled"),
+    [
+        ({}, True),
+        ({"transcripts_enabled": True}, True),
+        ({"transcripts_enabled": False}, False),
+        ({"transcripts_enabled": "false"}, False),
+        ({"transcripts_enabled": "0"}, False),
+        ({"transcripts_enabled": "true"}, False),
+        ({"transcripts_enabled": None}, False),
+        ({"transcripts_enabled": 0}, False),
+        ({"transcripts_enabled": 1}, False),
+        ({"transcripts_enabled": 1.0}, False),
+        ({"transcripts_enabled": [True]}, False),
+        ({"transcripts_enabled": {"enabled": True}}, False),
+        (None, False),
+        (True, False),
+        ("unexpected-section", False),
+        ([{"transcripts_enabled": True}], False),
+    ],
+)
+def test_json_transcript_preference_controls_completed_turn(
+    tmp_path, monkeypatch, runtime, enabled
+) -> None:
+    from rex.config import build_app_config
+    from rex.config_manager import load_config as load_json_config
+
+    monkeypatch.setattr("rex.config._secret_env_or_vault", lambda *_args: None)
+    path = tmp_path / "rex_config.json"
+    path.write_text(json.dumps({"runtime": runtime}), encoding="utf-8")
+    assert build_app_config({"runtime": runtime}).transcripts_enabled is enabled
+    settings = build_app_config(load_json_config(path))
+    assert settings.transcripts_enabled is enabled
+
+    assistant = _assistant(user_id="turn-owner")
+    assistant._settings = settings
+    assistant._transcripts_dir = tmp_path / "transcripts"
+    assistant._history_store = MagicMock()
+    assistant._record_completion("request", "reply")
+    assert [call.args[:3] for call in assistant._history_store.save_turn.call_args_list] == [
+        ("turn-owner", "user", "request"),
+        ("turn-owner", "assistant", "reply"),
+    ]
+
+    if enabled:
+        (recorded,) = assistant._transcripts_dir.rglob("*.txt")
+        assert recorded.parent == assistant._transcripts_dir / "turn-owner"
+        assert b"user: request" in recorded.read_bytes()
+    else:
+        assert not assistant._transcripts_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("base", "override"),
+    [
+        ({"transcripts_enabled": False}, {"transcripts_enabled": True}),
+        ({"transcripts_enabled": "false"}, {"transcripts_enabled": True}),
+        (None, {"log_level": "INFO"}),
+        ("unexpected-section", {"transcripts_enabled": True}),
+        ({"transcripts_enabled": True}, {"transcripts_enabled": "unexpected-value"}),
+        ({}, None),
+    ],
+)
+def test_profile_cannot_restore_transcripts_after_withdrawal(
+    tmp_path, monkeypatch, caplog, base, override
+) -> None:
+    from rex import config
+
+    monkeypatch.setenv("ASKREX_RUNTIME_DIR", str(tmp_path))
+    path = tmp_path / "rex_config.json"
+    monkeypatch.setenv("ASKREX_CONFIG_PATH", str(path))
+    monkeypatch.setattr(config, "_secret_env_or_vault", lambda *_args: None)
+    monkeypatch.setattr(config, "_cached_config", None)
+    path.write_text("{}", encoding="utf-8")
+    assistant = _assistant(user_id=None)
+    assistant._settings = config.load_config(reload=True)
+    assistant._transcripts_dir = tmp_path / "transcripts"
+    assert assistant._settings.transcripts_enabled is True
+    assistant._record_completion("first", "reply", user_id="turn-owner")
+    (recorded,) = assistant._transcripts_dir.rglob("*.txt")
+    original = recorded.read_bytes()
+    assert b"user: first" in original
+
+    path.write_text(json.dumps({"runtime": base}), encoding="utf-8")
+    profile_path = tmp_path / "profiles" / "default.json"
+    profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    profile["overrides"] = {"runtime": override}
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    refreshed = config.reload_settings()
+    assert refreshed.transcripts_enabled is False
+    # A long-lived assistant still has the earlier settings object.
+    assistant._record_completion("after reload", "reply", user_id="turn-owner")
+    assistant._record_completion("after reload", "reply", user_id="other-owner")
+    assert recorded.read_bytes() == original
+    assert not (assistant._transcripts_dir / "other-owner").exists()
+    assistant._settings = refreshed
+    assert assistant._settings.transcripts_enabled is False
+    assert config.load_config(json_config={"runtime": base}).transcripts_enabled is False
+    with pytest.raises(IdentityRequiredError):
+        assistant._record_completion("unowned", "reply")
+    with pytest.raises(ValueError, match="Invalid user_id"):
+        assistant._log_turn("unsafe", "reply", user_id="../other")
+    assistant._record_completion("later", "answer", user_id="turn-owner")
+    assistant._record_completion("later", "answer", user_id="other-owner")
+    assert not (assistant._transcripts_dir / "other-owner").exists()
+    assert list(assistant._transcripts_dir.rglob("*.txt")) == [recorded]
+    assert recorded.read_bytes() == original
+    assert "unexpected-section" not in caplog.text
+    assert "unexpected-value" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "runtime",
+    [
+        None,
+        {"transcripts_enabled": None},
+        {"transcripts_enabled": 1},
+        {"transcripts_enabled": "unexpected-value"},
+    ],
+)
+def test_migrating_nonsecret_settings_cannot_enable_malformed_opt_out(
+    tmp_path, runtime, caplog
+) -> None:
+    from rex.config_manager import load_config, migrate_legacy_env_to_config
+
+    path = tmp_path / "rex_config.json"
+    path.write_text(json.dumps({"runtime": runtime}), encoding="utf-8")
+    legacy = tmp_path / "legacy-settings"
+    legacy.write_text("REX_TRANSCRIPTS_ENABLED=true\nREX_LOG_LEVEL=WARNING\n", encoding="utf-8")
+    for dry_run in (True, False):
+        notes = migrate_legacy_env_to_config(legacy, path, dry_run=dry_run)
+        assert "unexpected-value" not in str(notes)
+    updated = load_config(path)["runtime"]
+    assert updated["transcripts_enabled"] is False
+    assert updated["log_level"] == "WARNING"
+    assert "unexpected-value" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "document", ['{"runtime": {"transcripts_enabled": untrusted-value', "null"]
+)
+def test_unreadable_preferences_are_not_first_run_defaults(tmp_path, document, caplog) -> None:
+    from rex.config_manager import load_config
+
+    path = tmp_path / "rex_config.json"
+    path.write_text(document, encoding="utf-8")
+    assert load_config(path)["runtime"]["transcripts_enabled"] is False
+    assert load_config(path)["runtime"]["transcripts_enabled"] is False
+    assert load_config(tmp_path / "new.json")["runtime"]["transcripts_enabled"] is True
+    assert "untrusted-value" not in caplog.text
+
+
+def test_completed_reply_honors_withdrawal_on_settings_reload(tmp_path, monkeypatch) -> None:
+    from rex import config
+
+    monkeypatch.setenv("ASKREX_RUNTIME_DIR", str(tmp_path))
+    path = tmp_path / "rex_config.json"
+    monkeypatch.setenv("ASKREX_CONFIG_PATH", str(path))
+    monkeypatch.setattr(config, "_secret_env_or_vault", lambda *_args: None)
+    monkeypatch.setattr(config, "_cached_config", None)
+    path.write_text('{"runtime": {"transcripts_enabled": true}}', encoding="utf-8")
+    assistant = _assistant(user_id="turn-owner")
+    assistant._settings = config.load_config(reload=True)
+    assistant._transcripts_dir = tmp_path / "transcripts"
+    assistant._intent_router = MagicMock()
+    assistant._intent_router.route.return_value = IntentResult(
+        handled=True, response="hello", intent_type="greeting"
+    )
+    assert asyncio.run(assistant.generate_reply("first")) == "hello"
+    (recorded,) = assistant._transcripts_dir.rglob("*.txt")
+    original = recorded.read_bytes()
+    assert b"user: first" in original
+
+    path.write_text('{"runtime": {"transcripts_enabled": "false"}}', encoding="utf-8")
+    assert config.reload_settings().transcripts_enabled is False
+    assert asyncio.run(assistant.generate_reply("second")) == "hello"
+    assert assistant._turn_events[-1].kind is EventKind.COMPLETED
+    assert list(assistant._transcripts_dir.rglob("*.txt")) == [recorded]
+    assert recorded.read_bytes() == original
+
+
+def test_transcripts_require_identity_and_respect_withdrawal(tmp_path) -> None:
+    assistant = _assistant(user_id=None)
+    assistant._settings.transcripts_enabled = True
+    assistant._transcripts_dir = tmp_path / "transcripts"
+    with pytest.raises(IdentityRequiredError):
+        assistant._log_turn("request", "reply")
+    assert not assistant._transcripts_dir.exists()
+
+    assistant._record_completion("request", "reply", user_id="turn-owner")
+    (recorded,) = assistant._transcripts_dir.rglob("*.txt")
+    assert recorded.parent == assistant._transcripts_dir / "turn-owner"
+    original = recorded.read_bytes()
+    assert b"user: request" in original and b"assistant: reply" in original
+
+    assistant._settings.transcripts_enabled = False
+    assistant._record_completion("later", "answer", user_id="turn-owner")
+    assert list(assistant._transcripts_dir.rglob("*.txt")) == [recorded]
+    assert recorded.read_bytes() == original
 
 
 def test_direct_answer_runs_inside_turn_engine() -> None:
@@ -230,7 +444,7 @@ def test_real_dispatcher_emits_tool_model_and_result_boundaries() -> None:
     )
 
     context_builder = MagicMock()
-    context_builder.build.return_value = SimpleNamespace(messages=[], prompt="prompt")
+    context_builder.build.return_value = ContextPackage(prompt="prompt")
     llm = MagicMock()
     llm.generate.return_value = "model-answer"
     result_handler = MagicMock()

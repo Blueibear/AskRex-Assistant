@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 import threading
+from collections.abc import Callable
 from datetime import datetime, time
 from pathlib import Path
 from typing import Any
 
+from rex.file_transactions import atomic_write_text
 from rex.identity import validate_user_id
 from rex.media.accounts import MediaAccountRef, MediaAccountStore
 from rex.media.registry import AudioTargetRegistry
@@ -277,6 +277,8 @@ class OutputRoutingService:
         self,
         user_id: str,
         policy: UserOutputPolicy,
+        *,
+        authorize_effect: Callable[[], None] | None = None,
     ) -> UserOutputPolicy:
         """Atomically replace one user's routing policy."""
         user_id = validate_user_id(user_id)
@@ -289,7 +291,7 @@ class OutputRoutingService:
             "policy": _policy_to_dict(policy),
         }
         with _path_lock(path):
-            self._atomic_write_json(path, payload)
+            self._atomic_write_json(path, payload, before_replace=authorize_effect)
         return policy
 
     def resolve(
@@ -648,34 +650,17 @@ class OutputRoutingService:
         )
 
     @staticmethod
-    def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=path.parent,
-                prefix=f".{path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as handle:
-                temporary = Path(handle.name)
-                json.dump(
-                    payload,
-                    handle,
-                    indent=2,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                )
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path)
-            temporary = None
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+    def _atomic_write_json(
+        path: Path,
+        payload: dict[str, Any],
+        *,
+        before_replace: Callable[[], None] | None = None,
+    ) -> None:
+        atomic_write_text(
+            path,
+            json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+            before_replace=before_replace,
+        )
 
 
 __all__ = ["OutputRoutingService"]

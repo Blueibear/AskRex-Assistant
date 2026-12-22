@@ -106,6 +106,25 @@ def test_export_transcript_appends(monkeypatch, tmp_path):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("preference", [False, None, "false", "true", 1])
+def test_export_requires_valid_identity_then_literal_consent(monkeypatch, tmp_path, preference):
+    from unittest.mock import Mock
+
+    from rex.assistant_errors import ConfigurationError
+
+    cfg = config.AppConfig(transcripts_dir=tmp_path / "transcripts")
+    cfg.transcripts_enabled = preference
+    load = Mock(return_value=cfg)
+    monkeypatch.setattr("rex.memory_utils.load_config", load)
+    with pytest.raises(ValueError, match="Invalid user_id"):
+        export_transcript("../other", [])
+    load.assert_not_called()
+    with pytest.raises(ConfigurationError, match="disabled"):
+        export_transcript("tester", [])
+    assert not cfg.transcripts_dir.exists()
+
+
+@pytest.mark.unit
 def test_export_transcript_creates_directory(monkeypatch, tmp_path):
     transcripts_dir = tmp_path / "not_yet_there"
     cfg = config.AppConfig(transcripts_dir=transcripts_dir)

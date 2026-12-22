@@ -8,20 +8,45 @@ import re
 import sys
 import threading
 import types as _types
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from importlib import import_module
 from importlib.util import find_spec
-from typing import Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from rex.agents.invocation import current_agent_invocation
 from rex.assistant_errors import ConfigurationError
 from rex.config import OPENROUTER_DEFAULT_BASE_URL, AppConfig, load_config
-from rex.context.budget import ContextBudgetExceeded
+from rex.context.budget import (
+    ContextBudgetExceeded,
+    ModelContextBudget,
+    format_model_messages,
+    tokenizer_counter,
+)
 from rex.logging_utils import get_logger
+from rex.model_router import ModelRouter
+from rex.ollama_local import is_ollama_cloud_model, local_ollama_url, require_ollama_cloud_disabled
 from rex.retry import RetryConfig, with_retry
 
+if TYPE_CHECKING:
+    from rex.context.builder import ContextPackage
+
 logger = get_logger(__name__)
+_ContextRefresh = Callable[[ModelContextBudget | None], "ContextPackage"]
+_context_refresh: contextvars.ContextVar[_ContextRefresh | None] = contextvars.ContextVar(
+    "model_context_refresh", default=None
+)
+
+
+@contextmanager
+def model_context_refresh(refresh: _ContextRefresh) -> Iterator[None]:
+    """Bind the current turn's private prompt refresh through local generation."""
+    token = _context_refresh.set(refresh)
+    try:
+        yield
+    finally:
+        _context_refresh.reset(token)
 
 
 def _module_available(name: str) -> bool:
@@ -196,9 +221,19 @@ class TransformersStrategy:
             options = (
                 {"local_files_only": True, "trust_remote_code": False} if local_files_only else {}
             )
-            tokenizer = transformers.AutoTokenizer.from_pretrained(model_name, **options)
             model_options = {**options, "use_safetensors": True} if local_files_only else options
-            model = transformers.AutoModelForCausalLM.from_pretrained(model_name, **model_options)
+            try:
+                tokenizer = transformers.AutoTokenizer.from_pretrained(model_name, **options)
+                model = transformers.AutoModelForCausalLM.from_pretrained(
+                    model_name, **model_options
+                )
+            except (OSError, ValueError):
+                if not local_files_only:
+                    raise
+                raise ConfigurationError(
+                    "Could not load the local Transformers model. Check that its tokenizer and "
+                    "safetensors weights are installed and readable."
+                ) from None
             pipeline = transformers.pipeline(
                 "text-generation",
                 model=model,
@@ -239,17 +274,18 @@ class TransformersStrategy:
 
     def loaded_tokenizer(self) -> Any | None:
         """The tokenizer if the model is already resident; never loads it (IR-04)."""
-        runtime = self._warm_manager.peek(self._warm_component_name)
-        return getattr(runtime, "tokenizer", None) if runtime is not None else None
+        return self.loaded_context_metadata()[0]
 
     def loaded_context_window(self) -> int | None:
         """Report finite context metadata without acquiring or loading the model."""
+        return self.loaded_context_metadata()[1]
+
+    def loaded_context_metadata(self) -> tuple[Any | None, int | None]:
+        """Observe the tokenizer and its window from one resident runtime."""
         runtime = self._warm_manager.peek(self._warm_component_name)
-        return (
-            _transformers_context_window(runtime)
-            if isinstance(runtime, _TransformersRuntime)
-            else None
-        )
+        if not isinstance(runtime, _TransformersRuntime):
+            return None, None
+        return runtime.tokenizer, _transformers_context_window(runtime)
 
     def resident_state(self) -> Literal["cold", "busy", "ready"]:
         return self._warm_manager.resident_state(self._warm_component_name)
@@ -260,12 +296,17 @@ class TransformersStrategy:
         config: GenerationConfig,
         *,
         messages: list[dict[str, Any]] | None = None,
+        refresh_prompt: Callable[[], str] | None = None,
+        prepare_context: Callable[[Any, int | None], tuple[int | None, int]] | None = None,
         **kwargs: Any,
     ) -> str:
         agent = current_agent_invocation()
         if agent is None:
             lease = self._warm_manager.acquire(self._warm_component_name)
         else:
+            # Agent context is bound to its own admitted memory and live authority.
+            refresh_prompt = None
+            prepare_context = None
             agent.require_model(self.name, self._model_name)
             resident = self._warm_manager.try_acquire_resident(self._warm_component_name)
             if resident is None:
@@ -278,45 +319,67 @@ class TransformersStrategy:
             window = _transformers_context_window(runtime)
             if window is None and agent is not None:
                 raise PermissionError("agent model context window is unavailable")
-            if window is not None:
-                input_tokens = len(runtime.tokenizer.encode(prompt, add_special_tokens=True))
-                remaining = window - input_tokens
-                max_new_tokens = min(config.max_new_tokens, remaining)
-                if agent is not None:
-                    max_new_tokens = agent.reserve_model_tokens(input_tokens, max_new_tokens)
-                elif remaining <= 0:
-                    # Context assembly cannot observe the limits of a cold model.
-                    raise ContextBudgetExceeded(
-                        required_tokens=input_tokens,
-                        limit_tokens=window - 1,
-                        model=self._model_name,
+            reserve = 1
+            if prepare_context is not None:
+                window, output_reserve = prepare_context(runtime.tokenizer, window)
+                reserve = max(1, output_reserve)
+            if refresh_prompt is not None:
+                prompt = refresh_prompt()
+            while True:
+                max_new_tokens = config.max_new_tokens
+                if window is not None:
+                    input_tokens = len(runtime.tokenizer.encode(prompt, add_special_tokens=True))
+                    refreshed = refresh_prompt() if refresh_prompt is not None else prompt
+                    if refreshed != prompt:
+                        # Recount if consent ended while tokenizing the previous input.
+                        prompt = refreshed
+                        continue
+                    remaining = window - input_tokens
+                    max_new_tokens = min(config.max_new_tokens, remaining)
+                    if agent is not None:
+                        max_new_tokens = agent.reserve_model_tokens(input_tokens, max_new_tokens)
+                    elif remaining < reserve:
+                        raise ContextBudgetExceeded(
+                            required_tokens=input_tokens,
+                            limit_tokens=max(0, window - reserve),
+                            model=self._model_name,
+                        )
+                torch = runtime.torch
+                torch.manual_seed(config.seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(config.seed)
+
+                do_sample = config.temperature > 0 or config.top_p < 1.0
+                generate_kwargs = {
+                    "max_new_tokens": max_new_tokens,
+                    "do_sample": do_sample,
+                    "pad_token_id": runtime.tokenizer.pad_token_id,
+                }
+                if do_sample:
+                    generate_kwargs.update(
+                        {
+                            "temperature": max(config.temperature, 1e-4),
+                            "top_p": config.top_p,
+                            "top_k": config.top_k,
+                        }
                     )
-                config = replace(config, max_new_tokens=max_new_tokens)
-            torch = runtime.torch
-            torch.manual_seed(config.seed)
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(config.seed)
+                refreshed = refresh_prompt() if refresh_prompt is not None else prompt
+                if refreshed != prompt:
+                    prompt = refreshed
+                    continue
 
-            do_sample = config.temperature > 0 or config.top_p < 1.0
-            generate_kwargs = {
-                "max_new_tokens": config.max_new_tokens,
-                "do_sample": do_sample,
-                "pad_token_id": runtime.tokenizer.pad_token_id,
-            }
-            if do_sample:
-                generate_kwargs.update(
-                    {
-                        "temperature": max(config.temperature, 1e-4),
-                        "top_p": config.top_p,
-                        "top_k": config.top_k,
-                    }
-                )
-
-            outputs = runtime.pipeline(prompt, **generate_kwargs)
-            text = outputs[0]["generated_text"]
-            if agent is not None:
-                agent.check_current()
-            return text[len(prompt) :].strip() or "(silence)"
+                if agent is not None:
+                    agent.check_current()
+                outputs = runtime.pipeline(prompt, **generate_kwargs)
+                if agent is not None:
+                    agent.check_current()
+                if refresh_prompt is not None:
+                    # The model can finish after a saved record or its consent expires.
+                    refreshed = refresh_prompt()
+                    if refreshed != prompt:
+                        prompt = refreshed
+                        continue
+                return outputs[0]["generated_text"][len(prompt) :].strip() or "(silence)"
 
 
 class OpenAIStrategy:
@@ -446,8 +509,14 @@ class OpenAIStrategy:
                         yield str(text)
 
 
+def _remove_ollama_authorization(request: Any) -> None:
+    # The SDK can add an environment-derived cloud token even to a loopback client.
+    request.headers.pop("Authorization", None)
+
+
 class OllamaStrategy:
     name = "ollama"
+    _local_only = False
 
     def __init__(
         self,
@@ -456,7 +525,14 @@ class OllamaStrategy:
         base_url: str = "http://localhost:11434",
         use_cloud: bool = False,
         retry_config: RetryConfig | None = None,
+        *,
+        local_only: bool = False,
     ) -> None:
+        self._local_only = local_only
+        if local_only:
+            base_url = local_ollama_url(base_url, use_cloud=use_cloud)
+            if is_ollama_cloud_model(model_name):
+                raise ConfigurationError("Local Only requires an installed Ollama model.")
         if not OLLAMA_AVAILABLE:
             raise ConfigurationError("Ollama backend requires the `ollama` package.")
         try:
@@ -478,11 +554,28 @@ class OllamaStrategy:
         try:
             if use_cloud:
                 self._client = None  # cloud handled via ollama.chat
+            elif local_only:
+                self._client = self._client_cls(
+                    host=self.base_url,
+                    follow_redirects=False,
+                    trust_env=False,
+                    timeout=120.0,
+                    event_hooks={"request": [_remove_ollama_authorization]},
+                )
             else:
                 self._client = self._client_cls(host=self.base_url)
                 logger.info("Ollama local client initialized at %s", self.base_url)
         except Exception as exc:
+            if local_only:
+                raise ConfigurationError("Local Only could not initialize Ollama.") from None
             raise ConfigurationError(f"Failed to initialize Ollama client: {exc}") from exc
+
+    def _raise_local_failure(self, error: Exception) -> None:
+        if isinstance(error, ConfigurationError):
+            raise error
+        if getattr(error, "status_code", None) == 404:
+            raise ConfigurationError("The requested Ollama model is missing locally.") from None
+        raise ConfigurationError("Local Only Ollama inference is unavailable.") from None
 
     def generate(
         self,
@@ -501,6 +594,8 @@ class OllamaStrategy:
         }
 
         def _call() -> str:
+            if self._local_only:
+                require_ollama_cloud_disabled(self.base_url)
             if self.use_cloud:
                 response = self._ollama.chat(
                     model=self.model_name,
@@ -540,8 +635,12 @@ class OllamaStrategy:
             return content.strip() or "(silence)"
 
         try:
+            if self._local_only:
+                return _call()
             return with_retry(_call, config=self._retry_config)
         except Exception as exc:
+            if self._local_only:
+                self._raise_local_failure(exc)
             # Connection errors: server not running or unreachable
             if isinstance(exc, ConnectionRefusedError):
                 logger.error("Ollama connection failed: %s", exc)
@@ -579,6 +678,8 @@ class OllamaStrategy:
         }
 
         try:
+            if self._local_only:
+                require_ollama_cloud_disabled(self.base_url)
             if self.use_cloud:
                 stream = self._ollama.chat(
                     model=self.model_name,
@@ -605,6 +706,8 @@ class OllamaStrategy:
                 if content:
                     yield content
         except Exception as exc:
+            if self._local_only:
+                self._raise_local_failure(exc)
             logger.warning("Ollama stream interrupted (model=%s): %s", self.model_name, exc)
             return
 
@@ -706,9 +809,12 @@ class LanguageModel:
         if llm_config is None:
             raise ConfigurationError("LLM configuration is unavailable.")
         self.provider = str(overrides.get("provider") or llm_config.llm_provider).lower()
+        self._local_only = llm_config.llm_routing_mode == "local_only"
         self._local_files_only = overrides.get("local_files_only") is True
         if self._local_files_only and self.provider != "transformers":
             raise ConfigurationError("Local model files require the Transformers provider.")
+        if self.provider == "transformers" and self._local_only:
+            self._local_files_only = True
         if self.provider == "openai":
             self.model_name = (
                 overrides.get("model") or self.config.openai_model or self.config.llm_model
@@ -786,6 +892,7 @@ class LanguageModel:
                     api_key=self.config.ollama_api_key,
                     base_url=self.config.ollama_base_url,
                     use_cloud=self.config.ollama_use_cloud,
+                    local_only=self._local_only,
                 ),
             )
 
@@ -813,6 +920,8 @@ class LanguageModel:
                 return TransformersStrategy(model_name, local_files_only=True)
             return cast(LLMStrategy, strategy_cls(model_name))
         except Exception as exc:
+            if self._local_files_only and isinstance(exc, ConfigurationError):
+                raise
             raise ConfigurationError(
                 f"Failed to initialize LLM provider '{self.provider}'."
             ) from exc
@@ -843,29 +952,23 @@ class LanguageModel:
         return None
 
     def loaded_tokenizer_for_request(self) -> Any | None:
-        """The selected model's real tokenizer when it is already loaded (IR-04).
-
-        Budgeting must never trigger a model load, so an unloaded or remote
-        model returns None and the conservative estimate is used.
-        """
-        strategy = self._cached_strategy_for_request()
-        loaded = getattr(strategy, "loaded_tokenizer", None)
-        if not callable(loaded):
-            return None
-        try:
-            return loaded()
-        except Exception:  # noqa: BLE001 - budgeting falls back to the estimate
-            return None
+        """Return the selected model's already-loaded tokenizer, if available."""
+        return self.loaded_context_metadata_for_request()[0]
 
     def loaded_context_window_for_request(self) -> int | None:
         """Read the selected local strategy's observed context ceiling, if resident."""
+        return self.loaded_context_metadata_for_request()[1]
+
+    def loaded_context_metadata_for_request(self) -> tuple[Any | None, int | None]:
+        """Read one non-loading observation for prompt assembly (IR-04)."""
         strategy = self._cached_strategy_for_request()
-        if not isinstance(strategy, TransformersStrategy):
-            return None
         try:
-            return strategy.loaded_context_window()
-        except Exception:  # noqa: BLE001 - retain configured accounting if metadata is unavailable
-            return None
+            if isinstance(strategy, TransformersStrategy):
+                return strategy.loaded_context_metadata()
+            loaded = getattr(strategy, "loaded_tokenizer", None)
+            return (loaded() if callable(loaded) else None), None
+        except Exception:  # noqa: BLE001 - budget with configured limits and the estimator
+            return None, None
 
     def agent_model_resident_state(self) -> Literal["cold", "busy", "ready"]:
         """Inspect the same cached Transformers strategy used by agent generation."""
@@ -892,6 +995,8 @@ class LanguageModel:
         return tools
 
     def _strategy_for_request(self) -> LLMStrategy:
+        if self._local_only and ModelRouter.routing_policy_conflict("local_only", self.provider):
+            raise ConfigurationError("Local Only requires a local LLM provider.")
         model_name = self.active_model_name()
         strategy_cache = getattr(self, "_strategy_cache", None)
         strategy_lock = getattr(self, "_strategy_lock", None)
@@ -991,11 +1096,7 @@ class LanguageModel:
             return f"Error executing {function_name}"
 
     def _format_messages(self, messages: Sequence[dict[str, str]]) -> str:
-        return "\n".join(
-            f"{m.get('role', 'user').capitalize()}: {m.get('content', '').strip()}"
-            for m in messages
-            if isinstance(m, dict)
-        ).strip()
+        return format_model_messages(messages)
 
     def generate(
         self,
@@ -1006,6 +1107,58 @@ class LanguageModel:
         max_tool_rounds: int = 3,
         routine_voice: bool = False,
     ) -> str:
+        prompt_text, normalized_messages = self._normalize_generation_prompt(prompt, messages)
+        agent = current_agent_invocation()
+        if agent is not None:
+            agent.require_model(self.provider, self.active_model_name())
+            local = self._cached_strategy_for_request()
+            if type(local) is not TransformersStrategy:
+                raise PermissionError("the agent's local model is unavailable")
+            return local.generate(prompt_text, config or self.generation)
+
+        strategy = self._strategy_for_request()
+        refresh = _context_refresh.get()
+        if refresh is not None and isinstance(strategy, TransformersStrategy):
+
+            def prepare_context(tokenizer: Any, window: int | None) -> tuple[int | None, int]:
+                return self._prepare_local_context(refresh, tokenizer, window)
+
+            def refresh_prompt() -> str:
+                context = refresh(None)
+                if messages is not None:
+                    return self._format_messages(context.messages)
+                return context.prompt
+
+            return strategy.generate(
+                prompt_text,
+                config or self.generation,
+                refresh_prompt=refresh_prompt,
+                prepare_context=prepare_context,
+            )
+
+        # Derive a stable user key for OpenAI/OpenClaw session persistence.
+        user_key: str | None = None
+        if self.provider == "openai":
+            uid = getattr(self.config, "user_id", "default")
+            profile = getattr(self.config, "active_profile", "default")
+            user_key = uid if uid and uid != "default" else profile
+
+        if self.provider == "openai" and self._tools:
+            return self._generate_with_tools(
+                strategy, prompt_text, normalized_messages, config, user_key, max_tool_rounds
+            )
+        return self._generate_direct(
+            strategy,
+            prompt_text,
+            normalized_messages,
+            config,
+            user_key,
+            routine_voice=routine_voice,
+        )
+
+    def _normalize_generation_prompt(
+        self, prompt: str | None, messages: Sequence[dict[str, Any]] | None
+    ) -> tuple[str, list[dict[str, Any]]]:
         if messages is not None:
             prompt_text = self._format_messages(messages)
             normalized_messages: list[dict[str, Any]] = [
@@ -1021,111 +1174,146 @@ class LanguageModel:
 
         if not prompt_text.strip():
             raise ValueError("Prompt must not be empty.")
+        return prompt_text, normalized_messages
 
-        agent = current_agent_invocation()
-        if agent is not None:
-            agent.require_model(self.provider, self.active_model_name())
-            local = self._cached_strategy_for_request()
-            if type(local) is not TransformersStrategy:
-                raise PermissionError("the agent's local model is unavailable")
-            return local.generate(prompt_text, config or self.generation)
+    @staticmethod
+    def _prepare_local_context(
+        refresh: _ContextRefresh, tokenizer: Any, window: int | None
+    ) -> tuple[int | None, int]:
+        budget = refresh(None).budget
+        if budget is None or budget.provider != "transformers":
+            return window, 1
+        leased_window = min(budget.context_window, window or budget.context_window)
+        narrower = leased_window < budget.context_window
+        # A replacement runtime can have the same model name and window.
+        count_tokens = (
+            tokenizer_counter(tokenizer) if tokenizer is not budget.tokenizer_instance else None
+        )
+        if narrower or count_tokens is not None:
+            refresh(
+                replace(
+                    budget,
+                    context_window=leased_window,
+                    window_source="resident" if narrower else budget.window_source,
+                    count_tokens=count_tokens or budget.count_tokens,
+                    tokenizer=f"model:{budget.model}" if count_tokens else budget.tokenizer,
+                    tokenizer_instance=(
+                        tokenizer if count_tokens is not None else budget.tokenizer_instance
+                    ),
+                )
+            )
+        # Use the same window for final generation, even when the model
+        # advertises a larger window or provides no metadata.
+        return leased_window, budget.output_reserve
 
-        strategy = self._strategy_for_request()
+    @staticmethod
+    def _tool_response(result: str) -> dict[str, Any] | None:
+        if not isinstance(result, str):
+            return None
+        try:
+            parsed = json.loads(result)
+        except (json.JSONDecodeError, ValueError):
+            return None
+        if isinstance(parsed, dict) and "__tool_calls__" in parsed:
+            return parsed
+        return None
 
-        # Derive a stable user key for OpenAI/OpenClaw session persistence.
-        _user_key: str | None = None
-        if self.provider == "openai":
-            uid = getattr(self.config, "user_id", "default")
-            profile = getattr(self.config, "active_profile", "default")
-            _user_key = uid if uid and uid != "default" else profile
+    def _generate_with_tools(
+        self,
+        strategy: LLMStrategy,
+        prompt_text: str,
+        normalized_messages: list[dict[str, Any]],
+        config: GenerationConfig | None,
+        user_key: str | None,
+        max_tool_rounds: int,
+    ) -> str:
+        current_messages = list(normalized_messages)
 
-        # Tool calling loop (only for OpenAI strategy with tools)
-        if self.provider == "openai" and self._tools:
-            current_messages = list(normalized_messages)
+        for round_num in range(max_tool_rounds):
+            try:
+                _tool_extra: dict[str, Any] = {}
+                if user_key is not None:
+                    _tool_extra["user"] = user_key
+                result = strategy.generate(
+                    prompt_text,
+                    config or self.generation,
+                    messages=current_messages,
+                    tools=self._tools,
+                    **_tool_extra,
+                )
+            except TypeError:
+                # Fallback for strategies that don't support tools parameter
+                result = strategy.generate(
+                    prompt_text, config or self.generation, messages=current_messages
+                )
 
-            for round_num in range(max_tool_rounds):
-                try:
-                    _tool_extra: dict[str, Any] = {}
-                    if _user_key is not None:
-                        _tool_extra["user"] = _user_key
-                    result = strategy.generate(
-                        prompt_text,
-                        config or self.generation,
-                        messages=current_messages,
-                        tools=self._tools,
-                        **_tool_extra,
+            response = self._tool_response(result)
+            if response is not None:
+                tc_list: list[dict[str, Any]] = response["__tool_calls__"]
+                logger.info(
+                    f"Tool call round {round_num + 1}: Model requested {len(tc_list)} tool(s)"
+                )
+
+                # Add assistant message to conversation
+                current_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": tc_list,
+                    }
+                )
+
+                # Execute each tool call and add results
+                for tc_data in tc_list:
+                    tool_call = _types.SimpleNamespace(
+                        id=tc_data["id"],
+                        function=_types.SimpleNamespace(
+                            name=tc_data["function"]["name"],
+                            arguments=tc_data["function"]["arguments"],
+                        ),
                     )
-                except TypeError:
-                    # Fallback for strategies that don't support tools parameter
-                    result = strategy.generate(
-                        prompt_text, config or self.generation, messages=current_messages
-                    )
-
-                # Check if result is a JSON-serialized tool call response
-                _tc_parsed: dict[str, Any] | None = None
-                if isinstance(result, str):
-                    try:
-                        _maybe = json.loads(result)
-                        if isinstance(_maybe, dict) and "__tool_calls__" in _maybe:
-                            _tc_parsed = _maybe
-                    except (json.JSONDecodeError, ValueError):
-                        pass
-
-                if _tc_parsed is not None:
-                    tc_list: list[dict[str, Any]] = _tc_parsed["__tool_calls__"]
-                    logger.info(
-                        f"Tool call round {round_num + 1}: Model requested {len(tc_list)} tool(s)"
-                    )
-
-                    # Add assistant message to conversation
+                    tool_result = self._execute_tool_call(tool_call)
                     current_messages.append(
                         {
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": tc_list,
+                            "role": "tool",
+                            "tool_call_id": tc_data["id"],
+                            "content": tool_result,
                         }
                     )
 
-                    # Execute each tool call and add results
-                    for tc_data in tc_list:
-                        tool_call = _types.SimpleNamespace(
-                            id=tc_data["id"],
-                            function=_types.SimpleNamespace(
-                                name=tc_data["function"]["name"],
-                                arguments=tc_data["function"]["arguments"],
-                            ),
-                        )
-                        tool_result = self._execute_tool_call(tool_call)
-                        current_messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tc_data["id"],
-                                "content": tool_result,
-                            }
-                        )
+                # Continue loop to get final response with tool results
+                continue
 
-                    # Continue loop to get final response with tool results
-                    continue
+            # No tool calls - return final response
+            return result.strip() if isinstance(result, str) else str(result).strip()
 
-                # No tool calls - return final response
-                return result.strip() if isinstance(result, str) else str(result).strip()
+        # Max rounds reached
+        logger.warning(f"Max tool rounds ({max_tool_rounds}) reached")
+        return "I apologize, but I encountered too many tool calls. Please try rephrasing your question."
 
-            # Max rounds reached
-            logger.warning(f"Max tool rounds ({max_tool_rounds}) reached")
-            return "I apologize, but I encountered too many tool calls. Please try rephrasing your question."
+    def _use_low_voice_effort(self, strategy: LLMStrategy) -> bool:
+        return (
+            getattr(self.config, "voice_local_streaming", False) is True
+            and isinstance(strategy, OpenAIStrategy)
+            and local_voice_target(self.provider, strategy.model_name, self.api_base_url)
+        )
 
-        # No tools or not OpenAI - use original simple generation
+    def _generate_direct(
+        self,
+        strategy: LLMStrategy,
+        prompt_text: str,
+        normalized_messages: list[dict[str, Any]],
+        config: GenerationConfig | None,
+        user_key: str | None,
+        *,
+        routine_voice: bool,
+    ) -> str:
         try:
             try:
                 extra: dict[str, Any] = {}
-                if _user_key is not None:
-                    extra["user"] = _user_key
-                if (
-                    routine_voice
-                    and getattr(self.config, "voice_local_streaming", False) is True
-                    and isinstance(strategy, OpenAIStrategy)
-                    and local_voice_target(self.provider, strategy.model_name, self.api_base_url)
-                ):
+                if user_key is not None:
+                    extra["user"] = user_key
+                if routine_voice and self._use_low_voice_effort(strategy):
                     extra["low_voice_effort"] = True
                 result = strategy.generate(
                     prompt_text,
