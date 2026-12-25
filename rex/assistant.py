@@ -42,6 +42,7 @@ from .runtime.turn import (
     ResponseMode,
     TurnContext,
     TurnScope,
+    TurnSource,
 )
 from .runtime.turn_engine import TurnEngine
 from .runtime_paths import household_data_path
@@ -1817,7 +1818,14 @@ class Assistant:
                 "intent_type": intent.intent_type or "unknown",
             },
         )
-        if intent.handled and not (intent.intent_type == "greeting" and active_user_id is not None):
+        # Explicitly identified local voice turns retain their personalized model route.
+        # Authenticated mobile greetings need no model or tool call; the existing
+        # fixed response carries no private information and is recorded to the same user.
+        if intent.handled and not (
+            intent.intent_type == "greeting"
+            and active_user_id is not None
+            and turn_context.source != TurnSource.MOBILE
+        ):
             latency_trace.end("routing")
             latency_trace.start("completion")
             completion = cast(str, intent.response)

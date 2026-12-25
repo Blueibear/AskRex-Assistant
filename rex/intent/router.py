@@ -75,7 +75,10 @@ _TIME_LOCATION_SUFFIXES = (
     "for me",
     "at the moment",
 )
-_DIRECT_GREETING_PATTERN = re.compile(r"^\s*(?:hello|hey)\s*[!.?]*\s*$", re.IGNORECASE)
+_DIRECT_GREETING_PATTERN = re.compile(
+    r"^\s*(?:(?:hello|hey)(?:,?\s+(?:askrex|rex))?|hi,?\s+(?:askrex|rex))\s*[!.?]*\s*$",
+    re.IGNORECASE,
+)
 _DIRECT_WELLBEING_PATTERN = re.compile(
     r"^\s*(?:how\s+are\s+you|how'?s\s+it\s+going|how\s+are\s+things)\s*[?.!]*\s*$",
     re.IGNORECASE,

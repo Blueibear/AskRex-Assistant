@@ -46,6 +46,15 @@ _LIVE_WEATHER_PATTERN = re.compile(
     r"\b(?:weather|temperature|forecast|humidity|wind)\b", re.IGNORECASE
 )
 _LIVE_STOCK_PATTERN = re.compile(r"\b(?:stock(?:\s+price)?|share\s+price|ticker)\b", re.IGNORECASE)
+_NO_GENERIC_TOOL_REQUEST = re.compile(
+    r"(?:^|[.;!?]\s*)(?:please\s+)?(?:do not|don't|never)\s+"
+    r"(?:use|call|invoke|run)\s+(?:any\s+)?(?:external\s+)?tools?\s*[.!?]?\s*$"
+    r"|^\s*(?:please\s+)?(?:do not|don't|never)\s+"
+    r"(?:send|delete|remove|create|write|open|set|change|call|run|turn|install|buy)\b"
+    r"|^\s*(?:explain|define|translate)\s+(?:the\s+)?(?:phrase|sentence|words?)\s+[\"']"
+    r"|^\s*(?:what would happen if|hypothetically)\b",
+    re.IGNORECASE,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -605,6 +614,15 @@ class ActionDispatcher:
             current_info_requested or live_weather_requested or live_stock_requested
         )
         model_response_kind = classify_non_factual_request(transcript)
+        # Retrieval ranks relevance, not executable intent. Declared creative,
+        # routine, quoted, hypothetical and negated requests do not warrant
+        # opportunistic free-form dispatch. Preserve explicit live-info and
+        # typed exact routes; this flag is not an evidence or permission bypass.
+        skip_generic_tools = not live_info_requested and (
+            model_response_kind is not None
+            or is_routine_voice_request(transcript)
+            or _NO_GENERIC_TOOL_REQUEST.search(transcript) is not None
+        )
         selection_text = (
             f"web search {transcript}"
             if current_info_requested or live_stock_requested
@@ -699,7 +717,7 @@ class ActionDispatcher:
                         {"stage": "tool_execution", "status": "returned", "count": 1},
                     )
 
-            if not _timekeeping_handled and not _media_handled:
+            if not _timekeeping_handled and not _media_handled and not skip_generic_tools:
                 defined_select_for_user = inspect.getattr_static(
                     self._tool_dispatcher, "select_tools_for_user", None
                 )
@@ -928,6 +946,7 @@ class ActionDispatcher:
             and not current_info_requested
             and self._tool_dispatcher is not None
             and not _tool_candidates_found
+            and not skip_generic_tools
         ):
             recovery = self._recovery_completion(transcript, effective_user, emit)
             if recovery is not None:
