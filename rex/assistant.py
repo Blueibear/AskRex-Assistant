@@ -42,6 +42,7 @@ from .runtime.turn import (
     ResponseMode,
     TurnContext,
     TurnScope,
+    TurnSource,
 )
 from .runtime.turn_engine import TurnEngine
 from .runtime_paths import household_data_path
@@ -1041,7 +1042,7 @@ class Assistant:
         latency_trace: LatencyTrace,
         stream_started_ns: int | None,
     ) -> None:
-        """Deliver only post-validation text as ordered sentence chunks."""
+        """Deliver post-validation text, preserving the mobile wire representation."""
         if response_sink is None:
             return
         from rex.runtime.cancellation import (  # noqa: PLC0415
@@ -1051,7 +1052,11 @@ class Assistant:
         from rex.voice.transcripts import _split_into_sentences  # noqa: PLC0415
 
         cancellation = current_turn_cancellation()
-        chunks = _split_into_sentences(text)
+        # Mobile transports concatenate deltas verbatim. The speech splitter
+        # trims sentence separators, so using it here corrupts text and replay.
+        # Mobile text has already been validated in full; send it losslessly.
+        mobile_text = turn_events.context.source == TurnSource.MOBILE
+        chunks = [text] if mobile_text else _split_into_sentences(text)
         if not chunks and text.strip():
             chunks = [text.strip()]
         for index, chunk in enumerate(chunks):
@@ -1064,7 +1069,7 @@ class Assistant:
                 )
             turn_events.emit(
                 EventKind.RESPONSE_PROGRESS,
-                {"stage": "delta", "index": index, "kind": "sentence"},
+                {"stage": "delta", "index": index, "kind": "text" if mobile_text else "sentence"},
             )
             await await_with_cancellation(response_sink(chunk))
 
@@ -1817,7 +1822,14 @@ class Assistant:
                 "intent_type": intent.intent_type or "unknown",
             },
         )
-        if intent.handled and not (intent.intent_type == "greeting" and active_user_id is not None):
+        # Explicitly identified local voice turns retain their personalized model route.
+        # Authenticated mobile greetings need no model or tool call; the existing
+        # fixed response carries no private information and is recorded to the same user.
+        if intent.handled and not (
+            intent.intent_type == "greeting"
+            and active_user_id is not None
+            and turn_context.source != TurnSource.MOBILE
+        ):
             latency_trace.end("routing")
             latency_trace.start("completion")
             completion = cast(str, intent.response)

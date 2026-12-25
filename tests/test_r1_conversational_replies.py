@@ -20,6 +20,7 @@ TIME_TOOL = (
 )
 
 CONVERSATIONAL = [
+    "Hey! What's up?",
     "Hello! How can I help?",
     "Which timer do you mean?",
     "I did not change anything.",
@@ -29,6 +30,8 @@ CONVERSATIONAL = [
     "I was created to run locally from this project.",
 ]
 FACTUAL_OR_MIXED = [
+    "Hey! What's up? The stock is $95.",
+    "What's up with the stock price being $95?",
     "Hello! The stock is $95.",
     "In my opinion, cats have three hearts.",
     "I think cats have three hearts.",
@@ -148,7 +151,9 @@ async def _stream(assistant, text: str) -> str:
     return " ".join(chunk.strip() for chunk in [c async for c in assistant.stream_reply(text)])
 
 
-@pytest.mark.parametrize("reply", ["Hello! How can I help?", "Which timer do you mean?"])
+@pytest.mark.parametrize(
+    "reply", ["Hello! How can I help?", "Which timer do you mean?", "Hey! What's up?"]
+)
 def test_generate_and_stream_deliver_the_same_conversational_reply(
     monkeypatch, tmp_path, reply: str
 ) -> None:
@@ -171,3 +176,74 @@ def test_model_success_claim_becomes_canonical_no_action_message(monkeypatch, tm
         )
     )
     assert reply == UNVERIFIED_ACTION_CLAIM_REPLACEMENT
+
+
+@pytest.mark.parametrize("prompt", ["Hello, Rex", "hello rex!", "Hi AskRex", "hey, Rex.", "hello"])
+def test_mobile_greeting_uses_local_shortcut_without_model(monkeypatch, tmp_path, prompt):
+    from unittest.mock import Mock
+
+    from rex.mobile_api.chat import MobileChatService
+
+    assistant = _assistant(monkeypatch, tmp_path, "Ready to help with your next request.")
+    # No real capability or tool handlers may execute during this reproduction.
+    dispatcher = assistant._action_dispatcher
+    dispatcher._tool_dispatcher = None
+    dispatcher._ha_bridge = None
+    dispatcher._shopping_list_handler = None
+    dispatcher._device_state_handler = None
+    dispatcher._result_handler._tool_router_fn = lambda completion, *_: completion
+    assistant._llm.generate = Mock(return_value="Ready to help with your next request.")
+    service = MobileChatService(assistant_factory=lambda: assistant)
+    generated = service.generate(prompt, user_id="alice", device_id="fixture-phone")
+    streamed = " ".join(service.stream(prompt, user_id="alice", device_id="fixture-phone"))
+    assert generated == streamed == "Hello. How can I help?"
+    assistant._llm.generate.assert_not_called()
+
+
+@pytest.mark.parametrize("prompt", ["Hello Rex, write a story", "Hello Rex, turn on the lights"])
+def test_named_greeting_does_not_swallow_followup_request(prompt):
+    from rex.intent.router import IntentRouter
+
+    assert not IntentRouter().route(prompt).handled
+
+
+@pytest.mark.parametrize(
+    ("prompt", "reply"),
+    [
+        ("What is 2 plus 2?", "4"),
+        ("Write a fictional story about a robot.", "Once upon a time, a wizard smiled."),
+        ("Do not send an email.", "Okay."),
+        ("Reply with a greeting only; do not use tools.", "Hello!"),
+    ],
+)
+def test_mobile_text_and_stream_skip_unrelated_generic_dispatch(
+    monkeypatch, tmp_path, prompt, reply
+):
+    from unittest.mock import Mock
+
+    from rex.mobile_api.chat import MobileChatService
+    from rex.tools.dispatcher import ToolDispatcher
+    from rex.tools.registry import get_default_registry
+
+    assistant = _assistant(monkeypatch, tmp_path, reply)
+    registry = get_default_registry()
+    granted = frozenset(p for tool in registry.all_tools() for p in tool.required_permissions)
+    dispatcher = ToolDispatcher(registry)
+    dispatcher.select_tools_for_user = lambda message, *, user_id: dispatcher.select_tools(
+        message, user_id=user_id, granted_permissions=granted
+    )
+    dispatcher.execute_tools_with_receipts = Mock(return_value=({}, {}))
+    dispatcher.dispatch = Mock(side_effect=AssertionError("No real handler may run"))
+    dispatcher.recovery_plan = Mock(return_value=None)
+    ad = assistant._action_dispatcher
+    ad._tool_dispatcher = dispatcher
+    ad._ha_bridge = None
+    ad._shopping_list_handler = None
+    ad._device_state_handler = None
+    ad._result_handler._tool_router_fn = lambda completion, *_: completion
+    service = MobileChatService(assistant_factory=lambda: assistant)
+    assert service.generate(prompt, user_id="alice", device_id="fixture-phone") == reply
+    assert " ".join(service.stream(prompt, user_id="alice", device_id="fixture-phone")) == reply
+    dispatcher.execute_tools_with_receipts.assert_not_called()
+    dispatcher.dispatch.assert_not_called()
+    dispatcher.recovery_plan.assert_not_called()

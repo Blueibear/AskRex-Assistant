@@ -248,3 +248,47 @@ class TestSseIdempotency:
         assert response.status_code == 409
         assert response.get_json()["error"]["code"] == "REQUEST_IN_PROGRESS"
         assert response.get_json()["error"]["retryable"] is True
+
+
+def test_authenticated_mobile_greeting_reaches_terminal_reply(
+    client, services, tmp_path, monkeypatch
+):
+    """The actual gateway and canonical Assistant deliver a greeting without an LLM call."""
+    from unittest.mock import Mock
+
+    import rex.assistant as assistant_module
+
+    model = Mock()
+    model.generate.side_effect = AssertionError("Greeting must not invoke the model")
+    model.stream.side_effect = AssertionError("Greeting must not invoke the model")
+    monkeypatch.setattr(assistant_module, "LanguageModel", lambda **kwargs: model)
+    assistant = assistant_module.Assistant(transcripts_dir=tmp_path / "transcripts")
+    dispatcher = assistant._action_dispatcher
+    dispatcher._tool_dispatcher = None
+    dispatcher._ha_bridge = None
+    dispatcher._shopping_list_handler = None
+    dispatcher._device_state_handler = None
+    dispatcher._result_handler._tool_router_fn = lambda completion, *_: completion
+    services.chat_service = MobileChatService(lambda: assistant)
+    payload = chat_payload("Hello, Rex")
+    assert client.post("/mobile/chat/stream", json=payload).status_code == 401
+    _, headers = _authed(client)
+    streamed = client.post("/mobile/chat/stream", json=payload, headers=headers)
+    assert streamed.status_code == 200
+    events = parse_sse_events(streamed.data)
+    terminal = [event for event in events if event["type"] == "message_done"]
+    assert len(terminal) == 1
+    assert terminal[0]["status"] == "completed"
+    assert terminal[0]["full_content"] == "Hello. How can I help?"
+    assert (
+        "".join(e["content"] for e in events if e["type"] == "token") == terminal[0]["full_content"]
+    )
+    replay = client.post("/mobile/chat/stream", json=payload, headers=headers)
+    assert replay.status_code == 200
+    assert parse_sse_events(replay.data) == terminal
+    ordinary = client.post("/mobile/chat", json=chat_payload("Hello, Rex"), headers=headers)
+    assert ordinary.status_code == 200
+    assert ordinary.get_json()["response"] == terminal[0]["full_content"]
+    assert ordinary.get_json()["status"] == "completed"
+    model.generate.assert_not_called()
+    model.stream.assert_not_called()

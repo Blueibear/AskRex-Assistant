@@ -9,3 +9,6 @@
 assets/rex_wake_acknowledgment*.wav merge=ours
 test_audio.mp3 merge=ours
 rex.onnx merge=ours
+
+# The mobile multipart vectors are byte-hash pinned across repositories.
+tests/mobile_api/multipart_upload_vectors.json text eol=lf

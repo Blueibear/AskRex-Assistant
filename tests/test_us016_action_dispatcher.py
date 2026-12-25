@@ -365,3 +365,80 @@ def test_assistant_has_action_dispatcher():
         from rex.actions.dispatcher import ActionDispatcher
 
         assert isinstance(ad, ActionDispatcher)
+
+
+def test_generic_retrieval_does_not_dispatch_non_action_prompts():
+    from unittest.mock import Mock
+
+    from rex.tools.dispatcher import ToolDispatcher
+    from rex.tools.registry import get_default_registry
+
+    registry = get_default_registry()
+    granted = frozenset(p for tool in registry.all_tools() for p in tool.required_permissions)
+    dispatcher = ToolDispatcher(registry)
+    # Real capability ranking with synthetic permissions, never real execution.
+    dispatcher.select_tools_for_user = lambda message, *, user_id: dispatcher.select_tools(
+        message, user_id=user_id, granted_permissions=granted
+    )
+    dispatcher.execute_tools_with_receipts = Mock(return_value=({}, {}))
+    dispatcher.dispatch = Mock(side_effect=AssertionError("No real handler may run"))
+    dispatcher.recovery_plan = Mock(return_value=None)
+    ad = _make_dispatcher(tool_dispatcher=dispatcher, llm=_make_llm("Hello!"))
+    prompts = (
+        "Reply with the number 4 only; do not use tools.",
+        "Write a fictional story about a robot.",
+        "What is 2 plus 2?",
+        "Do not send an email.",
+        'Explain the phrase "send an email".',
+        "What would happen if I deleted a file?",
+    )
+    for prompt in prompts:
+        # Confirm the real retrieval system still produces candidates: relevance
+        # alone is insufficient permission to execute them.
+        selected = dispatcher.select_tools_for_user(prompt, user_id="fixture")
+        assert selected, prompt
+        result = _run(ad.dispatch(_unhandled_intent(), _make_context(), prompt, user_id="fixture"))
+        assert result.response == "Hello!"
+        dispatcher.execute_tools_with_receipts.assert_not_called()
+        dispatcher.dispatch.assert_not_called()
+        dispatcher.recovery_plan.assert_not_called()
+
+
+def test_generic_retrieval_keeps_authorized_read_route():
+    from unittest.mock import Mock
+
+    from rex.tools.dispatcher import ToolDispatcher
+    from rex.tools.registry import Tool, ToolRegistry
+
+    registry = ToolRegistry()
+    handler = Mock(side_effect=AssertionError("No real handler may run"))
+    registry.register(
+        Tool(
+            name="check_disk_health",
+            description="Check disk SMART health status",
+            capability_tags=["disk", "health"],
+            requires_config=[],
+            required_permissions=("computer_control",),
+            handler=handler,
+        )
+    )
+    dispatcher = ToolDispatcher(registry)
+    dispatcher.select_tools_for_user = lambda message, *, user_id: dispatcher.select_tools(
+        message, user_id=user_id, granted_permissions={"computer_control"}
+    )
+    dispatcher.execute_tools_with_receipts = Mock(
+        return_value=({"check_disk_health": "fixture"}, {})
+    )
+    ad = _make_dispatcher(tool_dispatcher=dispatcher, llm=_make_llm("Hello!"))
+    result = _run(
+        ad.dispatch(_unhandled_intent(), _make_context(), "Check disk health", user_id="fixture")
+    )
+    assert result.response == "Hello!"
+    args, kwargs = dispatcher.execute_tools_with_receipts.call_args
+    assert [tool.name for tool in args[0]] == ["check_disk_health"]
+    assert kwargs == {"user_id": "fixture"}
+    assert (
+        dispatcher.select_tools("Check disk health", user_id="fixture", granted_permissions=set())
+        == []
+    )
+    handler.assert_not_called()
