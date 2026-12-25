@@ -82,7 +82,7 @@ _HELP_OFFER = re.compile(
     r"^(?:how (?:can|may|else can) i (?:help|assist)(?: you)?(?: today| now| with that)?|"
     r"what can i (?:do|help with)(?: for you)?(?: today)?|"
     r"what would you like(?: me)? to do(?: next)?|"
-    r"is there anything else(?: i can (?:help|do)(?: you)?(?: with)?)?|anything else)\?$",
+    r"is there anything else(?: i can (?:help|do)(?: you)?(?: with)?)?|anything else|what's up)\?$",
     re.IGNORECASE,
 )
 _LET_ME_KNOW = re.compile(

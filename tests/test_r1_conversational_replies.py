@@ -20,6 +20,7 @@ TIME_TOOL = (
 )
 
 CONVERSATIONAL = [
+    "Hey! What's up?",
     "Hello! How can I help?",
     "Which timer do you mean?",
     "I did not change anything.",
@@ -29,6 +30,8 @@ CONVERSATIONAL = [
     "I was created to run locally from this project.",
 ]
 FACTUAL_OR_MIXED = [
+    "Hey! What's up? The stock is $95.",
+    "What's up with the stock price being $95?",
     "Hello! The stock is $95.",
     "In my opinion, cats have three hearts.",
     "I think cats have three hearts.",
@@ -148,7 +151,9 @@ async def _stream(assistant, text: str) -> str:
     return " ".join(chunk.strip() for chunk in [c async for c in assistant.stream_reply(text)])
 
 
-@pytest.mark.parametrize("reply", ["Hello! How can I help?", "Which timer do you mean?"])
+@pytest.mark.parametrize(
+    "reply", ["Hello! How can I help?", "Which timer do you mean?", "Hey! What's up?"]
+)
 def test_generate_and_stream_deliver_the_same_conversational_reply(
     monkeypatch, tmp_path, reply: str
 ) -> None:
