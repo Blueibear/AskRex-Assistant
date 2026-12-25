@@ -1042,7 +1042,7 @@ class Assistant:
         latency_trace: LatencyTrace,
         stream_started_ns: int | None,
     ) -> None:
-        """Deliver only post-validation text as ordered sentence chunks."""
+        """Deliver post-validation text, preserving the mobile wire representation."""
         if response_sink is None:
             return
         from rex.runtime.cancellation import (  # noqa: PLC0415
@@ -1052,7 +1052,11 @@ class Assistant:
         from rex.voice.transcripts import _split_into_sentences  # noqa: PLC0415
 
         cancellation = current_turn_cancellation()
-        chunks = _split_into_sentences(text)
+        # Mobile transports concatenate deltas verbatim. The speech splitter
+        # trims sentence separators, so using it here corrupts text and replay.
+        # Mobile text has already been validated in full; send it losslessly.
+        mobile_text = turn_events.context.source == TurnSource.MOBILE
+        chunks = [text] if mobile_text else _split_into_sentences(text)
         if not chunks and text.strip():
             chunks = [text.strip()]
         for index, chunk in enumerate(chunks):
@@ -1065,7 +1069,7 @@ class Assistant:
                 )
             turn_events.emit(
                 EventKind.RESPONSE_PROGRESS,
-                {"stage": "delta", "index": index, "kind": "sentence"},
+                {"stage": "delta", "index": index, "kind": "text" if mobile_text else "sentence"},
             )
             await await_with_cancellation(response_sink(chunk))
 
