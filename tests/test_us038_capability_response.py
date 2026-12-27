@@ -23,6 +23,13 @@ class TestIsCapabilityQuery:
         "phrase",
         [
             "What can you do?",
+            "What can you help me with?",
+            "Hello, Rex. What can you help me with?",
+            "Hi AskRex, what can you do?",
+            "How can you help me?",
+            "Rex, what can you help me with?",
+            "Ask Rex, what can you do?",
+            "Hey, what do you support?",
             "what can you do",
             "WHAT CAN YOU DO?",
             "What are your capabilities?",
@@ -50,6 +57,11 @@ class TestIsCapabilityQuery:
             "remind me at 8am",
             "hello",
             "what time is it",
+            "What can you help me with? Then send an email.",
+            "What can you do about my bill?",
+            "Don't list your capabilities.",
+            'Say "what can you help me with?"',
+            "Hello Rex, turn on the lights.",
         ],
     )
     def test_non_capability_phrases(self, phrase: str) -> None:
@@ -122,6 +134,7 @@ class TestBuildCapabilityResponse:
         response = build_capability_response(reg)
         assert "Control Home Assistant devices" in response
         assert "Compose and send email" in response
+        assert "Availability depends on permissions and service status" in response
 
     def test_grouped_by_category(self) -> None:
         """Response groups capabilities under category headings."""

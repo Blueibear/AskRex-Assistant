@@ -23,17 +23,24 @@ from .registry import CapabilityRegistry
 # Intent patterns for "What can you do?" style queries.
 _CAPABILITY_PATTERN = re.compile(
     r"""
-    \b(
-        what\s+can\s+you\s+do         # "what can you do"
-        | what\s+are\s+your\s+capabilities?  # "what are your capabilities"
-        | what\s+do\s+you\s+support   # "what do you support"
-        | list\s+(your\s+)?capabilities?  # "list capabilities" / "list your capabilities"
-        | list\s+(your\s+)?features   # "list your features"
-        | what\s+features?\s+do\s+you\s+have  # "what features do you have"
-        | what\s+can\s+rex\s+do       # "what can rex do"
-        | help\s+me\s+understand\s+what\s+you\s+can\s+do  # verbose form
-        | show\s+(me\s+)?your\s+(capabilities?|features)  # "show me your capabilities"
-    )\b
+    (?:
+        (?:hello|hi|hey)(?:[\s,]+(?:ask\s*rex|rex))?[\s,.!?]+
+        | (?:ask\s*rex|rex)[\s,.!?]+
+    )?
+    (?:
+        what\s+can\s+you\s+do
+        | what\s+can\s+(?:you|rex)\s+help\s+me\s+with
+        | how\s+can\s+you\s+help(?:\s+me)?
+        | what\s+are\s+your\s+capabilit(?:y|ies)
+        | what\s+do\s+you\s+support
+        | list\s+(?:your\s+)?capabilit(?:y|ies)
+        | list\s+(?:your\s+)?features
+        | what\s+features?\s+do\s+you\s+have
+        | what\s+can\s+rex\s+do
+        | help\s+me\s+understand\s+what\s+you\s+can\s+do
+        | show\s+(?:me\s+)?your\s+(?:capabilit(?:y|ies)|features)
+    )
+    \s*[.!?]*
     """,
     re.IGNORECASE | re.VERBOSE,
 )
@@ -48,7 +55,9 @@ def is_capability_query(transcript: str) -> bool:
     Returns:
         ``True`` when the message matches a known capability-query pattern.
     """
-    return bool(_CAPABILITY_PATTERN.search(transcript.strip()))
+    # Only a complete question can take this read-only shortcut. Do not
+    # discard a follow-up request, quoted phrase, or negated instruction.
+    return bool(_CAPABILITY_PATTERN.fullmatch(transcript.strip()))
 
 
 def build_capability_response(registry: CapabilityRegistry) -> str:
@@ -75,7 +84,9 @@ def build_capability_response(registry: CapabilityRegistry) -> str:
     for cap in enabled:
         by_category[cap.category].append(cap.description)
 
-    lines: list[str] = ["Here's what I can do:"]
+    lines: list[str] = [
+        "Here are Rex's enabled capabilities. Availability depends on permissions and service status:"
+    ]
     # Sort categories so output is deterministic; put "General" first.
     categories = sorted(by_category.keys(), key=lambda c: (c != "General", c))
     for category in categories:
