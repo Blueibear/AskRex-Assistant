@@ -247,3 +247,31 @@ def test_mobile_text_and_stream_skip_unrelated_generic_dispatch(
     dispatcher.execute_tools_with_receipts.assert_not_called()
     dispatcher.dispatch.assert_not_called()
     dispatcher.recovery_plan.assert_not_called()
+
+
+def test_mobile_capability_question_uses_local_inventory_without_model(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from rex.capabilities.registry import CapabilityRegistry
+    from rex.mobile_api.chat import MobileChatService
+
+    assistant = _assistant(monkeypatch, tmp_path, "Unverified model answer.")
+    registry = CapabilityRegistry()
+    registry_mock = Mock(return_value=registry)
+    monkeypatch.setattr("rex.capabilities.registry.get_capability_registry", registry_mock)
+    dispatcher = assistant._action_dispatcher
+    dispatcher._tool_dispatcher = None
+    dispatcher._ha_bridge = None
+    dispatcher._shopping_list_handler = None
+    dispatcher._device_state_handler = None
+    dispatcher._result_handler._tool_router_fn = lambda completion, *_: completion
+    assistant._llm.generate = Mock(side_effect=AssertionError("Model must not run"))
+    assistant._llm.stream = Mock(side_effect=AssertionError("Model must not run"))
+    service = MobileChatService(assistant_factory=lambda: assistant)
+    prompt = "Hello, Rex. What can you help me with?"
+    expected = "I can chat with you, but no integrations are set up yet."
+    assert service.generate(prompt, user_id="alice", device_id="fixture-phone") == expected
+    assert " ".join(service.stream(prompt, user_id="alice", device_id="fixture-phone")) == expected
+    assistant._llm.generate.assert_not_called()
+    assistant._llm.stream.assert_not_called()
+    assert registry_mock.call_count >= 2
