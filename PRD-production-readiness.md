@@ -3817,7 +3817,7 @@ grep -n "askrex.app\|Cloudflare\|CORS\|rate limit\|revocation" docs/deployment.m
 - [x] Remote verification evidence is normalized into the canonical lifecycle and cannot self-declare verified without an accepted Rex adapter/postcondition.
 - [x] Bounded reconnect/backoff has no hot loop and exposes privacy-safe health transitions.
 - [x] Tests cover outage before dispatch, outage after mutation dispatch, schema change, stale removal, and local fallback.
-- [ ] All relevant GitHub checks pass.
+- [x] All relevant GitHub checks pass. Verified historical implementation [PR #411](https://github.com/Blueibear/AskRex-Assistant/pull/411), exact head `7c1e274acd28fa36a9e907da5d7480ffe35440e4`: [CI](https://github.com/Blueibear/AskRex-Assistant/actions/runs/32054616154), [Windows artifact](https://github.com/Blueibear/AskRex-Assistant/actions/runs/32054616170) and [commitlint](https://github.com/Blueibear/AskRex-Assistant/actions/runs/32054616198) all passed. This is not current release-candidate, signing, physical-device or live-provider acceptance.
 
 **Validation commands:** `pytest tests/rex2/test_openclaw_reconnect.py tests/rex2/test_openclaw_verification.py -q`.
 
@@ -3842,7 +3842,7 @@ grep -n "askrex.app\|Cloudflare\|CORS\|rate limit\|revocation" docs/deployment.m
 - [x] Mobile structured timekeeping uses explicit `tasks.read` / `tasks.write` device scopes; free-form mobile mutations remain behind the existing structured-action authorization boundary.
 - [x] Unit/integration coverage includes concurrency, restart recovery, recurrence, snooze, cancellation, identity isolation, timezone/DST, canonical tools, Assistant startup, desktop/voice routing, and mobile scope enforcement.
 - [x] README/CLAUDE and capability discovery describe first-class timer/alarm support truthfully; speaker targeting/output policies remain explicitly deferred to US-121/US-122.
-- [ ] All relevant GitHub checks pass on the exact implementation PR head.
+- [x] All relevant GitHub checks pass on the exact implementation PR head. Verified historical implementation [PR #410](https://github.com/Blueibear/AskRex-Assistant/pull/410), exact head `f2b50e91dcc7291b75d6c71908aa9d287e74bd5c`: [CI](https://github.com/Blueibear/AskRex-Assistant/actions/runs/31950194577), [Windows artifact](https://github.com/Blueibear/AskRex-Assistant/actions/runs/31950194588) and [commitlint](https://github.com/Blueibear/AskRex-Assistant/actions/runs/31950194545) all passed. This is not current release-candidate, signing, physical-device or live-provider acceptance.
 
 **Validation commands:** `pytest -q tests/timekeeping tests/mobile_api/test_action_scope_enforcement.py tests/test_us016_action_dispatcher.py tests/test_assistant.py tests/test_assistant_latency.py tests/test_tools_registry.py`; `mypy rex/timekeeping rex/actions/dispatcher.py rex/assistant.py rex/mobile_api/action_context.py rex/tools/registry.py --ignore-missing-imports`; required repository release gates.
 
@@ -3868,11 +3868,11 @@ grep -n "askrex.app\|Cloudflare\|CORS\|rate limit\|revocation" docs/deployment.m
 - [x] Unsupported/offline actions return truthful actionable limitations; mutations use canonical verification where technically possible.
 - [x] Dynamic providers refresh discovery/health without requiring Rex restart where supported.
 - [x] Tests cover target resolution, ambiguity, request-origin routing, active-session follow-ups, group CRUD, offline/mixed-capability providers, per-user provider-account isolation, permissions, playback, and verified outcomes.
-- [ ] All relevant GitHub checks pass.
+- [x] All relevant GitHub checks pass. Verified historical implementation [PR #412](https://github.com/Blueibear/AskRex-Assistant/pull/412), exact head `50c4fcbabd8460db439cb205932c97139722d2f3`: [CI](https://github.com/Blueibear/AskRex-Assistant/actions/runs/31988349376), [Windows artifact](https://github.com/Blueibear/AskRex-Assistant/actions/runs/31988349412) and [commitlint](https://github.com/Blueibear/AskRex-Assistant/actions/runs/31988971915) all passed. This is not current release-candidate, signing, physical-device or live-provider acceptance.
 
 **Risk notes:** A display-name match or request-origin device never grants device authority. Provider-account selection and output-target selection are separate. Unsupported transfer/group behavior must not be reported as completed.
 
-**Local acceptance evidence (2026-08-16):** canonical media/provider/account/group/routing tests pass locally, including dynamic refresh, request-origin authority, lifecycle-verified group CRUD, verified Home Assistant transport/volume/mute controls, truthful unsupported transfer/group playback, and Electron session-bound target/group IPC. Live Apple Music/MusicKit authorization and physical-speaker production verification remain unclaimed. The exact implementation PR-head GitHub check remains open until CI completes.
+**Local acceptance evidence (2026-08-16):** canonical media/provider/account/group/routing tests pass locally, including dynamic refresh, request-origin authority, lifecycle-verified group CRUD, verified Home Assistant transport/volume/mute controls, truthful unsupported transfer/group playback, and Electron session-bound target/group IPC. Live Apple Music/MusicKit authorization and physical-speaker production verification remain unclaimed. The exact implementation PR-head GitHub check was subsequently verified against the historical CI evidence above.
 
 ### US-122: Add per-user output-routing policies and Settings UI
 
@@ -3892,9 +3892,9 @@ grep -n "askrex.app\|Cloudflare\|CORS\|rate limit\|revocation" docs/deployment.m
 - [x] Electron and mobile/PWA use the same backend policy state with James/Cole isolation.
 - [x] Routing/fallback decisions are structured and privacy-safe; unavailable targets never silently reroute against policy.
 - [x] Tests cover per-user media-account isolation, unresolved-speaker primary-account fallback, request-origin default, defaults, conditions, explicit overrides, outages/fallbacks, quiet hours, groups, and concurrent per-user policies.
-- [ ] All relevant GitHub checks pass.
+- [x] All relevant GitHub checks pass. Verified historical implementation [PR #415](https://github.com/Blueibear/AskRex-Assistant/pull/415), exact head `40278fb2b446294f3007a0efaefcb25549d8d487`: [CI](https://github.com/Blueibear/AskRex-Assistant/actions/runs/32519519495), [Windows artifact](https://github.com/Blueibear/AskRex-Assistant/actions/runs/32519519707) and [commitlint](https://github.com/Blueibear/AskRex-Assistant/actions/runs/32519519549) all passed. This is not current release-candidate, signing, physical-device or live-provider acceptance.
 
-**Local acceptance evidence (2026-08-21):** US-122's product criteria pass focused routing/timekeeping/mobile/TTS tests and the Electron typecheck/Vitest/build matrix. Account linking is the US-121 `MediaAccountStore.put()` registration seam backed by a user-scoped credential-vault reference; US-122 safely lists/selects those linked accounts and does not fabricate an Apple Music OAuth/token flow before real provider credentials exist. The earlier full-Python failure was independently reproduced as a pre-existing OpenClaw reconnect test-fixture race and corrected on `master` by PR #416 before this branch was rebased. The final GitHub-check criterion remains open until the exact rebased US-122 head completes all remote gates.
+**Local acceptance evidence (2026-08-21):** US-122's product criteria pass focused routing/timekeeping/mobile/TTS tests and the Electron typecheck/Vitest/build matrix. Account linking is the US-121 `MediaAccountStore.put()` registration seam backed by a user-scoped credential-vault reference; US-122 safely lists/selects those linked accounts and does not fabricate an Apple Music OAuth/token flow before real provider credentials exist. The earlier full-Python failure was independently reproduced as a pre-existing OpenClaw reconnect test-fixture race and corrected on `master` by PR #416 before this branch was rebased. The final GitHub-check criterion was subsequently verified on the exact replacement implementation PR head above.
 
 **Risk notes:** Output/account routing is policy, not authority. It cannot widen device permissions, borrow another user's private library authority, or silently suppress explicitly required events.
 
