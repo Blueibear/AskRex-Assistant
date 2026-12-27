@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from rex.openclaw.tool_executor import execute_tool
+from rex.openclaw.tool_executor import _execute_time_now, execute_tool
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +36,9 @@ def time_now(
 ) -> dict[str, Any]:
     """Return the current local time for *location*.
 
-    Delegates to :func:`rex.openclaw.tool_executor.execute_tool` so that the existing
-    city-to-timezone lookup, geolocation fallback, and audit logging all apply.
+    Local callers retain the existing executor path. Mobile callers use only
+    the fixed clock calculation under the existing read-only chat permission;
+    the generic OpenClaw executor remains forbidden.
 
     Args:
         location: City / region string.  When *None*, the context
@@ -54,6 +55,14 @@ def time_now(
         args["location"] = location
 
     default_context: dict[str, Any] = context or {}
+
+    from rex.mobile_api.action_context import authorized_mobile_tool, mobile_action_context_active
+
+    if mobile_action_context_active():
+        # This fixed read-only adapter is already mapped to chat.send. Keep
+        # the generic OpenClaw executor denied for all mobile callers.
+        with authorized_mobile_tool(TOOL_NAME, operation="read", arguments=args):
+            return _execute_time_now(args, default_context)
 
     return execute_tool(
         {"tool": TOOL_NAME, "args": args},
