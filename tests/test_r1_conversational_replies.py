@@ -200,6 +200,26 @@ def test_mobile_greeting_uses_local_shortcut_without_model(monkeypatch, tmp_path
     assistant._llm.generate.assert_not_called()
 
 
+def test_mobile_arithmetic_uses_local_shortcut_without_model(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    from rex.mobile_api.chat import MobileChatService
+
+    assistant = _assistant(monkeypatch, tmp_path, "13")
+    dispatcher = assistant._action_dispatcher
+    dispatcher._tool_dispatcher = None
+    dispatcher._ha_bridge = None
+    dispatcher._shopping_list_handler = None
+    dispatcher._device_state_handler = None
+    dispatcher._result_handler._tool_router_fn = lambda completion, *_: completion
+    assistant._llm.generate = Mock(side_effect=AssertionError("Model must not run"))
+    service = MobileChatService(assistant_factory=lambda: assistant)
+    prompt = "What is 7 plus 5?"
+    assert service.generate(prompt, user_id="alice", device_id="fixture-phone") == "12"
+    assert " ".join(service.stream(prompt, user_id="alice", device_id="fixture-phone")) == "12"
+    assistant._llm.generate.assert_not_called()
+
+
 @pytest.mark.parametrize("prompt", ["Hello Rex, write a story", "Hello Rex, turn on the lights"])
 def test_named_greeting_does_not_swallow_followup_request(prompt):
     from rex.intent.router import IntentRouter

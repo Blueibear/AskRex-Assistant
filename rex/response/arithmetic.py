@@ -87,6 +87,28 @@ def _question_value(transcript: str) -> Fraction | None:
     return _evaluate(match["expr"]) if match else None
 
 
+def calculate_direct_reply(transcript: str) -> str | None:
+    """Calculate complete explicit questions with exactly representable results.
+
+    Reuse the verifier's bounded rational parser; do not guess intent, round,
+    or bypass evidence for mixed requests or unsupported expressions.
+    """
+    if len(transcript) > _MAX_REPLY_CHARS:
+        return None
+    value = _question_value(transcript)
+    if value is None:
+        return None
+    scaled = value * 1_000_000
+    if scaled.denominator != 1:
+        return None
+    whole, decimal = divmod(abs(scaled.numerator), 1_000_000)
+    sign = "-" if scaled.numerator < 0 else ""
+    answer = f"{sign}{whole}"
+    if decimal:
+        answer += f".{decimal:06d}".rstrip("0")
+    return answer if re.fullmatch(_RESULT, answer) else None
+
+
 _SPOKEN_NUMBERS = {
     word: str(number)
     for number, word in enumerate("zero one two three four five six seven eight nine ten".split())
@@ -181,4 +203,9 @@ def is_verified_arithmetic_reply(reply: str, transcript: str = "") -> bool:
     return True
 
 
-__all__ = ["format_voice_equation", "is_verified_arithmetic_reply", "voice_math_expression"]
+__all__ = [
+    "calculate_direct_reply",
+    "format_voice_equation",
+    "is_verified_arithmetic_reply",
+    "voice_math_expression",
+]
