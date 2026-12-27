@@ -331,33 +331,54 @@ class IntentRouter:
         location = self._extract_time_location(text) or context.get("location")
         args = {"location": location} if location else {}
 
-        try:
-            from rex.openclaw.tool_executor import execute_tool
+        from rex.mobile_api.action_context import (
+            MobileActionDeniedError,
+            mobile_action_context_active,
+        )
+        from rex.mobile_api.errors import MobileApiError
 
-            result = execute_tool(
-                {"tool": "time_now", "args": args},
-                context,
-                skip_policy_check=True,
-                skip_credential_check=True,
-                skip_audit_log=True,
-            )
+        mobile = mobile_action_context_active()
+        server_clock = False
+        try:
+            if mobile:
+                from rex.openclaw.tools.time_tool import time_now
+
+                result = time_now(location, context)
+            else:
+                from rex.openclaw.tool_executor import execute_tool
+
+                result = execute_tool(
+                    {"tool": "time_now", "args": args},
+                    context,
+                    skip_policy_check=True,
+                    skip_credential_check=True,
+                    skip_audit_log=True,
+                )
+        except (MobileActionDeniedError, MobileApiError):
+            # Denial or revocation must never fall through to another route.
+            raise
         except Exception as exc:
             logger.debug("direct time reply failed: %s", exc)
             return None
 
         if "error" in result:
+            if mobile and location:
+                # Do not relabel the server's local time as an unknown city's time.
+                return "I couldn't determine the time for that location."
             fallback = self._fallback_local_time(location, context)
             if fallback is None:
                 logger.debug("direct time reply returned error: %s", result["error"])
                 return None
             result = fallback
+            server_clock = mobile
 
-        return self._format_time_reply(
+        response = self._format_time_reply(
             result,
             location=location,
             wants_date=wants_date and not wants_time,
             wants_day=wants_day and not wants_time,
         )
+        return f"{response} (Rex server time.)" if server_clock else response
 
     def _fallback_local_time(
         self,
