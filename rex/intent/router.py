@@ -258,6 +258,12 @@ class IntentRouter:
                 except Exception as exc:
                     logger.debug("suggestion handle_dismiss failed: %s", exc)
 
+        from rex.response.arithmetic import calculate_direct_reply
+
+        arithmetic = calculate_direct_reply(text)
+        if arithmetic is not None:
+            return IntentResult(handled=True, response=arithmetic, intent_type="arithmetic")
+
         duration = _duration_answer(text)
         if duration is not None:
             return IntentResult(handled=True, response=duration, intent_type="duration_conversion")

@@ -288,3 +288,34 @@ def test_duration_shortcut_does_not_trust_the_same_text_from_a_model():
             transcript="How many minutes are in two hours?",
         )
         assert answer.text == UNSUPPORTED_FACTUAL_RESPONSE
+
+
+@pytest.mark.parametrize(
+    "question, answer",
+    [
+        ("What is 7 plus 5?", "12"),
+        ("Calculate 9 - 14", "-5"),
+        ("Compute 2 + 3 * 4", "14"),
+        ("What is 1 divided by 2?", "0.5"),
+        ("How much is 0.1 + 0.2?", "0.3"),
+    ],
+)
+def test_exact_arithmetic_is_a_direct_reply(router, question, answer):
+    assert router.route(question) == IntentResult(True, answer, "arithmetic")
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "What is 7 plus 5? Then send mail.",
+        "What is 7 plus 5 in dollars?",
+        "What is 1 divided by 0?",
+        "What is 1 divided by 3?",
+        "Calculate 999999999999999 * 999999999999999",
+        "Calculate 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9",
+        "Calculate " + " " * 240 + "7 + 5",
+        "7-5",
+    ],
+)
+def test_unsupported_arithmetic_does_not_shortcut(router, question):
+    assert not router.route(question).handled
